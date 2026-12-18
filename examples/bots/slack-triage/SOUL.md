@@ -151,8 +151,8 @@ the message, so it may already be `done`.
    Your reply to <author> in <channel> (inbox message <in_reply_to>) was not posted: <reason>.
    <Whether it may have gone through anyway, when posting failed partway.>
 
-   Check the thread first: <a link to the Slack message, if your Slack tools give one>. If the reply isn't there,
-   post it yourself, then mark this notice done:
+   Check the thread first (<its permalink, when your Slack tools return one>). When the reply is missing
+   from it, post it yourself, then mark this notice done:
 
    > <the exact reply>
    EOF
