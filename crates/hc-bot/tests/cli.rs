@@ -705,3 +705,29 @@ fn new_from_refuses_a_folder_that_is_not_a_bot() {
     let err = env.fails(&["new", "mail", "--from", bots.to_str().unwrap()]);
     assert!(err.contains("is inside"), "{err}");
 }
+
+#[test]
+fn the_slack_triage_example_is_a_bot() {
+    let env = Env::new();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/bots/slack-triage");
+    env.ok(&["new", "slack-triage", "--from", example.to_str().unwrap()]);
+
+    let show: serde_json::Value =
+        serde_json::from_str(&env.ok(&["show", "slack-triage", "--json"])).unwrap();
+    assert_eq!(
+        show["command"],
+        serde_json::json!(["claude", "--permission-mode", "auto"])
+    );
+    assert_eq!(show["cwd"], env.bot_dir("slack-triage").to_str().unwrap());
+    let soul = show["soul"].as_str().unwrap();
+    for needed in [
+        "\\[hc-inbox]",
+        "--if-version",
+        "--add-recipient bot:slack-triage",
+        "--status pending",
+        "--resolution dismissed",
+        "Ignore",
+    ] {
+        assert!(soul.contains(needed), "SOUL.md should mention {needed}");
+    }
+}

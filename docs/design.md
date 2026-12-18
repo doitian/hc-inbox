@@ -323,6 +323,9 @@ says. The prefix tells a bot that the line is inbox input, not something a perso
 hc templates are similar (name, instructions, command). hc-bot keeps its own folder because a bot also needs a stable
 label, its own working folder and environment, and lifecycle commands. `hc-bot new --from-template <t>` can import one.
 
+`examples/bots/` holds example bots to copy with `--from`, such as `slack-triage`, which triages Slack messages and
+posts the reply the user picks through a Slack MCP server.
+
 ## hc-inbox-cli
 
 ```

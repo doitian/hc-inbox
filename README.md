@@ -158,6 +158,7 @@ MODE = "triage"
 ```sh
 hc-bot new triage --soul crates/hc-bot/examples/triage/SOUL.md -- claude --permission-mode auto
 hc-bot new review --from-template reviewer   # command and instructions from an hc template
+hc-bot new slack-triage --from examples/bots/slack-triage   # a copy of a bot's folder
 hc-bot list
 hc-bot show triage
 hc-bot send triage '{"id":"msg_01J…"}'       # or - to read stdin
@@ -182,6 +183,8 @@ A folder in `~/.config/hc-inbox/bots/` is a bot only when it has both `SOUL.md` 
 the others, and the commands that take a name refuse them.
 
 [`crates/hc-bot/examples/triage/SOUL.md`](crates/hc-bot/examples/triage/SOUL.md) is an example triage bot.
+[`examples/bots/slack-triage`](examples/bots/slack-triage/README.md) is a complete bot that triages Slack messages,
+drafts replies for you to pick from in the inbox, and posts your choice in the Slack thread.
 
 ## Terminal inbox
 
