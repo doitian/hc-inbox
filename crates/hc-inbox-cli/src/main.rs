@@ -34,8 +34,7 @@ Environment:
     version,
     about,
     after_help = ENVIRONMENT,
-    arg_required_else_help = true,
-    args_conflicts_with_subcommands = true
+    arg_required_else_help = true
 )]
 struct Cli {
     /// Print the SKILL.md that teaches an agent how to use the inbox
@@ -255,27 +254,49 @@ fn main() -> ExitCode {
     let stdout = io::stdout();
     match run(cli, &matches, &mut stdout.lock()) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|err| err.kind() == io::ErrorKind::BrokenPipe) =>
-        {
-            ExitCode::SUCCESS
-        }
+        Err(err) if is_broken_pipe(&err) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("hc-inbox-cli: {err:#}");
+            eprintln!("hc-inbox-cli: {}", describe(&err));
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
-    if cli.skill {
-        out.write_all(SKILL.as_bytes())?;
-        return Ok(());
+/// The error and its causes, leaving out a cause its message already quotes.
+fn describe(err: &anyhow::Error) -> String {
+    let mut text = String::new();
+    for cause in err.chain() {
+        let cause = cause.to_string();
+        if !text.contains(&cause) {
+            if !text.is_empty() {
+                text.push_str(": ");
+            }
+            text.push_str(&cause);
+        }
     }
-    let Some(command) = cli.command else {
-        bail!("no command given; see --help");
+    text
+}
+
+/// Whether stdout was closed early, as by `| head`, which is no failure.
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let kind = match cause.downcast_ref::<serde_json::Error>() {
+            Some(err) => err.io_error_kind(),
+            None => cause.downcast_ref::<io::Error>().map(io::Error::kind),
+        };
+        kind == Some(io::ErrorKind::BrokenPipe)
+    })
+}
+
+fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
+    let command = match (cli.skill, cli.command) {
+        (true, None) => {
+            out.write_all(SKILL.as_bytes())?;
+            return Ok(());
+        }
+        (true, Some(_)) => bail!("--skill takes no command"),
+        (false, None) => bail!("no command given; see --help"),
+        (false, Some(command)) => command,
     };
     let (_, sub) = matches.subcommand().expect("a command was given");
     let client = Client::from_env()?;
@@ -631,7 +652,18 @@ mod tests {
     fn json_and_skill_need_no_command() {
         assert!(parse(&["--skill"]).unwrap().0.skill);
         assert!(parse(&["list", "--json"]).unwrap().0.json);
-        assert!(parse(&["--skill", "list"]).is_err());
+        assert!(parse(&["--json", "list"]).unwrap().0.json);
+        let (cli, matches) = parse(&["--skill", "list"]).unwrap();
+        let err = run(cli, &matches, &mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "--skill takes no command");
+    }
+
+    #[test]
+    fn describe_skips_causes_already_quoted() {
+        let err = anyhow!("os error 2").context("cannot connect: os error 2");
+        assert_eq!(describe(&err), "cannot connect: os error 2");
+        let err = anyhow!("os error 2").context("read plan.md");
+        assert_eq!(describe(&err), "read plan.md: os error 2");
     }
 
     /// Every `hc-inbox-cli` command in SKILL.md parses, so the skill can't drift from the CLI.

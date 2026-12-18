@@ -34,8 +34,8 @@ impl Filter {
 }
 
 /// Prints each matching event as one JSON line, from the event after `after` (by default the
-/// next one), until `count` events are printed. A stream the server ends is resumed after the
-/// last event seen, so none are skipped.
+/// next one), until `count` events are printed. Once connected, a stream the server ends is
+/// resumed after the last event seen, so none are skipped.
 pub fn run(
     client: &blocking::Client,
     filter: &Filter,
@@ -52,9 +52,11 @@ pub fn run(
         return Ok(());
     }
     let mut retry = FIRST_RETRY;
+    let mut connected = false;
     loop {
         match client.events(Some(last)) {
             Ok(events) => {
+                connected = true;
                 retry = FIRST_RETRY;
                 for event in events {
                     let event = match event {
@@ -78,6 +80,7 @@ pub fn run(
                     }
                 }
             }
+            Err(err) if !connected => return Err(err.into()),
             Err(err @ (client::Error::Api { .. } | client::Error::Endpoint(_))) => {
                 return Err(err.into());
             }

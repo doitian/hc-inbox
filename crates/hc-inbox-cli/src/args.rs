@@ -86,8 +86,8 @@ pub struct QuestionDetails {
     #[arg(long, value_name = "TEXT")]
     pub recommended: Vec<String>,
     /// Lets the question before it take several choices
-    #[arg(long, action = ArgAction::Count)]
-    pub multi: u8,
+    #[arg(long, num_args = 0, default_missing_value = "true", action = ArgAction::Append)]
+    pub multi: Vec<bool>,
     /// Markdown that explains the question before it
     #[arg(long, value_name = "MARKDOWN")]
     pub context: Vec<String>,
@@ -385,6 +385,23 @@ mod tests {
         assert_eq!(questions[1].choices, ["a", "b"]);
         assert!(questions[1].multi);
         assert_eq!(questions[1].context.as_deref(), Some("ctx"));
+    }
+
+    #[test]
+    fn multi_applies_to_each_question_it_follows() {
+        let questions = probe_questions(&[
+            "--question",
+            "A",
+            "--multi",
+            "--question",
+            "B",
+            "--question",
+            "C",
+            "--multi",
+        ])
+        .unwrap();
+        let multi: Vec<bool> = questions.iter().map(|question| question.multi).collect();
+        assert_eq!(multi, [true, false, true]);
     }
 
     #[test]

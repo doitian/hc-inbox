@@ -21,7 +21,7 @@ for output you can parse; `hc-inbox-cli <command> --help` lists every flag.
 
 Addresses name senders and recipients: `user` (the person), `hc:t12` (a terminal),
 `bot:triage` (an hc-bot) and `http:https://…` (a webhook). When `$HC_TERMINAL_ID` is set,
-your messages and replies are sent as `hc:$HC_TERMINAL_ID`, so answers come back to you.
+your messages and replies are sent as `hc:$HC_TERMINAL_ID`; `--from` overrides it.
 
 ## Tell the person something
 
@@ -41,22 +41,21 @@ that follow it. A question without choices takes free text.
 id=$(hc-inbox-cli publish --to user --status pending --title "Roll back the deploy?" --body "Error rate is 4% since 14:02." --question "Roll back?" --choice "Roll back" --choice "Wait" --recommended "Roll back" --question "Anything else to check?")
 ```
 
-Questions get the ids `q1`, `q2`, … in order. Then wait for the answer; this blocks until
-the person finishes the message and prints it as one JSON line:
+Questions get the ids `q1`, `q2`, … in order. Then wait for the answer. This blocks until
+the person finishes the message and prints that change as one JSON line; `--after 0`
+replays the message's past changes first, so it returns at once if the message is
+already done:
 
 ```sh
-hc-inbox-cli watch --message $id --status done --count 1
+hc-inbox-cli watch --message $id --status done --after 0 --count 1
 ```
 
 The answers are in `.message.answers` of that line, or in `hc-inbox-cli show $id --json`:
 each has `question`, `selected` (the chosen choices), `other` (free text) and `note`.
-When the inbox delivers replies to agents, the answer may also arrive as a message in
-your terminal; it carries the same answers.
 
 ## Ask for a review
 
-The person reviews it in plannotator-tui, and the feedback comes straight back to your
-terminal:
+The person reviews it in plannotator-tui:
 
 ```sh
 hc-inbox-cli publish --to user --status pending --title "Review the plan" --review-file plan.md
@@ -67,7 +66,9 @@ hc-inbox-cli publish --to user --status pending --title "Review my last turn" --
 
 `--review-diff` reviews the uncommitted changes of the repository in the current folder;
 follow it with `--base REF`, `--commit SHA`, `--pr N`, `--staged` or `--unstaged` to
-review something else.
+review something else. The feedback on a diff or last-turn review is sent straight to
+your terminal (`$HC_TERMINAL_ID`). The result of a file review is recorded on the
+message instead: wait for it with `watch` and read it with `show`, as for questions.
 
 ## Triage a message (as a bot)
 
@@ -105,7 +106,8 @@ hc-inbox-cli list --status triage --recipient bot:triage
 ## Reply
 
 When the person answers a message you are a recipient of, the reply that reaches you
-names the message and the command to continue the thread. Reply as yourself:
+names the message and the command to continue the thread (you can also wait for it with
+`watch`, as above). Reply as yourself:
 
 ```sh
 hc-inbox-cli reply $id --from bot:triage --text "Drafted the reply; it is in the support queue."
