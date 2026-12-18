@@ -1,0 +1,254 @@
+//! The threads that talk to the server and to hc, so the screen never waits on them.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
+
+use hc_inbox_proto::client::blocking::Client;
+use hc_inbox_proto::{
+    AnswerRequest, Endpoint, Event, ListQuery, Message, PatchRequest, ReplyRequest, Status,
+};
+use serde::Deserialize;
+
+use crate::review::ReviewEvent;
+
+const DONE_SHOWN: usize = 200;
+const RECONNECT_FIRST: Duration = Duration::from_millis(500);
+const RECONNECT_MAX: Duration = Duration::from_secs(30);
+
+/// A change to one message, sent with the version it was made against.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    Answer(AnswerRequest),
+    Patch(PatchRequest),
+    /// A reply to version `if_version`, then, when `finish` is set, the message finished with
+    /// no further answers. Replies take no version, so the message is read first: a newer
+    /// version is a conflict, and so is a change between the reply and the finish.
+    Reply {
+        reply: ReplyRequest,
+        if_version: u64,
+        finish: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Job {
+    pub id: String,
+    /// What the change does, for the status line.
+    pub label: String,
+    pub request: Request,
+}
+
+/// An hc terminal that a message can be forwarded to.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Agent {
+    pub address: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default, rename = "where")]
+    pub place: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum Update {
+    /// Every message the screen shows, after a (re)connect.
+    Connected(Vec<Message>),
+    Event(Box<Event>),
+    Disconnected(String),
+    Saved {
+        label: String,
+        message: Box<Message>,
+    },
+    Rejected {
+        label: String,
+        error: String,
+        current: Option<Box<Message>>,
+    },
+    Review(ReviewEvent),
+    Agents(Result<Vec<Agent>, String>),
+}
+
+/// Runs each job in order until `jobs` closes.
+pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Update>) {
+    let client = match Client::new(endpoint) {
+        Ok(client) => client,
+        Err(err) => {
+            let _ = updates.send(Update::Disconnected(err.to_string()));
+            return;
+        }
+    };
+    for job in jobs {
+        let update = match run_job(&client, &job) {
+            Ok(message) => Update::Saved {
+                label: job.label,
+                message: Box::new(message),
+            },
+            Err(err) => Update::Rejected {
+                label: job.label,
+                error: err.to_string(),
+                current: err.current().cloned().map(Box::new),
+            },
+        };
+        if updates.send(update).is_err() {
+            return;
+        }
+    }
+}
+
+fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message> {
+    match &job.request {
+        Request::Answer(answer) => client.answer(&job.id, answer),
+        Request::Patch(patch) => client.patch(&job.id, patch),
+        Request::Reply {
+            reply,
+            if_version,
+            finish,
+        } => {
+            let current = client.get(&job.id)?;
+            if current.version != *if_version {
+                return Err(conflict(current));
+            }
+            let replied = client.reply(&job.id, reply)?;
+            if !finish {
+                return Ok(replied);
+            }
+            if replied.version != if_version + 1 {
+                return Err(conflict(replied));
+            }
+            client.answer(
+                &job.id,
+                &AnswerRequest {
+                    if_version: Some(replied.version),
+                    answers: Vec::new(),
+                    done: true,
+                },
+            )
+        }
+    }
+}
+
+fn conflict(current: Message) -> hc_inbox_proto::client::Error {
+    hc_inbox_proto::client::Error::Api {
+        status: 409,
+        error: format!("the message is at version {}", current.version),
+        current: Some(Box::new(current.summary())),
+    }
+}
+
+/// Loads the messages and follows the event stream, reconnecting with backoff, until the
+/// receiver of `updates` is gone.
+pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
+    let client = match Client::new(endpoint) {
+        Ok(client) => client,
+        Err(err) => {
+            let _ = updates.send(Update::Disconnected(err.to_string()));
+            return;
+        }
+    };
+    let mut wait = RECONNECT_FIRST;
+    loop {
+        let reason = match connect(&client) {
+            Ok((messages, events)) => {
+                wait = RECONNECT_FIRST;
+                if updates.send(Update::Connected(messages)).is_err() {
+                    return;
+                }
+                let mut reason = "the server closed the event stream".to_string();
+                for event in events {
+                    match event {
+                        Ok(event) => {
+                            if updates.send(Update::Event(Box::new(event))).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            reason = err.to_string();
+                            break;
+                        }
+                    }
+                }
+                reason
+            }
+            Err(err) => err.to_string(),
+        };
+        if updates.send(Update::Disconnected(reason)).is_err() {
+            return;
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(RECONNECT_MAX);
+    }
+}
+
+/// The events are asked for after the sequence number read before the lists, so a change made
+/// meanwhile arrives as an event even when the lists already have it.
+fn connect(
+    client: &Client,
+) -> hc_inbox_proto::client::Result<(Vec<Message>, hc_inbox_proto::client::blocking::Events)> {
+    let seq = client.health()?.last_seq;
+    let mut messages = Vec::new();
+    for status in Status::ALL {
+        let limit = if status == Status::Done {
+            DONE_SHOWN
+        } else {
+            1000
+        };
+        messages.extend(client.list(&ListQuery {
+            status: Some(status),
+            limit: Some(limit),
+            ..Default::default()
+        })?);
+    }
+    let events = client.events(Some(seq))?;
+    Ok((messages, events))
+}
+
+/// The live terminals in hc, from `hc ls --json`, without `own`.
+pub fn agents(hc: &Path, own: Option<&str>) -> Result<Vec<Agent>, String> {
+    let output = Command::new(hc)
+        .args(["ls", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot run {}: {err}", hc.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("hc ls failed: {}", stderr.trim()));
+    }
+    parse_agents(&output.stdout, own)
+}
+
+fn parse_agents(json: &[u8], own: Option<&str>) -> Result<Vec<Agent>, String> {
+    #[derive(Deserialize)]
+    struct Listing {
+        terminals: Vec<Agent>,
+    }
+    let listing: Listing =
+        serde_json::from_slice(json).map_err(|err| format!("unreadable hc ls output: {err}"))?;
+    Ok(listing
+        .terminals
+        .into_iter()
+        .filter(|agent| Some(agent.address.as_str()) != own)
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_come_from_hc_ls_without_this_terminal() {
+        let json = br#"{"terminals":[
+            {"address":"t1","agent":"claude-code","where":"app","status":"idle"},
+            {"address":"t2","name":"fix-login"},
+            {"address":"t3"}
+        ]}"#;
+        let agents = parse_agents(json, Some("t3")).unwrap();
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].agent.as_deref(), Some("claude-code"));
+        assert_eq!(agents[0].place.as_deref(), Some("app"));
+        assert_eq!(agents[1].name.as_deref(), Some("fix-login"));
+        assert!(parse_agents(b"nope", None).is_err());
+    }
+}

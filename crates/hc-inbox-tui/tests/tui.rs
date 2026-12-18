@@ -1,0 +1,353 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use hc_inbox_proto::{
+    AnswerRequest, Client, Endpoint, Message, PublishRequest, Resolution, ReviewRequest, Status,
+};
+use hc_inbox_server::{Config, Server};
+use hc_inbox_tui::app::{App, Effect};
+use hc_inbox_tui::review::{self, ReviewEvent, Verdict};
+use hc_inbox_tui::worker::{self, Job, Request, Update};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::sync::oneshot;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct TestServer {
+    dir: tempfile::TempDir,
+    socket: PathBuf,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl TestServer {
+    async fn start() -> Self {
+        let dir = tempfile::Builder::new().prefix("hct").tempdir().unwrap();
+        let config = Config {
+            socket: Some(dir.path().join("s.sock")),
+            db: Some(dir.path().join("inbox.redb")),
+            hc: Some("/usr/bin/false".into()),
+            hc_bot: Some("/usr/bin/false".into()),
+            ..Default::default()
+        };
+        let server = Server::bind(&config).await.unwrap();
+        let socket = server.socket_path().to_path_buf();
+        let (stop, stopped) = oneshot::channel();
+        tokio::spawn(server.run(async {
+            let _ = stopped.await;
+        }));
+        Self {
+            dir,
+            socket,
+            stop: Some(stop),
+        }
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        Endpoint::Unix(self.socket.clone())
+    }
+
+    fn client(&self) -> Client {
+        Client::new(self.endpoint())
+    }
+
+    async fn publish(&self, request: PublishRequest) -> Message {
+        self.client().publish(&request).await.unwrap()
+    }
+
+    /// A stand-in for plannotator-tui: `script` runs with the arguments it was given.
+    fn fake_plannotator(&self, script: &str) -> PathBuf {
+        let path = self.dir.path().join("plannotator-tui");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+fn pending(title: &str) -> PublishRequest {
+    PublishRequest {
+        title: title.into(),
+        status: Some(Status::Pending),
+        ..Default::default()
+    }
+}
+
+async fn next(updates: &Arc<std::sync::Mutex<Receiver<Update>>>) -> Update {
+    let updates = updates.clone();
+    tokio::task::spawn_blocking(move || updates.lock().unwrap().recv_timeout(WAIT).unwrap())
+        .await
+        .unwrap()
+}
+
+fn shared(receiver: Receiver<Update>) -> Arc<std::sync::Mutex<Receiver<Update>>> {
+    Arc::new(std::sync::Mutex::new(receiver))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn follow_loads_the_inbox_then_streams_changes() {
+    let server = TestServer::start().await;
+    let first = server.publish(pending("first")).await;
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::follow(endpoint, send));
+    let updates = shared(receive);
+
+    let Update::Connected(messages) = next(&updates).await else {
+        panic!("the inbox loads first");
+    };
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, first.id);
+
+    let second = server.publish(pending("second")).await;
+    let Update::Event(event) = next(&updates).await else {
+        panic!("then changes stream in");
+    };
+    assert_eq!(event.message.id, second.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_report_saves_and_conflicts() {
+    let server = TestServer::start().await;
+    let message = server.publish(pending("deploy")).await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let stale = Job {
+        id: message.id.clone(),
+        label: "Marked done".into(),
+        request: Request::Answer(AnswerRequest {
+            if_version: Some(message.version + 5),
+            answers: Vec::new(),
+            done: true,
+        }),
+    };
+    jobs.send(stale).unwrap();
+    let Update::Rejected { current, .. } = next(&updates).await else {
+        panic!("a stale version is rejected");
+    };
+    assert_eq!(current.unwrap().version, message.version);
+
+    let reply = |if_version| Job {
+        id: message.id.clone(),
+        label: "Replied".into(),
+        request: Request::Reply {
+            reply: hc_inbox_proto::ReplyRequest {
+                text: Some("nit".into()),
+                ..Default::default()
+            },
+            if_version,
+            finish: true,
+        },
+    };
+    jobs.send(reply(message.version + 1)).unwrap();
+    let Update::Rejected { current, .. } = next(&updates).await else {
+        panic!("a reply to a version the message is not at is rejected");
+    };
+    assert_eq!(current.unwrap().version, message.version);
+    let unreplied = server.client().get(&message.id).await.unwrap();
+    assert_eq!(unreplied.history.len(), 1, "nothing was posted");
+
+    jobs.send(reply(message.version)).unwrap();
+    let Update::Saved { message: saved, .. } = next(&updates).await else {
+        panic!("the reply and the finish are saved");
+    };
+    assert_eq!(saved.status, Status::Done);
+    assert_eq!(saved.resolution, Some(Resolution::Answered));
+}
+
+fn result_file_writer(record: &str) -> String {
+    format!(
+        r#"while [ $# -gt 0 ]; do
+  if [ "$1" = --result-file ]; then out="$2"; fi
+  shift
+done
+printf '%s\n' '{record}' > "$out""#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_review_waits_for_the_result_file() {
+    let server = TestServer::start().await;
+    let program = server.fake_plannotator(&result_file_writer(
+        r#"{"decision":"approved","feedback":"1. typo"}"#,
+    ));
+    let message = server
+        .publish(PublishRequest {
+            review: Some(ReviewRequest::File {
+                path: "/plan.md".into(),
+                terminal: None,
+            }),
+            ..pending("plan")
+        })
+        .await;
+    let review = review::prepare(&message, 1).unwrap();
+    let events = tokio::task::spawn_blocking(move || {
+        let mut events = Vec::new();
+        review::run(
+            &program,
+            review,
+            &Arc::new(AtomicBool::new(false)),
+            |event| events.push(event),
+        );
+        events
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        &events[0],
+        ReviewEvent::Opened {
+            waits: true,
+            notice: None,
+            ..
+        }
+    ));
+    let ReviewEvent::Decided {
+        decision, direct, ..
+    } = &events[1]
+    else {
+        panic!("then the decision: {events:?}");
+    };
+    assert_eq!(decision.decision, Verdict::Approved);
+    assert_eq!(decision.feedback.as_deref(), Some("1. typo"));
+    assert!(!direct);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_diff_review_is_done_when_its_launcher_succeeds_and_failures_say_why() {
+    let server = TestServer::start().await;
+    let args_file = server.dir.path().join("args");
+    let program = server.fake_plannotator(&format!(
+        "pwd > {0}; echo \"$@\" >> {0}",
+        args_file.display()
+    ));
+    let repo = server.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let message = server
+        .publish(PublishRequest {
+            review: Some(ReviewRequest::Diff {
+                repo: Some(repo.display().to_string()),
+                base: Some("main".into()),
+                commit: None,
+                pr: None,
+                staged: false,
+                unstaged: false,
+                uncommitted: false,
+                terminal: Some("t12".into()),
+            }),
+            ..pending("diff")
+        })
+        .await;
+    let events = run_review(&program, &message).await;
+    assert_eq!(
+        events,
+        [ReviewEvent::Opened {
+            id: message.id.clone(),
+            token: 1,
+            waits: false,
+            notice: None
+        }]
+    );
+    let recorded = std::fs::read_to_string(&args_file).unwrap();
+    let mut lines = recorded.lines();
+    assert_eq!(
+        Path::new(lines.next().unwrap()).canonicalize().unwrap(),
+        std::env::current_dir().unwrap().canonicalize().unwrap(),
+        "repo is informational: the launcher runs where the inbox does"
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        "hc review --base main --gate --terminal t12"
+    );
+
+    let failing = server
+        .fake_plannotator("echo 'plannotator_tui: a review of t12 is already open' >&2; exit 1");
+    assert_eq!(
+        run_review(&failing, &message).await,
+        [ReviewEvent::Failed {
+            id: message.id.clone(),
+            token: 1,
+            error: "a review of t12 is already open".into()
+        }]
+    );
+}
+
+async fn run_review(program: &Path, message: &Message) -> Vec<ReviewEvent> {
+    let review = review::prepare(message, 1).unwrap();
+    let program = program.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut events = Vec::new();
+        review::run(
+            &program,
+            review,
+            &Arc::new(AtomicBool::new(false)),
+            |event| events.push(event),
+        );
+        events
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r_on_a_body_ends_with_the_message_answered_on_the_server() {
+    let server = TestServer::start().await;
+    let program = server.fake_plannotator(&result_file_writer(r#"{"decision":"approved"}"#));
+    let message = server
+        .publish(PublishRequest {
+            body: "A plan worth reading.".into(),
+            ..pending("plan")
+        })
+        .await;
+    let endpoint = server.endpoint();
+    let saved = tokio::task::spawn_blocking(move || {
+        let mut app = App::new(false);
+        app.update(Update::Connected(vec![message]));
+        let Some(Effect::Review {
+            message,
+            token,
+            cancel,
+        }) = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+        else {
+            panic!("r reviews the body");
+        };
+        let mut job = None;
+        review::run(
+            &program,
+            review::prepare(&message, token).unwrap(),
+            &cancel,
+            |event| {
+                if let Some(Effect::Job(next)) = app.update(Update::Review(event)) {
+                    job = Some(next);
+                }
+            },
+        );
+        let (jobs, queued) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        jobs.send(job.expect("an approval finishes the message"))
+            .unwrap();
+        drop(jobs);
+        worker::serve_jobs(endpoint, queued, send);
+        receive.recv().unwrap()
+    })
+    .await
+    .unwrap();
+    let Update::Saved { message, .. } = saved else {
+        panic!("saved, got {saved:?}");
+    };
+    assert_eq!(message.status, Status::Done);
+    assert_eq!(message.resolution, Some(Resolution::Answered));
+}

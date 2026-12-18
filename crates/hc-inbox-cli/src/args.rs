@@ -225,8 +225,8 @@ pub struct ReviewFlags {
     /// Ask for a review of this file or folder in plannotator-tui
     #[arg(long, value_name = "PATH", conflicts_with_all = ["review_diff", "review_last"])]
     pub review_file: Option<PathBuf>,
-    /// Ask for a review of a diff of the repository in the current folder, delivered to
-    /// $HC_TERMINAL_ID: the uncommitted changes, or the scope given after it
+    /// Ask for a review of a diff of the repository $HC_TERMINAL_ID works in, delivered to
+    /// it: the uncommitted changes, or the scope given after it
     #[arg(long, conflicts_with = "review_last")]
     pub review_diff: bool,
     /// The diff since this ref
@@ -277,8 +277,13 @@ impl ReviewFlags {
             };
             (at("review_file"), review)
         } else if self.review_diff {
+            if context.terminal.is_none() {
+                bail!(
+                    "--review-diff needs $HC_TERMINAL_ID: the review reads that agent's repository"
+                );
+            }
             let review = ReviewRequest::Diff {
-                repo: context.cwd.display().to_string(),
+                repo: Some(context.cwd.display().to_string()),
                 base: self.base.clone(),
                 commit: self.commit.clone(),
                 pr: self.pr,
@@ -459,7 +464,7 @@ mod tests {
         assert_eq!(
             review(&["--review-diff", "--base", "main"], &context()).unwrap(),
             Some(ReviewRequest::Diff {
-                repo: "/work/repo".into(),
+                repo: Some("/work/repo".into()),
                 base: Some("main".into()),
                 commit: None,
                 pr: None,
@@ -476,6 +481,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(review(&["--base", "main"], &context()).is_err());
+        let no_terminal = Context {
+            terminal: None,
+            ..context()
+        };
+        assert!(review(&["--review-diff"], &no_terminal).is_err());
         assert!(
             review(
                 &["--review-diff", "--base", "main", "--pr", "3"],

@@ -194,7 +194,7 @@ async fn publish_update_answer_and_reply() {
         } => {
             assert_eq!(base.as_deref(), Some("main"));
             assert_eq!(terminal.as_deref(), Some("t12"));
-            assert!(PathBuf::from(repo).is_absolute());
+            assert!(PathBuf::from(repo.as_ref().unwrap()).is_absolute());
         }
         other => panic!("{other:?}"),
     }
