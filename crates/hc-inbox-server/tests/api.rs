@@ -1,0 +1,526 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use hc_inbox_proto::client::{EventStream, blocking};
+use hc_inbox_proto::{
+    Address, AddressKind, Answer, AnswerRequest, Client, Endpoint, Event, ListQuery, Op,
+    PatchRequest, PublishRequest, Question, ReplyRequest, Resolution, Status,
+};
+use hc_inbox_server::{Config, Server};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+const TOKEN: &str = "test-token";
+
+struct TestServer {
+    dir: tempfile::TempDir,
+    socket: PathBuf,
+    tcp: String,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl TestServer {
+    async fn start() -> Self {
+        let dir = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
+        Self::start_in(dir).await
+    }
+
+    async fn start_in(dir: tempfile::TempDir) -> Self {
+        let config = config(&dir);
+        let server = Server::bind(&config).await.unwrap();
+        let socket = server.socket_path().to_path_buf();
+        let tcp = server.tcp_addr().unwrap().to_string();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.run(async {
+            let _ = stopped.await;
+        }));
+        Self {
+            dir,
+            socket,
+            tcp,
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+
+    fn unix(&self) -> Client {
+        Client::new(Endpoint::Unix(self.socket.clone()))
+    }
+
+    fn tcp(&self, token: Option<&str>) -> Client {
+        Client::new(Endpoint::Tcp {
+            authority: self.tcp.clone(),
+            token: token.map(str::to_string),
+        })
+    }
+
+    async fn stop(mut self) -> tempfile::TempDir {
+        self.stop.take().unwrap().send(()).unwrap();
+        timeout(Duration::from_secs(5), self.task.take().unwrap())
+            .await
+            .expect("the server stops")
+            .unwrap()
+            .unwrap();
+        self.dir
+    }
+}
+
+fn config(dir: &tempfile::TempDir) -> Config {
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, TOKEN).unwrap();
+    Config {
+        socket: Some(dir.path().join("s.sock")),
+        db: Some(dir.path().join("inbox.redb")),
+        listen: Some("127.0.0.1:0".parse().unwrap()),
+        token_env: None,
+        token_file: Some(token_file),
+    }
+}
+
+fn titled(title: &str) -> PublishRequest {
+    PublishRequest {
+        title: title.into(),
+        ..Default::default()
+    }
+}
+
+async fn next_event(stream: &mut EventStream) -> Event {
+    timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("an event arrives")
+        .expect("the stream stays open")
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publish_get_list_and_health() {
+    let server = TestServer::start().await;
+    let client = server.unix();
+
+    let message = client
+        .publish(&PublishRequest {
+            title: "Deploy failed on main".into(),
+            body: "markdown".into(),
+            source: Some("cli".into()),
+            sender: Some(Address::new(AddressKind::Hc, "t12")),
+            recipients: vec![Address::user()],
+            questions: vec![Question {
+                id: String::new(),
+                prompt: "Roll back?".into(),
+                context: None,
+                choices: vec!["Roll back".into(), "Wait".into()],
+                recommended: Some("Roll back".into()),
+                multi: false,
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(message.id.starts_with("msg_"));
+    assert_eq!(message.version, 1);
+    assert_eq!(message.status, Status::New);
+    assert_eq!(message.questions[0].id, "q1");
+
+    let fetched = client.get(&message.id).await.unwrap();
+    assert_eq!(fetched, message);
+    assert_eq!(fetched.history.len(), 1);
+
+    let listed = client
+        .list(&ListQuery {
+            recipient: Some("user".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].history.is_empty());
+
+    let health = client.health().await.unwrap();
+    assert_eq!(health.counts.new, 1);
+    assert_eq!(health.last_seq, 1);
+
+    let err = client.get("msg_missing").await.unwrap_err();
+    assert_eq!(err.status(), Some(404));
+    let err = client.publish(&titled(" ")).await.unwrap_err();
+    assert_eq!(err.status(), Some(422));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idempotency_key_makes_retries_safe() {
+    let server = TestServer::start().await;
+    let client = server.unix();
+    let request = PublishRequest {
+        idempotency_key: Some("retry-1".into()),
+        ..titled("once")
+    };
+    let first = client.publish(&request).await.unwrap();
+    let again = client.publish(&request).await.unwrap();
+    assert_eq!(again.id, first.id);
+    assert_eq!(client.list(&ListQuery::default()).await.unwrap().len(), 1);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_checks_the_version_and_applies_all_or_nothing() {
+    let server = TestServer::start().await;
+    let client = server.unix();
+    let message = client.publish(&titled("hello")).await.unwrap();
+
+    let updated = client
+        .patch(
+            &message.id,
+            &PatchRequest {
+                if_version: 1,
+                ops: vec![
+                    Op::AddRecipient(Address::new(AddressKind::Bot, "triage")),
+                    Op::SetStatus(Status::Triage),
+                    Op::AddLabel("ci".into()),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.version, 2);
+    assert_eq!(updated.status, Status::Triage);
+
+    let stale = client
+        .patch(
+            &message.id,
+            &PatchRequest {
+                if_version: 1,
+                ops: vec![Op::SetStatus(Status::Pending)],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(stale.is_conflict());
+    assert_eq!(stale.current().unwrap().version, 2);
+
+    let invalid = client
+        .patch(
+            &message.id,
+            &PatchRequest {
+                if_version: 2,
+                ops: vec![Op::SetStatus(Status::Pending), Op::SetTitle(String::new())],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.status(), Some(422));
+    let unchanged = client.get(&message.id).await.unwrap();
+    assert_eq!(unchanged.version, 2);
+    assert_eq!(unchanged.status, Status::Triage);
+
+    let dismissed = client
+        .patch(
+            &message.id,
+            &PatchRequest {
+                if_version: 2,
+                ops: vec![
+                    Op::SetStatus(Status::Done),
+                    Op::SetResolution(Resolution::Dismissed),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dismissed.resolution, Some(Resolution::Dismissed));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_bodies_are_bad_requests() {
+    let server = TestServer::start().await;
+    let message = server.unix().publish(&titled("hello")).await.unwrap();
+
+    let response = raw_unix(
+        &server.socket,
+        &format!(
+            "PATCH /v1/messages/{} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{{\"ops\":[]}}",
+            message.id
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.contains("if_version"), "{response}");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_and_replies() {
+    let server = TestServer::start().await;
+    let client = server.unix();
+    let message = client
+        .publish(&PublishRequest {
+            sender: Some(Address::new(AddressKind::Hc, "t12")),
+            questions: vec![Question {
+                id: "q1".into(),
+                prompt: "Roll back?".into(),
+                context: None,
+                choices: vec!["Roll back".into(), "Wait".into()],
+                recommended: None,
+                multi: false,
+            }],
+            ..titled("Deploy failed")
+        })
+        .await
+        .unwrap();
+
+    let bad = client
+        .answer(
+            &message.id,
+            &AnswerRequest {
+                if_version: None,
+                answers: vec![Answer {
+                    question: "q1".into(),
+                    selected: vec!["Maybe".into()],
+                    other: None,
+                    note: None,
+                }],
+                done: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad.status(), Some(422));
+
+    let answered = client
+        .answer(
+            &message.id,
+            &AnswerRequest {
+                if_version: Some(1),
+                answers: vec![Answer {
+                    question: "q1".into(),
+                    selected: vec!["Roll back".into()],
+                    other: None,
+                    note: Some("after 5pm".into()),
+                }],
+                done: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered.status, Status::Done);
+    assert_eq!(answered.resolution, Some(Resolution::Answered));
+
+    let replied = client
+        .reply(
+            &message.id,
+            &ReplyRequest {
+                from: Some(Address::new(AddressKind::Bot, "triage")),
+                text: Some("Rolled back".into()),
+                answers: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replied.version, 3);
+    let empty = client
+        .reply(&message.id, &ReplyRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(empty.status(), Some(422));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_stream_replays_follows_and_resumes() {
+    let server = TestServer::start().await;
+    let client = server.unix();
+    let first = client.publish(&titled("first")).await.unwrap();
+
+    let mut all = client.events(Some(0)).await.unwrap();
+    let mut live = client.events(None).await.unwrap();
+    let event = next_event(&mut all).await;
+    assert_eq!(event.seq, 1);
+    assert_eq!(event.message.id, first.id);
+    assert_eq!(event.change.event.name(), "created");
+
+    client
+        .patch(
+            &first.id,
+            &PatchRequest {
+                if_version: 1,
+                ops: vec![Op::SetStatus(Status::Pending)],
+            },
+        )
+        .await
+        .unwrap();
+    for stream in [&mut all, &mut live] {
+        let event = next_event(stream).await;
+        assert_eq!(event.seq, 2);
+        assert_eq!(event.change.event.name(), "updated");
+        assert_eq!(event.message.status, Status::Pending);
+        assert!(event.message.history.is_empty());
+    }
+
+    let second = client.publish(&titled("second")).await.unwrap();
+    let mut resumed = client.events(Some(2)).await.unwrap();
+    let event = next_event(&mut resumed).await;
+    assert_eq!(event.seq, 3);
+    assert_eq!(event.message.id, second.id);
+
+    let response = raw_unix_head(
+        &server.socket,
+        "GET /v1/events HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 2\r\n\r\n",
+        "\"seq\":3",
+    )
+    .await;
+    assert!(response.contains("id: 3\n"), "{response}");
+    assert!(response.contains("event: created\n"), "{response}");
+
+    assert_eq!(next_event(&mut all).await.seq, 3);
+    server.stop().await;
+    assert!(
+        timeout(Duration::from_secs(5), all.next())
+            .await
+            .unwrap()
+            .is_none(),
+        "shutdown ends the stream"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_requires_the_bearer_token() {
+    let server = TestServer::start().await;
+
+    let health = server.tcp(Some(TOKEN)).health().await.unwrap();
+    assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
+
+    for client in [server.tcp(None), server.tcp(Some("wrong"))] {
+        assert_eq!(client.health().await.unwrap_err().status(), Some(401));
+        assert_eq!(
+            client.events(Some(0)).await.unwrap_err().status(),
+            Some(401)
+        );
+        assert_eq!(
+            client.publish(&titled("x")).await.unwrap_err().status(),
+            Some(401)
+        );
+    }
+    assert_eq!(
+        server
+            .tcp(Some(TOKEN))
+            .publish(&titled("over tcp"))
+            .await
+            .unwrap()
+            .version,
+        1
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_without_a_token_does_not_start() {
+    let dir = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
+    let config = Config {
+        token_file: None,
+        token_env: Some("HC_INBOX_TEST_TOKEN_THAT_IS_NOT_SET".into()),
+        ..config(&dir)
+    };
+    let err = Server::bind(&config).await.err().unwrap();
+    assert!(err.to_string().contains("no token"), "{err}");
+    assert!(!dir.path().join("s.sock").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socket_is_private_and_removed_on_stop() {
+    let server = TestServer::start().await;
+    let mode = std::fs::metadata(&server.socket)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let socket = server.socket.clone();
+    server.stop().await;
+    assert!(!socket.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_server_on_the_same_database_fails_and_state_survives_a_restart() {
+    let server = TestServer::start().await;
+    let id = server.unix().publish(&titled("keep me")).await.unwrap().id;
+
+    let err = Server::bind(&config(&server.dir)).await.err().unwrap();
+    assert!(
+        format!("{err:#}").contains("inbox.redb"),
+        "fails on the database: {err:#}"
+    );
+    assert!(
+        server.socket.exists(),
+        "the running server keeps its socket"
+    );
+
+    let dir = server.stop().await;
+    std::os::unix::net::UnixListener::bind(dir.path().join("s.sock")).unwrap();
+    let server = TestServer::start_in(dir).await;
+    let message = server.unix().get(&id).await.unwrap();
+    assert_eq!(message.title, "keep me");
+    assert_eq!(server.unix().health().await.unwrap().last_seq, 1);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_client_works_over_both_listeners() {
+    let server = TestServer::start().await;
+    let socket = server.socket.clone();
+    let tcp = server.tcp.clone();
+    tokio::task::spawn_blocking(move || {
+        let unix = blocking::Client::new(Endpoint::Unix(socket)).unwrap();
+        let message = unix.publish(&titled("blocking")).unwrap();
+        let mut events = unix.events(Some(0)).unwrap();
+        assert_eq!(events.next().unwrap().unwrap().message.id, message.id);
+
+        let tcp = blocking::Client::new(Endpoint::Tcp {
+            authority: tcp,
+            token: Some(TOKEN.into()),
+        })
+        .unwrap();
+        assert_eq!(tcp.get(&message.id).unwrap().title, "blocking");
+    })
+    .await
+    .unwrap();
+    server.stop().await;
+}
+
+async fn raw_unix(socket: &PathBuf, request: &str) -> String {
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+/// Reads a streaming response until it contains `until`.
+async fn raw_unix_head(socket: &PathBuf, request: &str, until: &str) -> String {
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !String::from_utf8_lossy(&response).contains(until) {
+        let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            n > 0,
+            "closed early: {}",
+            String::from_utf8_lossy(&response)
+        );
+        response.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8_lossy(&response).into_owned()
+}
