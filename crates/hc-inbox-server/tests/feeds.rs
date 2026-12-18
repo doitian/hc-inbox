@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -274,8 +274,23 @@ async fn websocket_feed_acknowledges_saved_items_and_drops_replays() {
     .await;
     assert_eq!(
         inbox.titles("hooks").await[3..],
-        ["7", "no id, first", "no id, second"]
+        [
+            "7",
+            "{\n  \"event\": \"message\",\n  \"id\": \"e\",\n  \"seq\": 6\n}",
+            "no id, first",
+            "no id, second"
+        ]
     );
+
+    let largest = "\u{1}".repeat(512 << 10);
+    worker.push(9, "largest", &largest);
+    worker.kick.notify_one();
+    until("the largest body acknowledged", || async {
+        worker.unacked() == 0
+    })
+    .await;
+    let messages = inbox.messages("hooks").await;
+    assert_eq!(messages.last().unwrap().body, largest);
 
     until("a ping", || async {
         worker.pings.load(Ordering::SeqCst) > 0
@@ -321,6 +336,7 @@ async fn websocket_feed_without_ack_takes_each_text_frame() {
 #[derive(Default)]
 struct SseMock {
     last_event_ids: Mutex<Vec<Option<String>>>,
+    clear: std::sync::atomic::AtomicBool,
 }
 
 async fn sse(State(mock): State<Arc<SseMock>>, headers: HeaderMap) -> Response {
@@ -330,11 +346,17 @@ async fn sse(State(mock): State<Arc<SseMock>>, headers: HeaderMap) -> Response {
     let last = headers
         .get("last-event-id")
         .map(|value| value.to_str().unwrap().to_string());
-    mock.last_event_ids.lock().unwrap().push(last.clone());
-    let body = match last.as_deref() {
-        None => ": hello\n\nid: 1\ndata: {\"t\":\"one\"}\n\nid: 2\ndata: two\n\n",
-        Some("2") => "id: 2\ndata: two again\n\nid: 3\r\nevent: x\r\ndata: three\r\n\r\n",
-        Some(_) => "",
+    let earlier = {
+        let mut ids = mock.last_event_ids.lock().unwrap();
+        ids.push(last.clone());
+        ids.iter().filter(|id| **id == last).count() - 1
+    };
+    let body = match (last.as_deref(), earlier) {
+        (None, 0) => ": hello\n\nid: 1\ndata: {\"t\":\"one\"}\n\nid: 2\ndata: two\n\n",
+        (Some("2"), 0) => "data: {\"t\":\"between\"}\n\n",
+        (Some("2"), _) => "id: 2\ndata: two again\n\nid: 3\r\nevent: x\r\ndata: three\r\n\r\n",
+        (Some("3"), _) if mock.clear.load(Ordering::SeqCst) => "id\ndata: cleared\n\n",
+        _ => "",
     };
     ([("content-type", "text/event-stream")], body).into_response()
 }
@@ -350,45 +372,39 @@ async fn sse_feed_resumes_with_last_event_id_across_restarts() {
     .await;
     let feed =
         format!("name = \"events\"\nurl = \"{url}/events\"\ntransport = \"sse\"\ntitle = \"/t\"");
+    let ids = || mock.last_event_ids.lock().unwrap().clone();
     let inbox = Inbox::start(&feed).await;
-    let titles = inbox.wait_for_titles("events", 3).await;
-    assert_eq!(titles, ["one", "two", "three"]);
+    let titles = inbox.wait_for_titles("events", 4).await;
+    assert_eq!(titles, ["one", "two", "between", "three"]);
     until("a request resuming after 3", || async {
-        mock.last_event_ids
-            .lock()
-            .unwrap()
-            .contains(&Some("3".into()))
+        ids().contains(&Some("3".into()))
     })
     .await;
     let dir = inbox.stop().await;
-    assert_eq!(
-        mock.last_event_ids.lock().unwrap()[..2],
-        [None, Some("2".into())]
-    );
+    let id = |id: &str| Some(id.to_string());
+    assert_eq!(ids()[..4], [None, id("2"), id("2"), id("3")]);
 
-    let seen = mock.last_event_ids.lock().unwrap().len();
+    let seen = ids().len();
     let inbox = Inbox::start_in(dir, &feed).await;
     until("a request after the restart", || async {
-        mock.last_event_ids.lock().unwrap().len() > seen
+        ids().len() > seen
     })
     .await;
-    assert_eq!(
-        mock.last_event_ids.lock().unwrap()[seen],
-        Some("3".to_string())
-    );
-    assert_eq!(inbox.titles("events").await.len(), 3);
+    assert_eq!(ids()[seen], id("3"));
+
+    mock.clear.store(true, Ordering::SeqCst);
+    inbox.wait_for_titles("events", 5).await;
+    until("a request without an ID", || async {
+        ids()[seen..].contains(&None)
+    })
+    .await;
+    assert_eq!(inbox.titles("events").await[4], "cleared");
     inbox.stop().await;
 }
 
 #[derive(Default)]
 struct NdjsonMock {
-    afters: Mutex<Vec<Option<String>>>,
-}
-
-#[derive(serde::Deserialize)]
-struct After {
-    after: Option<String>,
-    token: Option<String>,
+    afters: Mutex<Vec<String>>,
 }
 
 #[tokio::test]
@@ -398,10 +414,21 @@ async fn ndjson_feed_resumes_after_its_cursor_and_drops_replays() {
         .route(
             "/items",
             get(
-                |State(mock): State<Arc<NdjsonMock>>, Query(query): Query<After>| async move {
-                    assert_eq!(query.token.as_deref(), Some("kept"));
-                    mock.afters.lock().unwrap().push(query.after.clone());
-                    let after: u64 = query.after.as_deref().map_or(0, |a| a.parse().unwrap());
+                |State(mock): State<Arc<NdjsonMock>>, RawQuery(query): RawQuery| async move {
+                    let query = query.unwrap_or_default();
+                    let pairs: Vec<(String, String)> =
+                        url::form_urlencoded::parse(query.as_bytes())
+                            .into_owned()
+                            .collect();
+                    assert!(pairs.contains(&("token".into(), "kept".into())), "{query}");
+                    let afters: Vec<&str> = pairs
+                        .iter()
+                        .filter(|(key, _)| key == "after")
+                        .map(|(_, value)| value.as_str())
+                        .collect();
+                    assert_eq!(afters.len(), 1, "{query}");
+                    mock.afters.lock().unwrap().push(afters[0].to_string());
+                    let after: u64 = afters[0].parse().unwrap();
                     // Resends the last item it was told about, as an at-least-once feed may.
                     (after.saturating_sub(1)..3)
                         .map(|seq| {
@@ -414,16 +441,16 @@ async fn ndjson_feed_resumes_after_its_cursor_and_drops_replays() {
         .with_state(mock.clone());
     let url = serve_mock(router).await;
     let inbox = Inbox::start(&format!(
-        "name = \"items\"\nurl = \"{url}/items?token=kept\"\ntransport = \"ndjson\"\ncursor_field = \"seq\"\ntitle = \"/title\""
+        "name = \"items\"\nurl = \"{url}/items?after=0&token=kept\"\ntransport = \"ndjson\"\ncursor_field = \"seq\"\ntitle = \"/title\""
     ))
     .await;
     let titles = inbox.wait_for_titles("items", 3).await;
     assert_eq!(titles, ["item 1", "item 2", "item 3"]);
     until("a request after 3", || async {
-        mock.afters.lock().unwrap().contains(&Some("3".into()))
+        mock.afters.lock().unwrap().contains(&"3".into())
     })
     .await;
-    assert_eq!(mock.afters.lock().unwrap()[0], None);
+    assert_eq!(mock.afters.lock().unwrap()[0], "0");
     assert_eq!(inbox.titles("items").await.len(), 3);
     inbox.stop().await;
 }
@@ -479,7 +506,7 @@ async fn raw_feed_takes_each_line_or_each_chunk() {
     ))
     .await;
     let titles = inbox.wait_for_titles("chunks", 2).await;
-    assert_eq!(titles[..2], ["first chunk", "{\"x\":1}"]);
+    assert_eq!(titles[..2], ["first chunk", "{\n  \"x\": 1\n}"]);
     inbox.stop().await;
 }
 

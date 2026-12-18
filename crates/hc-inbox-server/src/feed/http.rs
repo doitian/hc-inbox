@@ -9,8 +9,9 @@ use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
 use hc_inbox_proto::sse::SseParser;
 use reqwest::header::{ACCEPT, HeaderValue};
+use url::Url;
 
-use super::item::{parse, scalar};
+use super::item::pointer_text;
 use super::{Feed, Item, Kind, MAX_ITEM};
 use crate::config::Split;
 
@@ -44,19 +45,22 @@ impl Connection {
         let framing = match &feed.kind {
             Kind::Sse => {
                 request = request.header(ACCEPT, "text/event-stream");
-                if let Some(id) = checkpoint.filter(|id| !id.is_empty()) {
-                    match HeaderValue::from_bytes(id.as_bytes()) {
+                let checkpoint = checkpoint.unwrap_or_default();
+                if !checkpoint.is_empty() {
+                    match HeaderValue::from_bytes(checkpoint.as_bytes()) {
                         Ok(id) => request = request.header("Last-Event-ID", id),
-                        Err(_) => tracing::warn!(id, "the last event ID can't be sent"),
+                        Err(_) => {
+                            tracing::warn!(id = checkpoint, "the last event ID can't be sent")
+                        }
                     }
                 }
-                Framing::Sse(SseParser::default())
+                Framing::Sse(SseParser::new(MAX_ITEM).resuming(checkpoint))
             }
             Kind::Ndjson { cursor } => {
                 if cursor.is_some()
                     && let Some(after) = checkpoint
                 {
-                    url.query_pairs_mut().append_pair("after", &after);
+                    set_after(&mut url, &after);
                     request = client.get(url);
                 }
                 request = request.header(ACCEPT, "application/x-ndjson");
@@ -114,6 +118,7 @@ impl Framing {
         match self {
             Self::Sse(parser) => {
                 parser.push(chunk);
+                let skipped = parser.skipped();
                 while let Some(event) = parser.next_event() {
                     ready.push_back(Item {
                         text: event.data,
@@ -122,8 +127,8 @@ impl Framing {
                         ..Default::default()
                     });
                 }
-                if parser.pending() > MAX_ITEM {
-                    bail!("an SSE line is over {MAX_ITEM} bytes");
+                if parser.skipped() > skipped {
+                    tracing::warn!("skipped an SSE event over {MAX_ITEM} bytes");
                 }
             }
             Self::Ndjson {
@@ -137,14 +142,13 @@ impl Framing {
                         text: line,
                         ..Default::default()
                     };
-                    if let Some(pointer) = cursor {
-                        let (value, _) = parse(&item.text);
-                        if let Some(value) = value.pointer(pointer).map(scalar) {
-                            if !*has_id {
-                                item.id = Some(value.clone());
-                            }
-                            item.checkpoint = Some(value);
+                    if let Some(pointer) = cursor
+                        && let Some(value) = pointer_text(&item.text, pointer)
+                    {
+                        if !*has_id {
+                            item.id = Some(value.clone());
                         }
+                        item.checkpoint = Some(value);
                     }
                     ready.push_back(item);
                 }
@@ -170,6 +174,19 @@ impl Framing {
         }
         Ok(())
     }
+}
+
+/// Replaces any `after` in the query, keeping the other parameters.
+fn set_after(url: &mut Url, after: &str) {
+    let others: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "after")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(others)
+        .append_pair("after", after);
 }
 
 /// Splits on LF, dropping a trailing CR and blank lines. A line over [`MAX_ITEM`] bytes is
@@ -272,11 +289,33 @@ mod tests {
     }
 
     #[test]
+    fn set_after_replaces_the_configured_after() {
+        let mut url = Url::parse("http://h/items?after=0&token=kept&after=1").unwrap();
+        set_after(&mut url, "18446744073709551617");
+        assert_eq!(url.query(), Some("token=kept&after=18446744073709551617"));
+    }
+
+    #[test]
+    fn ndjson_cursors_keep_every_digit() {
+        let items = ndjson(
+            Some("/seq"),
+            false,
+            b"{\"seq\":18446744073709551616}\n{\"seq\":18446744073709551617}\n",
+        );
+        let ids: Vec<_> = items.iter().map(|item| item.id.as_deref()).collect();
+        assert_eq!(
+            ids,
+            [Some("18446744073709551616"), Some("18446744073709551617")]
+        );
+        assert_eq!(items[1].checkpoint.as_deref(), Some("18446744073709551617"));
+    }
+
+    #[test]
     fn sse_events_carry_their_own_id_and_the_last_one() {
-        let mut framing = Framing::Sse(SseParser::default());
+        let mut framing = Framing::Sse(SseParser::new(MAX_ITEM).resuming("0"));
         let mut ready = VecDeque::new();
         framing
-            .push(b"id: 1\ndata: a\n\ndata: b\n\n", &mut ready)
+            .push(b"data: z\n\nid: 1\ndata: a\n\ndata: b\n\n", &mut ready)
             .unwrap();
         let found: Vec<_> = ready
             .iter()
@@ -288,6 +327,13 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(found, [("a", Some("1"), Some("1")), ("b", None, Some("1"))]);
+        assert_eq!(
+            found,
+            [
+                ("z", None, Some("0")),
+                ("a", Some("1"), Some("1")),
+                ("b", None, Some("1"))
+            ]
+        );
     }
 }

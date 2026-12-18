@@ -17,7 +17,14 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
-use super::{Feed, FeedTiming, Item, MAX_ITEM};
+use super::{Feed, FeedTiming, Item};
+
+/// The largest body hc-inbox-webhook accepts.
+const WEBHOOK_BODY: usize = 512 << 10;
+
+/// A frame carries the body as a JSON string, where each byte can take up to six (`\u001f`),
+/// plus the rest of the envelope.
+const MAX_FRAME: usize = WEBHOOK_BODY * 6 + (64 << 10);
 
 pub(super) struct Connection {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -58,8 +65,8 @@ impl Connection {
             request.headers_mut().insert(AUTHORIZATION, value);
         }
         let config = tungstenite::protocol::WebSocketConfig::default()
-            .max_message_size(Some(MAX_ITEM * 2))
-            .max_frame_size(Some(MAX_ITEM * 2));
+            .max_message_size(Some(MAX_FRAME))
+            .max_frame_size(Some(MAX_FRAME));
         let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
             request,
             Some(config),
@@ -117,12 +124,12 @@ impl Connection {
             }
             let frame = match serde_json::from_str::<Frame>(&text) {
                 Ok(frame) => frame,
-                Err(err) => match seq_of(&text) {
-                    // Undecodable for good: acknowledging it keeps it from blocking the rest.
-                    Some(seq) => {
-                        tracing::warn!("skipped frame {}: {err}", truncate(&text));
-                        self.ack(seq).await?;
-                        continue;
+                // The whole frame becomes the item, so it is still saved before its
+                // acknowledgement and can't block the frames behind it.
+                Err(err) => match whole_frame(&text) {
+                    Some(item) => {
+                        tracing::warn!("saving undecodable frame {} whole: {err}", truncate(&text));
+                        return Ok(Some(item));
                     }
                     None => bail!("unexpected frame {:?}: {err}", truncate(&text)),
                 },
@@ -159,9 +166,27 @@ impl Connection {
     }
 }
 
-fn seq_of(text: &str) -> Option<u64> {
+/// A `message` frame that doesn't decode, as an item of its own text, when its `seq` can be
+/// read to acknowledge it.
+fn whole_frame(text: &str) -> Option<Item> {
     let frame: Value = serde_json::from_str(text).ok()?;
-    (frame["event"] == "message").then(|| frame["seq"].as_u64())?
+    if frame["event"] != "message" {
+        return None;
+    }
+    let seq = frame["seq"].as_u64()?;
+    let string = |key: &str| {
+        frame[key]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    Some(Item {
+        text: text.to_string(),
+        id: string("id"),
+        checkpoint: Some(seq.to_string()),
+        labels: string("channel").into_iter().collect(),
+        ack: Some(seq),
+    })
 }
 
 /// A failed handshake's HTTP answer says why, where the error alone doesn't.

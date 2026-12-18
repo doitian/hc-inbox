@@ -279,31 +279,42 @@ async fn session(
         };
         let (request, pointer_id) = item::publish_request(feed, &item);
         let id = item.id.clone().or(pointer_id);
-        let saved = blocking(store, {
-            let name = feed.name.clone();
-            let checkpoint = item.checkpoint.clone();
-            move |store| {
-                store.publish_feed_item(&name, id.as_deref(), checkpoint.as_deref(), request)
+        let saved = save(store, feed, &item, id.clone(), request).await?;
+        let saved = match saved {
+            Err(StoreError::Invalid(reason)) => {
+                tracing::warn!(feed = feed.name, "saving the item as text: {reason}");
+                let request = item::fallback_request(feed, &item);
+                save(store, feed, &item, id, request).await?
             }
-        })
-        .await?;
-        match saved {
-            Ok(Some(message)) => {
+            saved => saved,
+        };
+        match saved? {
+            Some(message) => {
                 tracing::debug!(feed = feed.name, id = message.id, "saved");
                 *delivered = true;
             }
-            Ok(None) => tracing::debug!(feed = feed.name, "dropped a replay"),
-            // Refused for good: acknowledging it keeps it from blocking the items behind it.
-            Err(StoreError::Invalid(reason)) => {
-                tracing::warn!(feed = feed.name, "skipped an item: {reason}");
-            }
-            Err(err) => return Err(err.into()),
+            None => tracing::debug!(feed = feed.name, "dropped a replay"),
         }
         tokio::select! {
             saved = connection.saved(&item) => saved?,
             _ = stopped.wait_for(|stop| *stop) => return Ok(Ended::Stopped),
         }
     }
+}
+
+async fn save(
+    store: &Arc<Store>,
+    feed: &Feed,
+    item: &Item,
+    id: Option<String>,
+    request: hc_inbox_proto::PublishRequest,
+) -> Result<crate::store::Result<Option<hc_inbox_proto::Message>>> {
+    let name = feed.name.clone();
+    let checkpoint = item.checkpoint.clone();
+    blocking(store, move |store| {
+        store.publish_feed_item(&name, id.as_deref(), checkpoint.as_deref(), request)
+    })
+    .await
 }
 
 async fn blocking<T: Send + 'static>(

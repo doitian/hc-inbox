@@ -193,9 +193,8 @@ The server subscribes to feeds listed in its config. Each feed has a name, a URL
 | `raw`       | each chunk, or each line, is a message | none                                          |
 
 Each item becomes a message with `source = feed:<name>`, the item in `payload`, and title and body taken from
-configurable JSON pointers (default: the body is the whole item, pretty-printed, and the title its first line).
-Reconnects back off exponentially up to a minute; the server saves each item before it advances the checkpoint, and
-drops replays by the feed's item id.
+configurable JSON pointers (default: the whole item, pretty-printed). Reconnects back off exponentially up to a
+minute; the server saves each item before it advances the checkpoint, and drops replays by the feed's item id.
 
 The keys of a `[[feed]]` table:
 
@@ -203,20 +202,22 @@ The keys of a `[[feed]]` table:
 | ------------------------- | ----------------------------------------------------------------------------------------------- |
 | `name`, `url`, `transport` | Required. A websocket `url` may be `http(s)://`, which becomes `ws(s)://`                      |
 | `token_file`, `token_env` | The bearer token, from a file or an environment variable (the file wins); none when both unset |
-| `title`, `body`           | JSON pointers into the item. The title defaults to the item's first line, cut to 200 characters |
+| `title`, `body`           | JSON pointers into the item; a string is taken as it is, anything else pretty-printed. A blank title becomes `feed:<name>` |
 | `id`                      | A JSON pointer to the item id, for transports without one of their own                          |
-| `cursor_field`            | `ndjson`: a JSON pointer (or top-level field name) to the cursor; also the item id unless `id` is set |
+| `cursor_field`            | `ndjson`: a JSON pointer (or top-level field name) to the cursor; also the item id unless `id` is set. It replaces any `after` already in the `url` |
 | `split`                   | `raw`: `line` (default) or `chunk`                                                              |
 | `ack`                     | `websocket`: the hc-inbox-webhook protocol (default `true`); `false` makes each text frame an item |
 
 The item id comes from the transport where it has one: the webhook frame's `id`, or an SSE event's own `id:` line (an
 event without one is not deduplicated, since the last event ID carries over to it). The checkpoint is the webhook's
 `seq` (the worker itself keeps what is unacknowledged), the SSE last event ID, or the NDJSON cursor; raw feeds have
-none. A payload that isn't JSON (a text frame, a raw line, a non-JSON webhook body) is kept as a JSON string. A
-webhook frame's `channel` becomes a label. Items over 1 MiB are refused. A webhook frame that can't be decoded, or an
-item the store refuses, is logged and still acknowledged, so it can't block the items behind it. Connecting times out
-after 30 seconds. Websocket feeds are pinged every 30 seconds (text `ping` with `ack`, a ping frame without) and
-reconnected after 75 seconds of silence.
+none. Ids and cursors are read from the item's text, so large numbers keep every digit. A payload that isn't JSON (a
+text frame, a raw line, a non-JSON webhook body) is kept as a JSON string. A webhook frame's `channel` becomes a
+label. Lines and SSE events over 1 MiB are skipped; webhook frames may be up to six times the worker's 512 KiB body
+limit, which a fully escaped body needs. Nothing is acknowledged before it is saved: a webhook frame that can't be
+decoded is saved whole, and an item whose message the store refuses is saved again with the feed's source as its title
+and its text as its body. Connecting times out after 30 seconds. Websocket feeds are pinged every 30 seconds (text
+`ping` with `ack`, a ping frame without) and reconnected after 75 seconds of silence.
 
 ## hc-inbox-webhook and its protocol
 
