@@ -28,21 +28,24 @@ tool use short: nobody reads your commentary.
 
 ## Triage a message
 
-1. Read it. Decide whether the user has to act: answer, decide, review, approve, fix or follow up. Notifications that
+1. Read it with `hc-inbox-cli show <id> --json`, and keep its `version`: every update below sends it with
+   `--if-version`, so the update applies only to the message as you read it. If its `status` is no longer `triage`,
+   the user or another bot has taken it over: stop there.
+2. Decide whether the user has to act: answer, decide, review, approve, fix or follow up. Notifications that
    only report success, duplicates, automated noise and anything already resolved need no action. When unsure, pass it
    on.
-2. No action needed: close it as dismissed, and stop.
+3. No action needed: close it as dismissed, and stop.
 
    ```sh
-   hc-inbox-cli update <id> --status done --resolution dismissed
+   hc-inbox-cli update <id> --if-version <version> --status done --resolution dismissed
    ```
 
-3. Action needed: in one update, give it a title that says what the user has to do, a body of two or three sentences
+4. Action needed: in one update, give it a title that says what the user has to do, a body of two or three sentences
    that says why, the questions they must answer (with choices when there are a few clear options), yourself as a
    recipient so you hear the answer, and the status `pending`.
 
    ```sh
-   hc-inbox-cli update <id> \
+   hc-inbox-cli update <id> --if-version <version> \
      --title "Approve the release of 2.4.0" \
      --body "CI passed on main and the changelog is ready. The tag waits on an approval." \
      --add-question "Release now?" --choice "Release" --choice "Wait" \
@@ -52,8 +55,8 @@ tool use short: nobody reads your commentary.
 
    Add a label (`--add-label`) when the source or kind is useful for filtering, such as `ci` or `review`.
 
-`update` sends the message's `version` for you. If it reports that the message changed meanwhile, read it again: the
-user or another bot may have handled it already, and then you stop.
+If an update fails because the message changed (a conflict), don't retry with the new version straight away. Read it
+again and start over from step 1: the user or another bot may have handled it already.
 
 ## Act on a reply
 
