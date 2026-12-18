@@ -64,7 +64,7 @@ A reply tells you what the user chose. Do only what the answer asks and what you
 something you can't do, say so with a reply to the thread instead of guessing:
 
 ```sh
-hc-inbox-cli reply <in_reply_to> --text "Can't do this from here: the release job needs a person to start it."
+hc-inbox-cli reply <in_reply_to> --from bot:triage --text "Can't do this from here: the release job needs a person to start it."
 ```
 
 An answer that needs no further step needs no reply.
