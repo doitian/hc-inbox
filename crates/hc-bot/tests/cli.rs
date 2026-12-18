@@ -754,6 +754,7 @@ fn the_slack_triage_example_is_a_bot() {
         "Ignore",
         "slack-triage-question:",
         "publish --to user --status pending",
+        "--title=\"$(cat \"$d/title\")\"",
     ] {
         assert!(soul.contains(needed), "SOUL.md should mention {needed}");
     }
