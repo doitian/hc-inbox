@@ -1,0 +1,33 @@
+[tools]
+git-cliff = "2.14.2"
+
+[tasks.default]
+run = "cargo build"
+
+[tasks.test]
+run = "cargo test --no-fail-fast --{% for f in usage.filters | default(value=[]) %} {{ f }}{% endfor %}"
+usage = 'arg "[filters]" var=#true'
+
+[tasks.lint]
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.fmt]
+run = "cargo fmt"
+
+[tasks.check]
+description = "Run what CI runs: format check, clippy and tests"
+run = ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test --no-fail-fast"]
+
+[tasks.server]
+description = "Run the server in the foreground with the default config"
+run = "cargo run -p hc-inbox-server --"
+
+[tasks."pre-commit:cargo-fmt"]
+run = "cargo fmt --check"
+
+[tasks.pre-commit]
+depends = ["pre-commit:*"]
+
+[tasks.changelog]
+description = "Regenerate CHANGELOG.md from git history with git-cliff"
+run = "git-cliff -o CHANGELOG.md"
