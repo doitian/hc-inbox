@@ -1,0 +1,37 @@
+[package]
+name = "hc-inbox-server"
+description = "The hc-inbox daemon: owns the message database and serves the API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hc-inbox-server"
+path = "src/main.rs"
+
+[dependencies]
+hc-inbox-proto = { workspace = true, default-features = false }
+anyhow.workspace = true
+async-stream.workspace = true
+axum = { workspace = true, features = ["macros"] }
+clap.workspace = true
+futures-util.workspace = true
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["http1", "server", "server-graceful", "service"] }
+jiff.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+hc-inbox-proto = { workspace = true, features = ["client"] }
+tokio = { workspace = true, features = ["io-util", "time"] }

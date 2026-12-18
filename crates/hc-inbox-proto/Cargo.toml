@@ -1,0 +1,31 @@
+[package]
+name = "hc-inbox-proto"
+description = "Message model, API types and client for hc-inbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["client"]
+client = [
+    "dep:bytes",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:serde_urlencoded",
+    "dep:tokio",
+]
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+bytes = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+serde_urlencoded = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["net", "rt"] }

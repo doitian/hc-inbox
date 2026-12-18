@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["crates/hc-inbox-webhook"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/doitian/hc-inbox"
+
+[workspace.dependencies]
+hc-inbox-proto = { path = "crates/hc-inbox-proto", version = "0.1.0" }
+anyhow = "1"
+async-stream = "0.3"
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jiff = { version = "1", features = ["serde"] }
+redb = "4.3.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+serde_urlencoded = "0.7"
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = "3"

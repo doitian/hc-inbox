@@ -36,15 +36,16 @@ that opens the database while the server holds it fails with "Database already o
 redb 4.3). So clients never read the file. Every client goes through the server's API, and the server pushes changes
 to them, which the TUI needs anyway.
 
-Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `events` (seq → event), `feeds` (feed name →
-checkpoint), `deliveries` (id → delivery state, for retries), `meta` (schema version).
+Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `events` (seq → event), `idempotency`
+(publish key → message id), `feeds` (feed name → checkpoint), `deliveries` (id → delivery state, for retries), `meta`
+(schema version). A change writes the message, its `by_status` entry and its event in one transaction.
 
 ## API
 
 **HTTP/1.1 + JSON**, served by axum on two listeners with the same routes:
 
 - **Unix socket** (default, `$XDG_RUNTIME_DIR/hc-inbox/server.sock` or `~/Library/Caches/hc-inbox/server.sock`,
-  mode 0600). No token: the file permission is the access check.
+  mode 0600; `$HC_INBOX_SOCKET` overrides it). No token: the file permission is the access check.
 - **TCP** (optional, off by default, `listen = "127.0.0.1:7317"`), bearer token required.
 
 HTTP rather than agent-berth's line JSON so the same API works over TCP, from `curl --unix-socket`, and for the event
@@ -60,6 +61,20 @@ stream.
 | `POST /v1/messages/{id}/replies` | Add a reply to the thread, delivered to the recipients                 |
 | `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
 | `GET /v1/health`                 | Version and counts                                                     |
+
+Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 415 (no JSON content type) or 422
+(invalid values). A 409 also
+carries `current`, the message as it is now, so a client can show what changed and retry. A publish that creates a
+message answers 201; a retry with a known `idempotency_key` answers 200 with the message the first one created.
+Lists (most recently updated first, `limit` 100 by default) and events carry messages without their history.
+
+Each event is `{"seq": n, "change": <history entry>, "message": …}`; the SSE `id` is `seq` and the SSE `event` is the
+change's name (`created`, `updated`, …). `after=0` replays everything, a missing `after` (and no `Last-Event-ID`)
+sends only new events; `Last-Event-ID` takes precedence over `after`, since a reconnecting client resends both. On
+shutdown the streams end, and connections still open after a few seconds (a client that stopped reading) are closed.
+`payload` is kept as the exact JSON text it arrived as, so large numbers keep every digit. Events send it with the
+whitespace between tokens removed, so each event is a single SSE `data` line; clients accept CR, LF and CRLF line
+endings as SSE allows. The stream reads from the `events` table, so a reconnect with the last `seq` misses nothing.
 
 ## Message model
 
@@ -106,7 +121,8 @@ new ──forward rule──▶ triage ──bot: needs the user──▶ pendin
  └──no rule matches──▶ pending
 ```
 
-**Updates.** `PATCH` takes a list of operations, applied together, so a bot can do the whole hand-off in one call:
+**Updates.** `PATCH` takes a list of operations, applied together or not at all, so a bot can do the whole hand-off in
+one call:
 
 ```json
 { "if_version": 3, "ops": [
@@ -116,6 +132,11 @@ new ──forward rule──▶ triage ──bot: needs the user──▶ pendin
   { "set_title": "…" }, { "set_body": "…" }, { "add_label": "ci" }
 ] }
 ```
+
+The operations: `add_recipient`, `remove_recipient`, `add_question` (its `id` defaults to the next free `qN`),
+`remove_question`, `set_status`, `set_resolution` (needs status `done`; any other status clears it), `set_title`,
+`set_body`, `add_label`, `remove_label` and `set_review` (`null` removes it). Operations that change nothing record
+nothing. A reply (`POST /replies`) is kept in the history as a `replied` entry.
 
 **Replies carry the sender.** When the user answers and finishes a message, the server builds a reply and delivers it
 to every recipient except the user:
@@ -276,6 +297,11 @@ has neither.
 ## Security
 
 - The Unix socket is 0600; TCP requires a token and binds to loopback unless told otherwise.
+- The database file is 0600 and the folders the server creates for it and the socket are 0700: the file holds every
+  message in the clear, and redb's lock stops a second database open, not a read of the bytes.
+- A server holds an exclusive lock on `<socket>.lock` from startup until it has removed its socket, so two servers
+  can't share a socket path even with different databases. A leftover socket is replaced only when connecting to it is
+  refused.
 - Feed and webhook payloads are untrusted. Bots get them as data in a fenced block, and SOUL.md templates say so.
 - Text typed into a terminal with `hc send` is escaped (as JSON, plus DEL, C1 controls and `<`), so payloads can't inject
   control sequences or close an hc tag.

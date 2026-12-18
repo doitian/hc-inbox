@@ -1,0 +1,783 @@
+use std::fs::{OpenOptions, Permissions};
+use std::ops::Bound;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use anyhow::Context as _;
+use hc_inbox_proto::{
+    Address, AnswerRequest, Counts, Event, HistoryEntry, HistoryEvent, ListQuery, Message, Op,
+    PublishRequest, Reply, ReplyRequest, Resolution, Status,
+};
+use jiff::Timestamp;
+use redb::backends::FileBackend;
+use redb::{
+    Builder, Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction,
+};
+use tokio::sync::watch;
+use ulid::Ulid;
+
+const SCHEMA_VERSION: u64 = 1;
+
+const MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("messages");
+/// (status, updated in ns, id), so a status lists in update order without loading messages.
+const BY_STATUS: TableDefinition<(&str, i128, &str), ()> = TableDefinition::new("by_status");
+const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("events");
+/// Publish idempotency key → message id.
+const IDEMPOTENCY: TableDefinition<&str, &str> = TableDefinition::new("idempotency");
+const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+
+const META_SCHEMA: &str = "schema_version";
+
+pub const MAX_LIST_LIMIT: usize = 1000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("no message {0}")]
+    NotFound(String),
+    #[error("if_version {expected} is stale: the message is at version {}", current.version)]
+    Conflict {
+        expected: u64,
+        current: Box<Message>,
+    },
+    #[error("{0}")]
+    Invalid(String),
+    #[error("database: {0}")]
+    Db(#[from] redb::Error),
+    #[error("stored data: {0}")]
+    Data(#[from] serde_json::Error),
+}
+
+macro_rules! from_redb {
+    ($($error:ty),*) => {
+        $(impl From<$error> for StoreError {
+            fn from(err: $error) -> Self {
+                StoreError::Db(err.into())
+            }
+        })*
+    };
+}
+
+from_redb!(
+    redb::DatabaseError,
+    redb::TransactionError,
+    redb::TableError,
+    redb::StorageError,
+    redb::CommitError
+);
+
+pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+/// The message database. Every change is one write transaction that stores the message, its
+/// status index entry and the event recording it, so the event log never disagrees with the
+/// messages.
+pub struct Store {
+    db: Database,
+    last_seq: watch::Sender<u64>,
+    now: fn() -> Timestamp,
+}
+
+impl Store {
+    /// Fails while another process holds the database. The file is owner-only (0600) and
+    /// missing folders are created 0700, since it holds every message in the clear.
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            crate::create_private_dir(dir)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("open {}", path.display()))?;
+        file.set_permissions(Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod {}", path.display()))?;
+        let db = FileBackend::new(file)
+            .and_then(|backend| Builder::new().create_with_backend(backend))
+            .with_context(|| format!("open {}", path.display()))?;
+        let last_seq = init(&db).with_context(|| format!("initialize {}", path.display()))?;
+        Ok(Self {
+            db,
+            last_seq: watch::Sender::new(last_seq),
+            now: Timestamp::now,
+        })
+    }
+
+    /// Follows the sequence number of the last committed event.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.last_seq.subscribe()
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        *self.last_seq.borrow()
+    }
+
+    /// Returns the message and whether it was created; a known idempotency key returns the
+    /// message it created before.
+    pub fn publish(&self, request: PublishRequest) -> Result<(Message, bool)> {
+        if request.title.trim().is_empty() {
+            return Err(StoreError::Invalid("the title is empty".into()));
+        }
+        if let Some(sender) = &request.sender {
+            sender.validate().map_err(StoreError::Invalid)?;
+        }
+        if request.idempotency_key.as_deref() == Some("") {
+            return Err(StoreError::Invalid("the idempotency key is empty".into()));
+        }
+
+        let now = (self.now)();
+        let mut message = Message {
+            id: format!("msg_{}", Ulid::generate()),
+            version: 1,
+            status: request.status.unwrap_or(Status::New),
+            source: request.source.unwrap_or_else(|| "api".to_string()),
+            sender: request.sender,
+            recipients: Vec::new(),
+            title: request.title,
+            body: request.body,
+            payload: request.payload,
+            labels: Vec::new(),
+            questions: Vec::new(),
+            answers: Vec::new(),
+            review: None,
+            resolution: None,
+            history: Vec::new(),
+            created: now,
+            updated: now,
+        };
+        let ops: Vec<Op> = request
+            .recipients
+            .into_iter()
+            .map(Op::AddRecipient)
+            .chain(request.labels.into_iter().map(Op::AddLabel))
+            .chain(request.questions.into_iter().map(Op::AddQuestion))
+            .chain(request.review.map(|review| Op::SetReview(Some(review))))
+            .collect();
+        message.apply(&ops).map_err(StoreError::Invalid)?;
+        let entry = HistoryEntry {
+            at: now,
+            version: 1,
+            event: HistoryEvent::Created,
+        };
+        message.history.push(entry.clone());
+
+        let txn = self.db.begin_write()?;
+        if let Some(key) = &request.idempotency_key {
+            let existing = {
+                let keys = txn.open_table(IDEMPOTENCY)?;
+                keys.get(key.as_str())?.map(|id| id.value().to_string())
+            };
+            if let Some(id) = existing {
+                let messages = txn.open_table(MESSAGES)?;
+                let message = read_message(&messages, &id)?.ok_or(StoreError::NotFound(id))?;
+                return Ok((message, false));
+            }
+            txn.open_table(IDEMPOTENCY)?
+                .insert(key.as_str(), message.id.as_str())?;
+        }
+        self.commit(txn, None, &message, entry)?;
+        Ok((message, true))
+    }
+
+    pub fn get(&self, id: &str) -> Result<Message> {
+        let txn = self.db.begin_read()?;
+        let messages = txn.open_table(MESSAGES)?;
+        read_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))
+    }
+
+    /// Applies all operations or none. Operations that change nothing record nothing.
+    pub fn patch(&self, id: &str, if_version: u64, ops: Vec<Op>) -> Result<Message> {
+        self.update(id, Some(if_version), |message| {
+            let before = message.clone();
+            message.apply(&ops).map_err(StoreError::Invalid)?;
+            Ok((*message != before).then_some(HistoryEvent::Updated { ops }))
+        })
+    }
+
+    pub fn answer(&self, id: &str, request: AnswerRequest) -> Result<Message> {
+        if request.answers.is_empty() && !request.done {
+            return Err(StoreError::Invalid("no answers".into()));
+        }
+        self.update(id, request.if_version, |message| {
+            let before = message.clone();
+            message
+                .record_answers(&request.answers)
+                .map_err(StoreError::Invalid)?;
+            if request.done {
+                message.status = Status::Done;
+                message.resolution = Some(Resolution::Answered);
+            }
+            Ok((*message != before).then_some(HistoryEvent::Answered {
+                answers: request.answers,
+                done: request.done,
+            }))
+        })
+    }
+
+    pub fn reply(&self, id: &str, request: ReplyRequest) -> Result<Message> {
+        let from = request.from.unwrap_or_else(Address::user);
+        from.validate().map_err(StoreError::Invalid)?;
+        let text = request.text.filter(|text| !text.trim().is_empty());
+        if text.is_none() && request.answers.is_empty() {
+            return Err(StoreError::Invalid("a reply needs text or answers".into()));
+        }
+        self.update(id, None, |message| {
+            Ok(Some(HistoryEvent::Replied {
+                reply: Reply {
+                    in_reply_to: message.id.clone(),
+                    from,
+                    original_sender: message.sender.clone(),
+                    answers: request.answers,
+                    text,
+                    reply_to: format!("hc-inbox-cli reply {} --text …", message.id),
+                },
+            }))
+        })
+    }
+
+    /// The most recently updated first, without their history.
+    pub fn list(&self, query: &ListQuery) -> Result<Vec<Message>> {
+        let recipient = query
+            .recipient
+            .as_deref()
+            .map(str::parse::<Address>)
+            .transpose()
+            .map_err(StoreError::Invalid)?;
+        let limit = query
+            .limit
+            .unwrap_or(ListQuery::DEFAULT_LIMIT)
+            .min(MAX_LIST_LIMIT);
+
+        let txn = self.db.begin_read()?;
+        let index = txn.open_table(BY_STATUS)?;
+        let mut keys: Vec<(i128, String)> = Vec::new();
+        match query.status {
+            Some(status) => {
+                let range = (status.as_str(), i128::MIN, "")..(status.as_str(), i128::MAX, "");
+                for entry in index.range(range)? {
+                    let (key, _) = entry?;
+                    let (_, updated, id) = key.value();
+                    keys.push((updated, id.to_string()));
+                }
+            }
+            None => {
+                for entry in index.iter()? {
+                    let (key, _) = entry?;
+                    let (_, updated, id) = key.value();
+                    keys.push((updated, id.to_string()));
+                }
+            }
+        }
+        keys.sort_unstable_by(|a, b| b.cmp(a));
+
+        let messages = txn.open_table(MESSAGES)?;
+        let mut found = Vec::new();
+        for (_, id) in keys {
+            if found.len() >= limit {
+                break;
+            }
+            let Some(message) = read_message(&messages, &id)? else {
+                continue;
+            };
+            if query
+                .source
+                .as_deref()
+                .is_some_and(|source| message.source != source)
+            {
+                continue;
+            }
+            if recipient
+                .as_ref()
+                .is_some_and(|recipient| !message.has_recipient(recipient))
+            {
+                continue;
+            }
+            found.push(message.summary());
+        }
+        Ok(found)
+    }
+
+    pub fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>> {
+        let txn = self.db.begin_read()?;
+        let events = txn.open_table(EVENTS)?;
+        let mut found = Vec::new();
+        for entry in events
+            .range::<u64>((Bound::Excluded(after), Bound::Unbounded))?
+            .take(limit)
+        {
+            let (_, value) = entry?;
+            found.push(serde_json::from_slice(value.value())?);
+        }
+        Ok(found)
+    }
+
+    pub fn counts(&self) -> Result<Counts> {
+        let txn = self.db.begin_read()?;
+        let index = txn.open_table(BY_STATUS)?;
+        let mut counts = Counts::default();
+        for entry in index.iter()? {
+            let (key, _) = entry?;
+            if let Ok(status) = key.value().0.parse::<Status>() {
+                counts.add(status);
+            }
+        }
+        Ok(counts)
+    }
+
+    /// `change` edits the message and names the history event, or returns `None` when it
+    /// changed nothing.
+    fn update(
+        &self,
+        id: &str,
+        if_version: Option<u64>,
+        change: impl FnOnce(&mut Message) -> Result<Option<HistoryEvent>>,
+    ) -> Result<Message> {
+        let txn = self.db.begin_write()?;
+        let current = {
+            let messages = txn.open_table(MESSAGES)?;
+            read_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))?
+        };
+        if let Some(expected) = if_version
+            && expected != current.version
+        {
+            return Err(StoreError::Conflict {
+                expected,
+                current: Box::new(current),
+            });
+        }
+        let mut next = current.clone();
+        let Some(event) = change(&mut next)? else {
+            return Ok(current);
+        };
+        next.version += 1;
+        next.updated = (self.now)().max(current.updated);
+        let entry = HistoryEntry {
+            at: next.updated,
+            version: next.version,
+            event,
+        };
+        next.history.push(entry.clone());
+        self.commit(txn, Some(&current), &next, entry)?;
+        Ok(next)
+    }
+
+    fn commit(
+        &self,
+        txn: WriteTransaction,
+        old: Option<&Message>,
+        message: &Message,
+        change: HistoryEntry,
+    ) -> Result<()> {
+        let seq = {
+            txn.open_table(MESSAGES)?
+                .insert(message.id.as_str(), serde_json::to_vec(message)?.as_slice())?;
+
+            let mut index = txn.open_table(BY_STATUS)?;
+            if let Some(old) = old {
+                index.remove(index_key(old))?;
+            }
+            index.insert(index_key(message), ())?;
+
+            let mut events = txn.open_table(EVENTS)?;
+            let seq = last_key(&events)? + 1;
+            let event = Event {
+                seq,
+                change,
+                message: message.summary(),
+            };
+            events.insert(seq, serde_json::to_vec(&event)?.as_slice())?;
+            seq
+        };
+        txn.commit()?;
+        self.last_seq.send_if_modified(|last| {
+            let advanced = seq > *last;
+            if advanced {
+                *last = seq;
+            }
+            advanced
+        });
+        Ok(())
+    }
+}
+
+fn init(db: &Database) -> Result<u64> {
+    let txn = db.begin_write()?;
+    let last_seq = {
+        let mut meta = txn.open_table(META)?;
+        let schema = meta.get(META_SCHEMA)?.map(|value| value.value());
+        match schema {
+            None => {
+                meta.insert(META_SCHEMA, SCHEMA_VERSION)?;
+            }
+            Some(SCHEMA_VERSION) => {}
+            Some(other) => {
+                return Err(StoreError::Invalid(format!(
+                    "the database has schema version {other}; this server knows {SCHEMA_VERSION}"
+                )));
+            }
+        }
+        txn.open_table(MESSAGES)?;
+        txn.open_table(BY_STATUS)?;
+        txn.open_table(IDEMPOTENCY)?;
+        let events = txn.open_table(EVENTS)?;
+        last_key(&events)?
+    };
+    txn.commit()?;
+    Ok(last_seq)
+}
+
+fn last_key(events: &Table<u64, &[u8]>) -> Result<u64> {
+    Ok(events.last()?.map(|(key, _)| key.value()).unwrap_or(0))
+}
+
+fn index_key(message: &Message) -> (&str, i128, &str) {
+    (
+        message.status.as_str(),
+        message.updated.as_nanosecond(),
+        message.id.as_str(),
+    )
+}
+
+fn read_message(
+    messages: &impl ReadableTable<&'static str, &'static [u8]>,
+    id: &str,
+) -> Result<Option<Message>> {
+    match messages.get(id)? {
+        Some(value) => Ok(Some(serde_json::from_slice(value.value())?)),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
+
+    use super::*;
+    use hc_inbox_proto::{AddressKind, Answer, Question};
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("inbox.redb")).unwrap();
+        (dir, store)
+    }
+
+    fn publish(store: &Store, title: &str) -> Message {
+        store
+            .publish(PublishRequest {
+                title: title.into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn a_fresh_database_and_its_folders_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let path = state.join("hc-inbox/inbox.redb");
+        let _store = Store::open(&path).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&state), 0o700);
+        assert_eq!(mode(&state.join("hc-inbox")), 0o700);
+    }
+
+    #[test]
+    fn payload_numbers_survive_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.redb");
+        let raw = r#"{"big":18446744073709551617,"exact":0.10000000000000000000001}"#;
+        let request: PublishRequest =
+            serde_json::from_str(&format!(r#"{{"title":"t","payload":{raw}}}"#)).unwrap();
+        let id = {
+            let store = Store::open(&path).unwrap();
+            store.publish(request).unwrap().0.id
+        };
+        let store = Store::open(&path).unwrap();
+        let message = store.get(&id).unwrap();
+        assert_eq!(message.payload.unwrap().get(), raw);
+    }
+
+    #[test]
+    fn list_orders_by_full_update_time_within_a_millisecond() {
+        static NOW: AtomicI64 = AtomicI64::new(0);
+        fn clock() -> Timestamp {
+            Timestamp::from_nanosecond(NOW.load(AtomicOrdering::SeqCst).into()).unwrap()
+        }
+        let (_dir, mut store) = store();
+        store.now = clock;
+        let base: i64 = 1_800_000_000_000_000_000;
+        NOW.store(base, AtomicOrdering::SeqCst);
+        let mut ids = [publish(&store, "a").id, publish(&store, "b").id];
+        ids.sort();
+        let [lower, higher] = ids;
+
+        NOW.store(base + 200_000, AtomicOrdering::SeqCst);
+        store
+            .patch(&higher, 1, vec![Op::AddLabel("x".into())])
+            .unwrap();
+        NOW.store(base + 400_000, AtomicOrdering::SeqCst);
+        store
+            .patch(&lower, 1, vec![Op::AddLabel("x".into())])
+            .unwrap();
+
+        let first = store
+            .list(&ListQuery {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(first[0].id, lower);
+        let pending = store
+            .list(&ListQuery {
+                status: Some(Status::New),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pending[0].id, lower);
+    }
+
+    #[test]
+    fn a_second_open_fails_while_the_first_holds_the_file() {
+        let (dir, _store) = store();
+        assert!(Store::open(&dir.path().join("inbox.redb")).is_err());
+    }
+
+    #[test]
+    fn messages_and_events_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.redb");
+        let id = {
+            let store = Store::open(&path).unwrap();
+            let message = publish(&store, "hello");
+            store
+                .patch(&message.id, 1, vec![Op::SetStatus(Status::Pending)])
+                .unwrap();
+            message.id
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.last_seq(), 2);
+        let message = store.get(&id).unwrap();
+        assert_eq!(message.version, 2);
+        assert_eq!(message.history.len(), 2);
+        assert_eq!(publish(&store, "next").version, 1);
+        assert_eq!(store.last_seq(), 3);
+    }
+
+    #[test]
+    fn status_index_follows_updates() {
+        let (_dir, store) = store();
+        let message = publish(&store, "hello");
+        store
+            .patch(&message.id, 1, vec![Op::SetStatus(Status::Pending)])
+            .unwrap();
+        let by = |status| {
+            store
+                .list(&ListQuery {
+                    status: Some(status),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len()
+        };
+        assert_eq!(by(Status::New), 0);
+        assert_eq!(by(Status::Pending), 1);
+        assert_eq!(
+            store.counts().unwrap(),
+            Counts {
+                pending: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn list_orders_by_update_and_filters() {
+        let (_dir, store) = store();
+        let first = publish(&store, "first");
+        let second = store
+            .publish(PublishRequest {
+                title: "second".into(),
+                source: Some("feed:github".into()),
+                recipients: vec![Address::new(AddressKind::Bot, "triage")],
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store
+            .patch(&first.id, 1, vec![Op::AddLabel("ci".into())])
+            .unwrap();
+
+        let ids = |query: ListQuery| -> Vec<String> {
+            store
+                .list(&query)
+                .unwrap()
+                .into_iter()
+                .map(|message| message.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(ListQuery::default()),
+            [first.id.clone(), second.id.clone()]
+        );
+        assert_eq!(
+            ids(ListQuery {
+                limit: Some(1),
+                ..Default::default()
+            }),
+            std::slice::from_ref(&first.id)
+        );
+        assert_eq!(
+            ids(ListQuery {
+                source: Some("feed:github".into()),
+                ..Default::default()
+            }),
+            std::slice::from_ref(&second.id)
+        );
+        assert_eq!(
+            ids(ListQuery {
+                recipient: Some("bot:triage".into()),
+                ..Default::default()
+            }),
+            std::slice::from_ref(&second.id)
+        );
+        assert!(
+            store.list(&ListQuery::default()).unwrap()[0]
+                .history
+                .is_empty()
+        );
+        assert!(matches!(
+            store.list(&ListQuery {
+                recipient: Some("mail:x".into()),
+                ..Default::default()
+            }),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn idempotency_key_returns_the_first_message() {
+        let (_dir, store) = store();
+        let request = PublishRequest {
+            title: "once".into(),
+            idempotency_key: Some("k1".into()),
+            ..Default::default()
+        };
+        let (first, created) = store.publish(request.clone()).unwrap();
+        assert!(created);
+        let (again, created) = store.publish(request).unwrap();
+        assert!(!created);
+        assert_eq!(again.id, first.id);
+        assert_eq!(store.last_seq(), 1);
+        assert_eq!(store.list(&ListQuery::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stale_version_conflicts_and_failed_ops_change_nothing() {
+        let (_dir, store) = store();
+        let message = publish(&store, "hello");
+        let err = store
+            .patch(&message.id, 7, vec![Op::SetStatus(Status::Pending)])
+            .unwrap_err();
+        match err {
+            StoreError::Conflict { expected, current } => {
+                assert_eq!(expected, 7);
+                assert_eq!(current.version, 1);
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+
+        let err = store
+            .patch(
+                &message.id,
+                1,
+                vec![Op::SetStatus(Status::Pending), Op::SetTitle(String::new())],
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Invalid(_)));
+        let unchanged = store.get(&message.id).unwrap();
+        assert_eq!(unchanged.status, Status::New);
+        assert_eq!(unchanged.version, 1);
+        assert_eq!(store.last_seq(), 1);
+    }
+
+    #[test]
+    fn no_op_patch_records_nothing() {
+        let (_dir, store) = store();
+        let message = publish(&store, "hello");
+        let same = store
+            .patch(&message.id, 1, vec![Op::SetTitle("hello".into())])
+            .unwrap();
+        assert_eq!(same.version, 1);
+        assert_eq!(store.last_seq(), 1);
+    }
+
+    #[test]
+    fn answers_and_replies_are_recorded() {
+        let (_dir, store) = store();
+        let message = store
+            .publish(PublishRequest {
+                title: "Deploy failed".into(),
+                sender: Some(Address::new(AddressKind::Hc, "t12")),
+                questions: vec![Question {
+                    id: String::new(),
+                    prompt: "Roll back?".into(),
+                    context: None,
+                    choices: vec!["Roll back".into(), "Wait".into()],
+                    recommended: Some("Roll back".into()),
+                    multi: false,
+                }],
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        let answered = store
+            .answer(
+                &message.id,
+                AnswerRequest {
+                    if_version: Some(1),
+                    answers: vec![Answer {
+                        question: "q1".into(),
+                        selected: vec!["Roll back".into()],
+                        other: None,
+                        note: None,
+                    }],
+                    done: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(answered.status, Status::Done);
+        assert_eq!(answered.resolution, Some(Resolution::Answered));
+
+        let replied = store
+            .reply(
+                &message.id,
+                ReplyRequest {
+                    from: Some(Address::new(AddressKind::Bot, "triage")),
+                    text: Some("Rolled back".into()),
+                    answers: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(replied.version, 3);
+        let HistoryEvent::Replied { reply } = &replied.history.last().unwrap().event else {
+            panic!("expected a reply");
+        };
+        assert_eq!(
+            reply.original_sender,
+            Some(Address::new(AddressKind::Hc, "t12"))
+        );
+        assert_eq!(reply.in_reply_to, message.id);
+
+        let events = store.events_after(0, 10).unwrap();
+        let names: Vec<_> = events.iter().map(|e| e.change.event.name()).collect();
+        assert_eq!(names, ["created", "answered", "replied"]);
+        assert_eq!(store.events_after(2, 10).unwrap()[0].seq, 3);
+        assert!(events.iter().all(|event| event.message.history.is_empty()));
+    }
+}
