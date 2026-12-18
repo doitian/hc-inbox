@@ -22,9 +22,7 @@ pub struct Item {
     pub body: String,
 }
 
-pub fn open_frame(time: i64) -> String {
-    serde_json::json!({ "event": "open", "time": time }).to_string()
-}
+pub const OPEN_FRAME: &str = r#"{"event":"open"}"#;
 
 pub fn message_frame(item: &Item) -> String {
     #[derive(Serialize)]
@@ -100,8 +98,8 @@ mod tests {
                 "message": "{\"n\": 12345678901234567890}",
             })
         );
-        let open: Value = serde_json::from_str(&open_frame(5)).unwrap();
-        assert_eq!(open, json!({ "event": "open", "time": 5 }));
+        let open: Value = serde_json::from_str(OPEN_FRAME).unwrap();
+        assert_eq!(open, json!({ "event": "open" }));
     }
 
     #[test]

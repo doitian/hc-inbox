@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 
 port=${HC_INBOX_WEBHOOK_PORT:-8799}
 url=http://127.0.0.1:$port
-read -r -a wrangler <<<"${WRANGLER:-npx --yes wrangler@4}"
+read -r -a wrangler <<<"${WRANGLER:-npx --yes wrangler@4.176.0}"
 tmp=$(mktemp -d)
 
 # Its own process group, so stopping it also stops workerd.

@@ -21,7 +21,7 @@ You need a Cloudflare account (SQLite-backed Durable Objects are on the free pla
 
 ```sh
 rustup target add wasm32-unknown-unknown
-npx wrangler@4 login
+npx wrangler@4.176.0 login
 ```
 
 **Channels.** Add one table per channel to `wrangler.toml`. `secret` names the Worker secret that
@@ -51,13 +51,13 @@ repository, set `CHANNELS` as a secret holding the same object as JSON instead.
 **Secrets.** One for the subscriber, and one for each channel:
 
 ```sh
-openssl rand -hex 32 | npx wrangler@4 secret put SUBSCRIBE_TOKEN
-npx wrangler@4 secret put CI_TOKEN
-npx wrangler@4 secret put DEPLOY_KEY
+openssl rand -hex 32 | npx wrangler@4.176.0 secret put SUBSCRIBE_TOKEN
+npx wrangler@4.176.0 secret put CI_TOKEN
+npx wrangler@4.176.0 secret put DEPLOY_KEY
 ```
 
-Deploy with `npx wrangler@4 deploy` (or `mise run webhook:deploy` from the repository root). The
-build runs `worker-build`, which it installs with `cargo install` the first time. Then point each
+Deploy with `npx wrangler@4.176.0 deploy` (or `mise run webhook:deploy` from the repository
+root). The build runs `worker-build`, which it installs with `cargo install` the first time. Then point each
 sender at `https://hc-inbox-webhook.<account>.workers.dev/hook/<channel>`.
 
 **The server.** Subscribe to the worker in `~/.config/hc-inbox/server.toml`, with the subscribe
@@ -73,7 +73,7 @@ title = "/title"          # a JSON pointer into the body, if the senders have on
 ```
 
 Each webhook becomes a message with source `feed:webhooks`, its channel as a label and its body as
-the payload.
+the payload. Bodies are kept as text: bytes that aren't valid UTF-8 become U+FFFD.
 
 ## Sending a signed webhook
 
@@ -100,10 +100,10 @@ The crate is outside the Cargo workspace. Verification and the frames are plain 
 unit tests; the Worker glue builds for `wasm32-unknown-unknown` only.
 
 ```sh
-cargo test                                   # unit tests; the worker tests skip
+cargo test                                         # unit tests; the worker tests skip
 cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
-scripts/e2e.sh                               # every test, against wrangler dev
-npx wrangler@4 dev --env-file tests/test.env # the worker on :8787 with the test channels
+scripts/e2e.sh                                     # every test, against wrangler dev
+npx wrangler@4.176.0 dev --env-file tests/test.env # the worker on :8787, test channels
 ```
 
 `scripts/e2e.sh` starts `wrangler dev` (workerd, as Miniflare runs it) with the channels and secrets

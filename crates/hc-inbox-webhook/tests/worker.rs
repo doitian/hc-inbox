@@ -33,6 +33,9 @@ const DEPLOY_KEY: &str = "test-deploy-key";
 /// How long a subscriber waits before deciding nothing more is coming.
 const QUIET: Duration = Duration::from_millis(400);
 
+/// How long a subscriber waits for a frame it expects.
+const EXPECT: Duration = Duration::from_secs(15);
+
 static TURN: Mutex<()> = Mutex::const_new(());
 
 /// The worker's URL and this test's turn, or `None` to skip.
@@ -73,12 +76,11 @@ impl Subscriber {
         let (socket, _) =
             tokio_tungstenite::connect_async_with_config(request, Some(config), false).await?;
         let mut subscriber = Self { socket };
-        let open = subscriber.next().await.expect("an open frame");
-        assert_eq!(open["event"], "open", "{open}");
+        assert_eq!(subscriber.expect().await, json!({ "event": "open" }));
         Ok(subscriber)
     }
 
-    /// The next text frame, as JSON when it is, or `None` after [`QUIET`].
+    /// The next text frame, or `None` after `wait`.
     async fn next_text(&mut self, wait: Duration) -> Option<String> {
         loop {
             let frame = timeout(wait, self.socket.next()).await.ok()??.unwrap();
@@ -90,15 +92,33 @@ impl Subscriber {
         }
     }
 
-    async fn next(&mut self) -> Option<Value> {
-        let text = self.next_text(QUIET).await?;
+    async fn next(&mut self, wait: Duration) -> Option<Value> {
+        let text = self.next_text(wait).await?;
         Some(serde_json::from_str(&text).unwrap_or_else(|_| panic!("a JSON frame: {text}")))
     }
 
-    /// Every message frame until the worker goes quiet.
-    async fn messages(&mut self) -> Vec<Value> {
+    async fn expect(&mut self) -> Value {
+        self.next(EXPECT).await.expect("a frame in time")
+    }
+
+    /// `count` message frames, and then nothing more.
+    async fn messages(&mut self, count: usize) -> Vec<Value> {
         let mut frames = Vec::new();
-        while let Some(frame) = self.next().await {
+        for _ in 0..count {
+            let frame = self.expect().await;
+            assert_eq!(frame["event"], "message", "{frame}");
+            frames.push(frame);
+        }
+        if let Some(extra) = self.next(QUIET).await {
+            panic!("more than {count} frames: {extra}");
+        }
+        frames
+    }
+
+    /// Every message frame until the worker goes quiet.
+    async fn rest(&mut self) -> Vec<Value> {
+        let mut frames = Vec::new();
+        while let Some(frame) = self.next(QUIET).await {
             assert_eq!(frame["event"], "message", "{frame}");
             frames.push(frame);
         }
@@ -124,20 +144,40 @@ fn seqs(frames: &[Value]) -> Vec<u64> {
 
 /// Acknowledges everything earlier tests left behind.
 async fn drain(url: &str) {
-    let mut subscriber = Subscriber::connect(url).await;
-    if let Some(last) = seqs(&subscriber.messages().await).last() {
-        subscriber.ack(*last).await;
+    loop {
+        let mut subscriber = Subscriber::connect(url).await;
+        let Some(&last) = seqs(&subscriber.rest().await).last() else {
+            subscriber.close().await;
+            return;
+        };
+        subscriber.ack(last).await;
         sleep(QUIET).await;
+        subscriber.close().await;
     }
-    subscriber.close().await;
 }
 
-/// The message frames a fresh subscriber is replayed, once they stop changing.
-async fn replayed(url: &str) -> Vec<Value> {
+/// The `count` message frames a fresh subscriber is replayed.
+async fn replayed(url: &str, count: usize) -> Vec<Value> {
     let mut subscriber = Subscriber::connect(url).await;
-    let frames = subscriber.messages().await;
+    let frames = subscriber.messages(count).await;
     subscriber.close().await;
     frames
+}
+
+/// Polls until a fresh subscriber is replayed the items with these ids, after acks that take
+/// effect a moment after they are sent.
+async fn until_replayed(url: &str, ids: &[&str]) {
+    let deadline = Instant::now() + EXPECT;
+    loop {
+        let mut subscriber = Subscriber::connect(url).await;
+        let frames = subscriber.rest().await;
+        subscriber.close().await;
+        let got: Vec<_> = frames.iter().map(|f| f["id"].as_str().unwrap()).collect();
+        if got == ids {
+            return;
+        }
+        assert!(Instant::now() < deadline, "replayed {got:?}, not {ids:?}");
+    }
 }
 
 async fn post(url: &str, channel: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, String) {
@@ -213,7 +253,7 @@ async fn bearer_channels_check_their_token() {
     let response = reqwest::get(format!("{url}/other")).await.unwrap();
     assert_eq!(response.status().as_u16(), 404);
 
-    let frames = replayed(&url).await;
+    let frames = replayed(&url, 2).await;
     let channels: Vec<_> = frames.iter().map(|f| f["channel"].clone()).collect();
     assert_eq!(channels, ["ci", "forge"]);
 }
@@ -250,8 +290,7 @@ async fn hmac_channels_check_signature_and_clock_skew() {
     .await;
     assert_eq!(status, 401);
 
-    let frames = replayed(&url).await;
-    assert_eq!(frames.len(), 2);
+    let frames = replayed(&url, 2).await;
     assert!(frames.iter().all(|f| f["channel"] == "deploys"));
     assert!(
         frames
@@ -277,8 +316,7 @@ async fn bodies_up_to_512_kib_are_kept_whole() {
     let (status, text) = post(&url, "ci", &headers, &invalid).await;
     assert_eq!(status, 202, "{text}");
 
-    let frames = replayed(&url).await;
-    assert_eq!(frames.len(), 2);
+    let frames = replayed(&url, 2).await;
     assert_eq!(frames[0]["message"], "\u{1}".repeat(MAX_BODY));
     assert_eq!(frames[1]["message"], "\u{fffd}".repeat(MAX_BODY));
 }
@@ -295,7 +333,7 @@ async fn subscribers_get_unacknowledged_items_until_acknowledged() {
     ];
 
     let mut subscriber = Subscriber::connect(&url).await;
-    let frames = subscriber.messages().await;
+    let frames = subscriber.messages(3).await;
     let got_ids: Vec<_> = frames.iter().map(|f| f["id"].as_str().unwrap()).collect();
     assert_eq!(got_ids, ids);
     let seq = seqs(&frames);
@@ -304,22 +342,18 @@ async fn subscribers_get_unacknowledged_items_until_acknowledged() {
     assert!(frames[0]["time"].as_i64().unwrap() >= now() - 60);
 
     subscriber.send("ping").await;
-    assert_eq!(subscriber.next_text(QUIET).await.as_deref(), Some("pong"));
+    assert_eq!(subscriber.next_text(EXPECT).await.as_deref(), Some("pong"));
 
     let live = post_ci(&url, "live").await;
-    let frame = subscriber.next().await.unwrap();
+    let frame = subscriber.expect().await;
     assert_eq!(frame["id"], live.as_str());
     assert_eq!(frame["message"], "live");
 
     subscriber.ack(seq[1]).await;
     subscriber.send("not an ack").await;
     subscriber.send(r#"{"ack":"3"}"#).await;
-    sleep(QUIET).await;
     subscriber.close().await;
-
-    let frames = replayed(&url).await;
-    let left: Vec<_> = frames.iter().map(|f| f["id"].as_str().unwrap()).collect();
-    assert_eq!(left, [ids[2].as_str(), live.as_str()]);
+    until_replayed(&url, &[&ids[2], &live]).await;
 }
 
 #[tokio::test]
@@ -416,18 +450,6 @@ impl Inbox {
     }
 }
 
-/// Polls until a fresh subscriber is replayed nothing: the server acknowledged everything.
-async fn until_all_acknowledged(url: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let left = replayed(url).await;
-        if left.is_empty() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "still unacknowledged: {left:?}");
-    }
-}
-
 #[tokio::test]
 async fn the_server_websocket_feed_saves_and_acknowledges_webhooks() {
     let Some((url, _turn)) = worker().await else {
@@ -459,7 +481,7 @@ async fn the_server_websocket_feed_saves_and_acknowledges_webhooks() {
     assert_eq!(messages[1].title, "plain text");
     assert_eq!(messages[1].labels, ["deploys"]);
     inbox.stop().await;
-    until_all_acknowledged(&url).await;
+    until_replayed(&url, &[]).await;
 
     post_ci(&url, r#"{"title":"While the server was away"}"#).await;
     let inbox = Inbox::start(&dir, &url).await;
@@ -468,5 +490,5 @@ async fn the_server_websocket_feed_saves_and_acknowledges_webhooks() {
     sleep(QUIET).await;
     assert_eq!(inbox.messages().await.len(), 3);
     inbox.stop().await;
-    until_all_acknowledged(&url).await;
+    until_replayed(&url, &[]).await;
 }

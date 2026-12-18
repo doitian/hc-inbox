@@ -10,7 +10,7 @@ use worker::{
 
 use crate::channel::{Channels, bearer, same_secret};
 use crate::protocol::{
-    Item, MAX_BODY, expiry_cutoff, item_id, message_frame, next_alarm_ms, open_frame, parse_ack,
+    Item, MAX_BODY, OPEN_FRAME, expiry_cutoff, item_id, message_frame, next_alarm_ms, parse_ack,
 };
 
 const INBOX: &str = "INBOX";
@@ -270,7 +270,7 @@ impl Inbox {
     fn subscribe(&self) -> Result<Response> {
         let pair = WebSocketPair::new()?;
         self.state.accept_web_socket(&pair.server);
-        pair.server.send_with_str(open_frame(now_seconds()))?;
+        pair.server.send_with_str(OPEN_FRAME)?;
         let items = self
             .state
             .storage()
