@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 
 use anyhow::{Result, bail};
 use hc_inbox_proto::client::blocking::Client;
-use hc_inbox_proto::{Address, ListQuery, Op, PatchRequest, Question, Resolution, Status};
+use hc_inbox_proto::{Address, ListQuery, Message, Op, PatchRequest, Question, Resolution, Status};
 
 use crate::{print_json, render, update};
 
@@ -60,6 +60,15 @@ fn ask(input: &mut impl BufRead, log: &mut impl Write, prompt: &str) -> Result<O
     Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
+/// The most messages one list returns: triage works through the most recently updated ones, oldest first.
+const WINDOW: usize = 1000;
+
+/// Whether `message` still waits in triage for `recipient`: a bot may have taken it since it was listed.
+fn waiting(message: &Message, recipient: Option<&Address>) -> bool {
+    message.status == Status::Triage
+        && recipient.is_none_or(|recipient| message.has_recipient(recipient))
+}
+
 /// Messages and results go to `out`; prompts and notes to `log`, so `--json` output stays parseable.
 pub fn run(
     client: &Client,
@@ -70,22 +79,42 @@ pub fn run(
     json: bool,
 ) -> Result<()> {
     let mut skipped: HashSet<String> = HashSet::new();
+    let mut warned = false;
     loop {
-        let waiting = client.list(&ListQuery {
+        let listed = client.list(&ListQuery {
             status: Some(Status::Triage),
             recipient: recipient.map(ToString::to_string),
-            limit: Some(1000),
+            limit: Some(WINDOW),
             ..Default::default()
         })?;
-        let Some(next) = waiting
+        let full = listed.len() >= WINDOW;
+        if full && !warned {
+            writeln!(
+                log,
+                "More than {WINDOW} messages wait in triage: this goes through the {WINDOW} most recently updated, oldest first."
+            )?;
+            warned = true;
+        }
+        let Some(next) = listed
             .iter()
             .rev()
             .find(|message| !skipped.contains(&message.id))
         else {
-            writeln!(log, "Nothing left to triage.")?;
+            if full {
+                writeln!(
+                    log,
+                    "Skipped all {} shown; older messages may still wait in triage.",
+                    skipped.len()
+                )?;
+            } else {
+                writeln!(log, "Nothing left to triage.")?;
+            }
             return Ok(());
         };
         let message = client.get(&next.id)?;
+        if !waiting(&message, recipient) {
+            continue;
+        }
         if json {
             print_json(out, &message)?;
         } else {
@@ -218,6 +247,23 @@ mod tests {
         assert!(parse("d now").is_err());
         assert!(parse("y").is_err());
         assert_eq!(parse("x"), Ok(Action::Quit));
+    }
+
+    #[test]
+    fn a_message_taken_since_it_was_listed_no_longer_waits() {
+        let mut message: Message = serde_json::from_value(serde_json::json!({
+            "id": "msg_x", "version": 2, "status": "triage", "source": "api", "title": "t",
+            "recipients": [{ "kind": "bot", "address": "triage" }],
+            "created": "2026-01-02T03:04:05Z", "updated": "2026-01-02T03:04:05Z"
+        }))
+        .unwrap();
+        let triage = Address::new(AddressKind::Bot, "triage");
+        let other = Address::new(AddressKind::Bot, "other");
+        assert!(waiting(&message, None));
+        assert!(waiting(&message, Some(&triage)));
+        assert!(!waiting(&message, Some(&other)));
+        message.status = Status::Pending;
+        assert!(!waiting(&message, None));
     }
 
     #[test]

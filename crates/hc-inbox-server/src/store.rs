@@ -294,8 +294,8 @@ impl Store {
     }
 
     /// Applies all operations or none. Operations that change nothing record nothing. A patch that sets the
-    /// resolution `forwarded` delivers the message to each recipient its operations add, even one it had already;
-    /// otherwise adding a recipient delivers nothing, so a bot can add itself to hear the answer.
+    /// resolution `forwarded` delivers the message to each recipient its operations add and leave in place, even one
+    /// it had already; otherwise adding a recipient delivers nothing, so a bot can add itself to hear the answer.
     pub fn patch(&self, id: &str, if_version: u64, ops: Vec<Op>) -> Result<Message> {
         self.update(id, Some(if_version), |message| {
             let before = message.clone();
@@ -309,6 +309,7 @@ impl Store {
                 let mut to: Vec<Address> = Vec::new();
                 for op in &ops {
                     if let Op::AddRecipient(address) = op
+                        && message.has_recipient(address)
                         && !to.iter().any(|seen| seen.same_target(address))
                     {
                         to.push(address.clone());
@@ -1369,5 +1370,30 @@ mod tests {
         let body: Message = serde_json::from_str(&queued[0].body).unwrap();
         assert_eq!(body.version, forwarded.version);
         assert_eq!(body.resolution, Some(Resolution::Forwarded));
+        for delivery in queued {
+            store
+                .record_attempt(delivery.seq, Outcome::Delivered)
+                .unwrap();
+        }
+
+        let gone = Address::new(AddressKind::Hc, "t9");
+        store
+            .patch(
+                &message.id,
+                forwarded.version,
+                vec![
+                    Op::AddRecipient(gone.clone()),
+                    Op::RemoveRecipient(gone),
+                    Op::AddRecipient(Address::new(AddressKind::Hc, "t6")),
+                    Op::SetResolution(Resolution::Forwarded),
+                    Op::AddLabel("again".into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            targets(&store),
+            [("hc:t6".into(), false)],
+            "an address removed in the same patch is sent nothing"
+        );
     }
 }

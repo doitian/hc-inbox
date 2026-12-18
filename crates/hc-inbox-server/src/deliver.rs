@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -33,9 +34,14 @@ pub const MESSAGE_HEADER: &str = "x-hc-inbox-message";
 /// Errors are cut to this many characters in the history.
 const MAX_ERROR: usize = 500;
 
-/// JSON typed into a terminal longer than this many bytes is shortened: a program argument is limited (128 KiB on
-/// Linux), and the recipient reads the whole message with `hc-inbox-cli show`.
+/// An inbox line typed into a terminal is kept to this many bytes: a program argument is limited (128 KiB on Linux),
+/// and the recipient reads the whole message with `hc-inbox-cli show`.
 const MAX_TYPED: usize = 16 * 1024;
+/// The keys a delivery too long to type still carries: enough to fetch the rest.
+const ENVELOPE_KEYS: &[&str] = &["id", "version", "status", "in_reply_to", "reply_to"];
+/// The first wait before trying again to record an attempt the database refused.
+const RECORD_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_RECORD_BACKOFF: Duration = Duration::from_secs(60);
 /// A shortened delivery keeps this many characters of `body` and `text`.
 const MAX_TYPED_FIELD: usize = 2000;
 
@@ -113,6 +119,7 @@ impl Failure {
 impl Deliverer {
     pub(crate) fn new(config: &Config) -> Result<Self> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(60))
             .user_agent(concat!("hc-inbox-server/", env!("CARGO_PKG_VERSION")))
@@ -133,7 +140,8 @@ impl Deliverer {
         self.timing = timing;
     }
 
-    async fn send(&self, delivery: &Delivery) -> Result<(), Failure> {
+    /// Succeeds with the warning a program printed while it still delivered, such as hc-bot's about a blocked bot.
+    async fn send(&self, delivery: &Delivery) -> Result<Option<String>, Failure> {
         let address = delivery.to.address.as_deref().unwrap_or_default();
         match delivery.to.kind {
             AddressKind::Hc => {
@@ -150,8 +158,8 @@ impl Deliverer {
                 }
                 run(command, Some(&typed(&delivery.body))).await
             }
-            AddressKind::Http => self.post(address, delivery).await,
-            AddressKind::User => Ok(()),
+            AddressKind::Http => self.post(address, delivery).await.map(|()| None),
+            AddressKind::User => Ok(None),
         }
     }
 
@@ -184,6 +192,11 @@ impl Deliverer {
         if status.is_success() {
             return Ok(());
         }
+        if status.is_redirection() {
+            return Err(Failure::permanent(format!(
+                "POST answered {status}: deliveries don't follow redirects, so give the address it redirects to"
+            )));
+        }
         let error = format!("POST answered {status}");
         if status.is_client_error() && !matches!(status.as_u16(), 408 | 425 | 429) {
             Err(Failure::permanent(error))
@@ -209,8 +222,9 @@ pub fn signature(secret: &str, timestamp: &str, body: &str) -> String {
     hex
 }
 
-/// Runs a delivery program, writing `stdin` to it; it fails with what the program printed.
-async fn run(mut command: Command, stdin: Option<&str>) -> Result<(), Failure> {
+/// Runs a delivery program, writing `stdin` to it. It fails with what the program printed, and succeeds with what the
+/// program printed on stderr anyway.
+async fn run(mut command: Command, stdin: Option<&str>) -> Result<Option<String>, Failure> {
     let program = command
         .as_std()
         .get_program()
@@ -241,10 +255,11 @@ async fn run(mut command: Command, stdin: Option<&str>) -> Result<(), Failure> {
         .wait_with_output()
         .await
         .map_err(|err| Failure::retry(format!("{program}: {err}")))?;
-    if output.status.success() {
-        return Ok(());
-    }
     let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        let warning = stderr.trim();
+        return Ok((!warning.is_empty()).then(|| truncate(warning.to_owned())));
+    }
     Err(match error_message(stderr.trim()) {
         Some((message, Some(kind))) if FINAL_HC_ERRORS.contains(&kind.as_str()) => {
             Failure::permanent(message)
@@ -273,26 +288,43 @@ fn error_message(stderr: &str) -> Option<(String, Option<String>)> {
     Some((truncate(message), text("kind")))
 }
 
-/// The JSON to type into a terminal: `body` itself when it is short enough, else without its `payload`, with `body`
-/// and `text` cut and `"truncated": true` added.
+/// Whether `json` fits in an inbox line, measured as it is typed: escaped, with its prefix.
+fn fits(json: &str) -> bool {
+    terminal::inbox_line(json).len() <= MAX_TYPED
+}
+
+/// The JSON to type into a terminal, so its inbox line fits in [`MAX_TYPED`]. `body` itself when it fits; else marked
+/// `"truncated": true`, first without its `payload` and with `body` and `text` cut, and if that is still too long
+/// (a long title, question or answer), only the keys that identify it: the recipient fetches the rest.
 fn typed(body: &str) -> String {
-    if body.len() <= MAX_TYPED {
+    if fits(body) {
         return body.to_owned();
     }
-    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(body) else {
-        return body.to_owned();
+    let fields = match serde_json::from_str(body) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
     };
-    fields.remove("payload");
+    let mut shortened = fields.clone();
+    shortened.remove("payload");
     for key in ["body", "text"] {
-        if let Some(serde_json::Value::String(text)) = fields.get_mut(key)
+        if let Some(serde_json::Value::String(text)) = shortened.get_mut(key)
             && let Some((cut, _)) = text.char_indices().nth(MAX_TYPED_FIELD)
         {
             text.truncate(cut);
             text.push('…');
         }
     }
-    fields.insert("truncated".into(), serde_json::Value::Bool(true));
-    serde_json::Value::Object(fields).to_string()
+    shortened.insert("truncated".into(), serde_json::Value::Bool(true));
+    let shortened = serde_json::Value::Object(shortened).to_string();
+    if fits(&shortened) {
+        return shortened;
+    }
+    let mut envelope: serde_json::Map<String, serde_json::Value> = fields
+        .into_iter()
+        .filter(|(key, value)| ENVELOPE_KEYS.contains(&key.as_str()) && fits(&value.to_string()))
+        .collect();
+    envelope.insert("truncated".into(), serde_json::Value::Bool(true));
+    serde_json::Value::Object(envelope).to_string()
 }
 
 fn truncate(mut text: String) -> String {
@@ -401,8 +433,15 @@ async fn attempt(
         _ = stopped.wait_for(|stop| *stop) => return target,
     };
     let outcome = match result {
-        Ok(Ok(())) => {
-            tracing::info!(message = delivery.message, to = target, "delivered");
+        Ok(Ok(warning)) => {
+            match warning {
+                Some(warning) => tracing::warn!(
+                    message = delivery.message,
+                    to = target,
+                    "delivered, with a warning: {warning}"
+                ),
+                None => tracing::info!(message = delivery.message, to = target, "delivered"),
+            }
             Outcome::Delivered
         }
         Ok(Err(failure)) => failed(&delivery, &target, failure, &timing),
@@ -414,13 +453,42 @@ async fn attempt(
         ),
     };
     let seq = delivery.seq;
-    let recorded = tokio::task::spawn_blocking(move || store.record_attempt(seq, outcome)).await;
-    match recorded {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => tracing::error!("record a delivery: {err}"),
-        Err(err) => tracing::error!("delivery record task failed: {err}"),
-    }
+    let record = || {
+        let store = store.clone();
+        let outcome = outcome.clone();
+        async move {
+            match tokio::task::spawn_blocking(move || store.record_attempt(seq, outcome)).await {
+                Ok(recorded) => recorded.map_err(|err| err.to_string()),
+                Err(err) => Err(format!("the task failed: {err}")),
+            }
+        }
+    };
+    persist(record, RECORD_BACKOFF, &mut stopped).await;
     target
+}
+
+/// Records an attempt, trying again with backoff while the database refuses, as when the disk is full. The address
+/// stays busy meanwhile, so the delivery isn't sent again before its outcome is stored. A stop gives up: the delivery
+/// is then still queued as before the attempt, and is sent again after the next start.
+async fn persist<F, Fut>(mut record: F, backoff: Duration, stopped: &mut watch::Receiver<bool>)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let mut wait = backoff;
+    loop {
+        match record().await {
+            Ok(()) => return,
+            Err(err) => {
+                tracing::error!("record a delivery attempt: {err}; trying again in {wait:?}")
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = stopped.wait_for(|stop| *stop) => return,
+        }
+        wait = (wait * 2).min(MAX_RECORD_BACKOFF);
+    }
 }
 
 fn failed(delivery: &Delivery, target: &str, failure: Failure, timing: &DeliveryTiming) -> Outcome {
@@ -494,6 +562,94 @@ mod tests {
             typed["body"].as_str().unwrap().chars().count(),
             MAX_TYPED_FIELD + 1
         );
+    }
+
+    #[test]
+    fn a_long_title_or_answer_falls_back_to_what_identifies_it() {
+        let message = serde_json::json!({
+            "id": "msg_1",
+            "version": 3,
+            "status": "triage",
+            "title": "t".repeat(140 * 1024),
+            "questions": [{ "id": "q1", "prompt": "p".repeat(10) }],
+        })
+        .to_string();
+        let line = terminal::inbox_line(&typed(&message));
+        assert!(line.len() <= MAX_TYPED, "{} bytes", line.len());
+        let shown: serde_json::Value =
+            serde_json::from_str(line.strip_prefix(terminal::INBOX_PREFIX).unwrap()).unwrap();
+        assert_eq!(
+            shown,
+            serde_json::json!({ "id": "msg_1", "version": 3, "status": "triage", "truncated": true })
+        );
+
+        let reply = serde_json::json!({
+            "in_reply_to": "msg_1",
+            "from": { "kind": "user" },
+            "answers": [{ "question": "q1", "other": "<$".repeat(40 * 1024) }],
+            "reply_to": "hc-inbox-cli reply msg_1 --text …",
+        })
+        .to_string();
+        let line = terminal::inbox_line(&typed(&reply));
+        assert!(line.len() <= MAX_TYPED, "{} bytes", line.len());
+        let shown: serde_json::Value =
+            serde_json::from_str(line.strip_prefix(terminal::INBOX_PREFIX).unwrap()).unwrap();
+        assert_eq!(shown["in_reply_to"], "msg_1");
+        assert_eq!(shown["reply_to"], "hc-inbox-cli reply msg_1 --text …");
+        assert_eq!(shown["truncated"], true);
+        assert!(shown.get("answers").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_warning_from_a_program_that_delivered_is_kept() {
+        let mut warns = Command::new("/bin/sh");
+        warns.args(["-c", "echo 'hc-bot: warning: triage is blocked' >&2"]);
+        assert_eq!(
+            run(warns, None).await.unwrap(),
+            Some("hc-bot: warning: triage is blocked".into())
+        );
+        let mut quiet = Command::new("/bin/sh");
+        quiet.args(["-c", "cat >/dev/null"]);
+        assert_eq!(run(quiet, Some("{}")).await.unwrap(), None);
+        let mut fails = Command::new("/bin/sh");
+        fails.args(["-c", "echo nope >&2; exit 1"]);
+        assert_eq!(run(fails, None).await.unwrap_err().error, "nope");
+    }
+
+    #[tokio::test]
+    async fn a_refused_record_is_tried_again_and_a_stop_ends_it() {
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let (_stop, mut stopped) = watch::channel(false);
+        persist(
+            || {
+                let n = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Err("disk full".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            Duration::from_millis(1),
+            &mut stopped,
+        )
+        .await;
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let (stop, mut stopped) = watch::channel(false);
+        stop.send_replace(true);
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        persist(
+            || {
+                tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err("disk full".to_owned()) }
+            },
+            Duration::from_secs(60),
+            &mut stopped,
+        )
+        .await;
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

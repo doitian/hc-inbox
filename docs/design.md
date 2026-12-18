@@ -310,7 +310,9 @@ automatically, retrying once on a conflict after showing what changed.
 `triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
 action per line: `d` dismiss (done, `dismissed`), `p` pending, `q` a question for the user (a prompt, then choices
 separated by commas) and pending, `f ADDRESS` forward (done, `forwarded`), `s` skip, `x` quit. Each action is one
-`PATCH` pinned to the version shown; on a conflict it says what changed and shows the message again.
+`PATCH` pinned to the version shown; on a conflict it says what changed and shows the message again. A message a bot
+took between the list and the read (no longer in `triage`, or no longer for `--recipient`) is passed over. It looks at
+the 1000 most recently updated messages in `triage` (the API's largest list), and says so when there are more.
 
 ## hc-inbox-tui
 
@@ -368,11 +370,13 @@ when it is published to the recipient or forwarded to it, or a reply (above).
 | ------ | ------------------------------------------------------------------------------------------------------- |
 | `hc`   | `hc send --json -- <address> "[hc-inbox] <JSON>"`, the JSON escaped as the Security section says        |
 | `bot`  | `hc-bot send <name> -` with the JSON on stdin; hc-bot adds the prefix and escapes it the same way       |
-| `http` | `POST <url>` with the JSON as its body, signed (below); a 2xx answer is success                         |
+| `http` | `POST <url>` with the JSON as its body, signed (below); a 2xx answer is success, a redirect a failure   |
 
-JSON typed into a terminal (`hc` and `bot`) over 16 KiB is shortened, since a program argument is limited (128 KiB on
-Linux) and an agent can read the rest with `hc-inbox-cli show`: it loses its `payload`, `body` and `text` keep their
-first 2000 characters, and `"truncated": true` is added. An `http` delivery always carries the whole JSON.
+An inbox line typed into a terminal (`hc` and `bot`) is kept to 16 KiB, measured as typed, since a program argument
+is limited (128 KiB on Linux) and an agent can read the rest with `hc-inbox-cli show`. A longer one is marked
+`"truncated": true`: first it loses its `payload`, and `body` and `text` keep their first 2000 characters; if it is
+still too long (a long title, question or answer), only `id`, `version`, `status`, `in_reply_to` and `reply_to` are
+left. An `http` delivery always carries the whole JSON.
 
 The programs are the config's `hc` (default `$HC_INBOX_HC`, else `hc` on `PATH`) and `hc_bot` (default `hc-bot`
 on `PATH`); a configured `hc` is passed on to hc-bot as `HC_INBOX_HC`. An `http` delivery carries
@@ -386,8 +390,11 @@ none is lost to a crash or a restart. A worker sends them, one at a time per add
 (a bot hears of a message before the user's answer to it), and different addresses in parallel. An attempt may take
 three minutes, since `hc send` waits for a person's unfinished draft and `hc-bot send` may start the bot. A failure is
 retried after 5 seconds, doubling up to 10 minutes, for 10 attempts in all. Some failures are final at once: hc's
-`not_found` (the terminal is gone), an argument list too long for the system, an `http` answer of 4xx (except 408, 425
-and 429), and an `http` address that is not a URL or has no secret to sign it.
+`not_found` (the terminal is gone), an argument list too long for the system, an `http` redirect (it isn't followed,
+so the signed body never goes elsewhere), an `http` answer of 4xx (except 408, 425 and 429), and an `http` address that
+is not a URL or has no secret to sign it. A program that delivers but warns, such as hc-bot about a bot blocked at a
+prompt, has its warning in the server log. If the database refuses to record an attempt, the worker keeps the outcome
+and tries again with backoff; the address waits meanwhile, so nothing is sent twice for it.
 
 Every attempt adds a `delivered` entry to the message's history: `to`, `reply` (true for a reply), `ok`, `attempt`,
 `error`, and `retry_at` when it will be tried again. A delivery entry records what happened without changing the
@@ -410,8 +417,10 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
   refused.
 - Feed and webhook payloads are untrusted. Bots get each message as one escaped JSON line starting with `[hc-inbox] `,
   and SOUL.md templates say that such lines are inbox input, to be treated as data.
-- Text typed into a terminal with `hc send` is escaped (as JSON, plus DEL, C1 controls and `<`), so payloads can't inject
-  control sequences or close an hc tag.
+- Text typed into a terminal with `hc send` is escaped (as JSON, plus DEL, C1 controls, `<`, `$`, `` ` `` and `!`), so
+  payloads can't inject control sequences or close an hc tag. The line is also inert if a shell gets it, as when an
+  agent has exited: each JSON string is a double-quoted shell word with nothing left to expand, and `[hc-inbox]` is no
+  command.
 - `http` deliveries are signed with HMAC-SHA256 over the timestamp and the body, so a receiver can check they came from
   this server and are fresh.
 - Secrets come from the environment or files named in the config, never from the config itself.

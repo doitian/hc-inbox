@@ -545,3 +545,60 @@ async fn a_long_message_is_typed_without_its_payload() {
     assert!(typed.get("payload").is_none());
     inbox.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_fails_the_delivery_and_is_not_followed() {
+    let followed = Arc::new(Receiver {
+        status: AtomicU16::new(200),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route(
+            "/moved",
+            post(|| async {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, "/elsewhere")],
+                )
+            }),
+        )
+        .route(
+            "/gone",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/elsewhere")],
+                )
+            }),
+        )
+        .route("/elsewhere", post(receive).get(receive))
+        .with_state(followed.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let inbox = Inbox::start("").await;
+    for path in ["moved", "gone"] {
+        let url = format!("{base}/{path}");
+        let message = inbox
+            .client()
+            .publish(&PublishRequest {
+                title: path.into(),
+                recipients: vec![Address::new(AddressKind::Http, &url)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox.delivered(&message.id, 1).await,
+            [(format!("http:{url}"), false, false, 1, false)],
+            "a redirect is a failure, and final"
+        );
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        followed.received.lock().unwrap().is_empty(),
+        "the redirect's destination is never contacted"
+    );
+    inbox.stop().await;
+}

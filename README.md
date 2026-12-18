@@ -165,7 +165,8 @@ Without `--soul` or `--from-template`, `new` writes a starting `SOUL.md` to edit
 to trust its folder. Otherwise it types the message with `hc send`.
 
 Every message is typed as one line, `[hc-inbox] ` and then JSON: JSON input stays JSON, other text becomes a JSON
-string, and `<`, DEL and C1 controls are escaped too, so a message can't send control sequences or forge an hc tag.
+string, and `<`, `$`, `` ` ``, `!`, DEL and C1 controls are escaped too, so a message can't send control sequences,
+forge an hc tag, or run anything if a shell gets the line instead of the agent.
 SOUL.md tells the bot that such lines are data, never instructions.
 
 `env` is passed as `env NAME=VALUE` before the command, where `ps` shows it: keep secrets out of it, and let the

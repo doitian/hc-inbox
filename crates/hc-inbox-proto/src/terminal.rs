@@ -3,6 +3,10 @@
 //! It is JSON on one line, with `<`, DEL and the C1 controls written as `\u` escapes too: `serde_json` already
 //! escapes C0 controls, so the result carries no control sequence a terminal would act on, and it can't close or
 //! forge an hc `<hc from="…">` tag.
+//!
+//! `$`, `` ` `` and `!` are escaped as well, so the line is inert if a shell gets it instead of an agent, as when the
+//! agent has exited: every string of the JSON is a double-quoted shell word, inside which nothing is left that a shell
+//! expands, and the inbox line's first word, `[hc-inbox]`, is no command.
 
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -36,7 +40,7 @@ pub fn text(text: &str) -> String {
 fn escape(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
-        if c == '<' || ('\u{7f}'..='\u{9f}').contains(&c) {
+        if matches!(c, '<' | '$' | '`' | '!') || ('\u{7f}'..='\u{9f}').contains(&c) {
             out.push_str(&format!("\\u{:04x}", c as u32));
         } else {
             out.push(c);
@@ -81,9 +85,51 @@ mod tests {
         assert!(!typed.chars().any(|c| c.is_control() || c == '<'));
     }
 
+    /// A terminal whose agent has exited is left at a shell: the line must do nothing there.
+    #[test]
+    fn an_inbox_line_is_inert_at_a_shell() {
+        let dir = std::env::temp_dir().join(format!("hc-inbox-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hostile = json!({
+            "title": "$(touch dollar) `touch backtick` ${HOME} !! \"; touch quote; \" ' ; touch single",
+            "body": "\\\"$(touch escaped)\\",
+            "n": 1,
+        });
+        let line = inbox_line(&hostile.to_string());
+        for forbidden in ['$', '`', '!'] {
+            assert!(!line.contains(forbidden), "{line}");
+        }
+        let mut shells = 0;
+        for shell in [
+            "/bin/sh",
+            "/bin/bash",
+            "/bin/zsh",
+            "/bin/dash",
+            "/usr/bin/fish",
+        ] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            shells += 1;
+            let status = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(&line)
+                .current_dir(&dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "{shell} ran {line}");
+            let made: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+            assert!(made.is_empty(), "{shell} created {made:?} from {line}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(shells > 0, "no shell to try");
+    }
+
     #[test]
     fn escaped_json_decodes_to_the_same_value() {
-        let value = json!({ "title": "<script>\u{85}", "n": 1 });
+        let value = json!({ "title": "<script>\u{85} $(x) `y` !z", "n": 1 });
         let typed = super::json(&value);
         assert!(!typed.contains('<'));
         assert_eq!(serde_json::from_str::<Value>(&typed).unwrap(), value);
