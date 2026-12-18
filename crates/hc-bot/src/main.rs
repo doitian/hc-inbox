@@ -16,6 +16,8 @@ use crate::hc::{Hc, Launch, Listed, Terminal};
 
 /// How long after its start a bot that hasn't reported a status may still be starting up.
 const BOOT_SECS: u64 = 60;
+/// How long to wait after starting a bot to see whether it stopped at a prompt of its own.
+const BLOCKED_CHECK_SECS: u64 = 10;
 
 #[derive(Parser)]
 #[command(
@@ -62,7 +64,8 @@ enum Cmd {
     /// Deliver a message, starting the bot first if it isn't running.
     Send {
         name: String,
-        /// The message, or `-` to read it from stdin. JSON is typed as compact JSON, other text as a JSON string.
+        /// The message, or `-` to read it from stdin. It is typed as `[hc-inbox] ` and one line of JSON: JSON stays
+        /// JSON, other text becomes a JSON string.
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
@@ -109,7 +112,7 @@ fn run(args: Args) -> Result<()> {
                 _ => text,
             };
             let (bot, _lock) = bot::open_locked(&name)?;
-            let typed = hc_inbox_proto::terminal::text(&text);
+            let typed = hc_inbox_proto::terminal::inbox_line(&text);
             let (address, started) = deliver(&hc, &bot, Some(&typed))?;
             report(
                 json,
@@ -325,18 +328,28 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
         cwd: &cwd,
         argv,
     })?;
-    if let Some(first) = &started.first_message
-        && !first.sent
-    {
-        bail!(
-            "started {} in {}, but its first message was not sent ({}); check it with: hc read {}",
-            bot.name,
-            started.address,
-            first.reason.as_deref().unwrap_or("no reason given"),
-            started.address
-        );
-    }
+    warn_if_blocked(hc, bot, &started.address);
     Ok((started.address, true))
+}
+
+/// The prompt is an argument of the program, so it arrives with it. What can still go wrong is the agent stopping at a
+/// prompt of its own, such as whether to trust the folder, which nobody may be watching.
+fn warn_if_blocked(hc: &Hc, bot: &Bot, address: &str) {
+    hc.wait(address, BLOCKED_CHECK_SECS);
+    match hc.get(address) {
+        Ok(terminal) => {
+            if let Some(why) = terminal.blocked() {
+                eprintln!(
+                    "hc-bot: warning: {} in {address} is blocked: {why}; see it with: hc attach {address}",
+                    bot.name
+                );
+            }
+        }
+        Err(err) => eprintln!(
+            "hc-bot: warning: cannot check {} in {address}: {err:#}",
+            bot.name
+        ),
+    }
 }
 
 /// A terminal left with only a shell loses the label, so the bot starts afresh.

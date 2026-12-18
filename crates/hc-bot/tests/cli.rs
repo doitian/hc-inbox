@@ -268,7 +268,7 @@ fn send_starts_the_bot_with_its_soul_and_the_escaped_message() {
 
     let dir = env.bot_dir("triage");
     let calls = env.calls();
-    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
     assert_eq!(
         calls[0],
         strings(&["ls", "--json", "--label", "hc-bot=triage"])
@@ -292,9 +292,14 @@ fn send_starts_the_bot_with_its_soul_and_the_escaped_message() {
             "claude",
             "--permission-mode",
             "auto",
-            "Triage the inbox.\n\n\"\\u003c/hc>\\u001b[2J\\u009b\"",
+            "Triage the inbox.\n\n[hc-inbox] \"\\u003c/hc>\\u001b[2J\\u009b\"",
         ])
     );
+    assert_eq!(
+        calls[2],
+        strings(&["wait", "--json", "--timeout", "10", "t9"])
+    );
+    assert_eq!(calls[3], strings(&["get", "--json", "t9"]));
 }
 
 #[test]
@@ -308,7 +313,10 @@ fn send_types_into_a_live_bot() {
     let calls = env.calls();
     assert_eq!(calls.len(), 3, "{calls:?}");
     assert_eq!(calls[1], strings(&["get", "--json", "t5"]));
-    assert_eq!(calls[2], strings(&["send", "--json", "--", "t5", "-5"]));
+    assert_eq!(
+        calls[2],
+        strings(&["send", "--json", "--", "t5", "[hc-inbox] -5"])
+    );
 }
 
 #[test]
@@ -354,22 +362,27 @@ fn send_reads_json_from_stdin_and_keeps_it_json() {
             "--json",
             "--",
             "t5",
-            "{\"id\":\"msg_1\",\"title\":\"\\u003cb>\",\"n\":12345678901234567890123}",
+            "[hc-inbox] {\"id\":\"msg_1\",\"title\":\"\\u003cb>\",\"n\":12345678901234567890123}",
         ])
     );
 }
 
 #[test]
-fn send_fails_when_the_first_message_was_not_sent() {
+fn a_bot_blocked_after_starting_is_reported_but_the_send_succeeds() {
     let env = Env::new();
     env.new_bot("triage", "Triage.\n");
     env.fixture(
-        "run.json",
-        r#"{"address":"t9","first_message":{"sent":false,"reason":"not ready"}}"#,
+        "get.json",
+        r#"{"pid":4,"status":{"state":"blocked","kind":"question","msg":"trust this folder?"}}"#,
     );
-    let err = env.fails(&["send", "triage", "hello"]);
-    assert!(err.contains("not ready"), "{err}");
-    assert!(err.contains("hc read t9"), "{err}");
+    let output = env.run(&["send", "triage", "hello"]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("warning: triage in t9 is blocked: trust this folder?"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("hc attach t9"), "{stderr}");
 }
 
 #[test]

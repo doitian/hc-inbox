@@ -9,6 +9,14 @@ use serde_json::Value;
 
 use crate::json::compact;
 
+/// Starts each line of inbox input typed into a bot, so it can tell that input from a person's.
+pub const INBOX_PREFIX: &str = "[hc-inbox] ";
+
+/// `text` as one line of inbox input for a bot: the prefix, then [`text`].
+pub fn inbox_line(text: &str) -> String {
+    format!("{INBOX_PREFIX}{}", self::text(text))
+}
+
 /// `value` as one line of JSON that is safe to type into a terminal.
 pub fn json(value: &Value) -> String {
     escape(&value.to_string())
@@ -45,6 +53,15 @@ mod tests {
     #[test]
     fn text_becomes_a_json_string() {
         assert_eq!(text("hello\nworld"), r#""hello\nworld""#);
+    }
+
+    #[test]
+    fn inbox_lines_carry_the_prefix() {
+        assert_eq!(
+            inbox_line("{\"id\": \"msg_1\"}"),
+            r#"[hc-inbox] {"id":"msg_1"}"#
+        );
+        assert_eq!(inbox_line("[hc-inbox] x"), r#"[hc-inbox] "[hc-inbox] x""#);
     }
 
     #[test]

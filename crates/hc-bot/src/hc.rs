@@ -69,9 +69,16 @@ pub struct Terminal {
     #[serde(default)]
     pub reported: Option<bool>,
     #[serde(default)]
-    pub status: Option<serde_json::Value>,
+    pub status: Option<Status>,
     #[serde(default)]
     pub foreground: Option<Foreground>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Status {
+    pub state: String,
+    #[serde(default)]
+    pub msg: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,16 +92,6 @@ pub struct Foreground {
 #[derive(Debug, Deserialize)]
 pub struct Started {
     pub address: String,
-    /// Only template runs report it; the prompt of a plain run is part of its arguments.
-    #[serde(default)]
-    pub first_message: Option<FirstMessage>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct FirstMessage {
-    pub sent: bool,
-    #[serde(default)]
-    pub reason: Option<String>,
 }
 
 pub struct Launch<'a> {
@@ -104,6 +101,15 @@ pub struct Launch<'a> {
 }
 
 impl Terminal {
+    /// What the program says it is waiting for, if it is blocked on a person.
+    pub fn blocked(&self) -> Option<&str> {
+        let status = self
+            .status
+            .as_ref()
+            .filter(|status| status.state == "blocked")?;
+        Some(status.msg.as_deref().unwrap_or("it needs a person"))
+    }
+
     /// Seconds left of `boot_secs` after the start of a program that hasn't reported a status yet: an agent that is
     /// still starting can drop what is typed into it.
     pub fn booting(&self, boot_secs: u64, now_ms: u64) -> Option<u64> {
