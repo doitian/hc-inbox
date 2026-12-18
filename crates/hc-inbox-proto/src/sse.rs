@@ -15,7 +15,7 @@ pub struct SseEvent {
 /// Lines end with CRLF, LF or a lone CR, as the SSE format allows, and a blank line ends an
 /// event. An event without `data` is not dispatched, but its `id` still becomes the last
 /// event ID.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SseParser {
     buf: Vec<u8>,
     /// The last line ended with a CR at the end of the buffer, so an LF that follows
@@ -25,16 +25,52 @@ pub struct SseParser {
     id: Option<String>,
     event: Option<String>,
     data: Option<String>,
+    limit: usize,
+    /// The line being received is over the limit and is dropped up to its end.
+    dropping_line: bool,
+    /// The event being received lost a line or went over the limit, so it won't be
+    /// dispatched.
+    oversized: bool,
+    skipped: usize,
+}
+
+impl Default for SseParser {
+    fn default() -> Self {
+        Self::new(usize::MAX)
+    }
 }
 
 impl SseParser {
+    /// Events whose data, or any of whose lines, is over `limit` bytes are skipped.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            skip_lf: false,
+            last_event_id: String::new(),
+            id: None,
+            event: None,
+            data: None,
+            limit,
+            dropping_line: false,
+            oversized: false,
+            skipped: 0,
+        }
+    }
+
+    /// Starts from the last event ID a reconnecting client sent, so events without an `id`
+    /// of their own keep it.
+    pub fn resuming(mut self, last_event_id: impl Into<String>) -> Self {
+        self.last_event_id = last_event_id.into();
+        self
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
 
-    /// The bytes of the line not yet complete, so a caller can bound it.
-    pub fn pending(&self) -> usize {
-        self.buf.len()
+    /// How many events were skipped for their size.
+    pub fn skipped(&self) -> usize {
+        self.skipped
     }
 
     pub fn next_event(&mut self) -> Option<SseEvent> {
@@ -42,7 +78,12 @@ impl SseParser {
             if line.is_empty() {
                 let id = self.id.take();
                 let event = self.event.take();
-                if let Some(data) = self.data.take() {
+                let data = self.data.take();
+                if std::mem::take(&mut self.oversized) {
+                    self.skipped += 1;
+                    continue;
+                }
+                if let Some(data) = data {
                     return Some(SseEvent {
                         id,
                         last_event_id: self.last_event_id.clone(),
@@ -57,13 +98,22 @@ impl SseParser {
                 None => (line.as_str(), ""),
             };
             match field {
-                "data" => match &mut self.data {
-                    Some(data) => {
-                        data.push('\n');
-                        data.push_str(value);
+                "data" if self.oversized => {}
+                "data" => {
+                    let len = self.data.as_ref().map_or(0, |data| data.len() + 1) + value.len();
+                    if len > self.limit {
+                        self.data = None;
+                        self.oversized = true;
+                    } else {
+                        match &mut self.data {
+                            Some(data) => {
+                                data.push('\n');
+                                data.push_str(value);
+                            }
+                            None => self.data = Some(value.to_string()),
+                        }
                     }
-                    None => self.data = Some(value.to_string()),
-                },
+                }
                 "id" if !value.contains('\0') => {
                     self.last_event_id = value.to_string();
                     self.id = Some(value.to_string());
@@ -76,27 +126,41 @@ impl SseParser {
     }
 
     fn next_line(&mut self) -> Option<String> {
-        if self.skip_lf && !self.buf.is_empty() {
-            if self.buf[0] == b'\n' {
-                self.buf.remove(0);
+        loop {
+            if self.skip_lf && !self.buf.is_empty() {
+                if self.buf[0] == b'\n' {
+                    self.buf.remove(0);
+                }
+                self.skip_lf = false;
             }
-            self.skip_lf = false;
+            let Some(end) = self
+                .buf
+                .iter()
+                .position(|byte| matches!(byte, b'\r' | b'\n'))
+            else {
+                if self.buf.len() > self.limit {
+                    self.buf.clear();
+                    self.dropping_line = true;
+                    self.oversized = true;
+                }
+                return None;
+            };
+            let terminator = match (self.buf[end], self.buf.get(end + 1)) {
+                (b'\r', Some(b'\n')) => 2,
+                (b'\r', None) => {
+                    self.skip_lf = true;
+                    1
+                }
+                _ => 1,
+            };
+            let dropped = std::mem::take(&mut self.dropping_line) || end > self.limit;
+            let line = (!dropped).then(|| String::from_utf8_lossy(&self.buf[..end]).into_owned());
+            self.buf.drain(..end + terminator);
+            match line {
+                Some(line) => return Some(line),
+                None => self.oversized = true,
+            }
         }
-        let end = self
-            .buf
-            .iter()
-            .position(|byte| matches!(byte, b'\r' | b'\n'))?;
-        let terminator = match (self.buf[end], self.buf.get(end + 1)) {
-            (b'\r', Some(b'\n')) => 2,
-            (b'\r', None) => {
-                self.skip_lf = true;
-                1
-            }
-            _ => 1,
-        };
-        let line = String::from_utf8_lossy(&self.buf[..end]).into_owned();
-        self.buf.drain(..end + terminator);
-        Some(line)
     }
 }
 
@@ -164,6 +228,44 @@ mod tests {
             ids,
             [(None, "7"), (Some("8"), "8"), (None, "8"), (Some(""), "")]
         );
+    }
+
+    #[test]
+    fn a_resumed_parser_keeps_the_last_event_id_until_an_id_line_changes_it() {
+        let mut parser = SseParser::default().resuming("2");
+        parser.push(b"data: a\n\nid\ndata: b\n\ndata: c\n\n");
+        let ids: Vec<_> = std::iter::from_fn(|| parser.next_event())
+            .map(|event| (event.data, event.id, event.last_event_id))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("a".into(), None, "2".into()),
+                ("b".into(), Some(String::new()), String::new()),
+                ("c".into(), None, String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn events_over_the_limit_are_skipped_even_in_small_pieces() {
+        let mut parser = SseParser::new(16);
+        let mut found = Vec::new();
+        let mut chunks: Vec<Vec<u8>> = vec![b"data: ok\n\nid: 5\n".to_vec()];
+        chunks.extend((0..10).map(|_| b"data: 12345\n".to_vec()));
+        chunks.push(b"\ndata: 0123456789abcdefXYZ".to_vec());
+        chunks.push(b"0123456789\n\ndata: after\n\n".to_vec());
+        for chunk in chunks {
+            parser.push(&chunk);
+            while let Some(event) = parser.next_event() {
+                found.push((event.data, event.last_event_id));
+            }
+        }
+        assert_eq!(
+            found,
+            [("ok".into(), String::new()), ("after".into(), "5".into())]
+        );
+        assert_eq!(parser.skipped(), 2);
     }
 
     #[test]
