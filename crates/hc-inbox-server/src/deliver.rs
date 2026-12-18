@@ -33,6 +33,15 @@ pub const MESSAGE_HEADER: &str = "x-hc-inbox-message";
 /// Errors are cut to this many characters in the history.
 const MAX_ERROR: usize = 500;
 
+/// JSON typed into a terminal longer than this many bytes is shortened: a program argument is limited (128 KiB on
+/// Linux), and the recipient reads the whole message with `hc-inbox-cli show`.
+const MAX_TYPED: usize = 16 * 1024;
+/// A shortened delivery keeps this many characters of `body` and `text`.
+const MAX_TYPED_FIELD: usize = 2000;
+
+/// hc error kinds that trying again can't fix.
+const FINAL_HC_ERRORS: &[&str] = &["not_found"];
+
 /// How deliveries are retried.
 #[derive(Debug, Clone, Copy)]
 pub struct DeliveryTiming {
@@ -52,7 +61,7 @@ impl Default for DeliveryTiming {
             backoff: Duration::from_secs(5),
             max_backoff: Duration::from_secs(600),
             attempts: 10,
-            timeout: Duration::from_secs(120),
+            timeout: Duration::from_secs(180),
         }
     }
 }
@@ -128,7 +137,7 @@ impl Deliverer {
         let address = delivery.to.address.as_deref().unwrap_or_default();
         match delivery.to.kind {
             AddressKind::Hc => {
-                let text = terminal::inbox_line(&delivery.body);
+                let text = terminal::inbox_line(&typed(&delivery.body));
                 let mut command = Command::new(&self.hc);
                 command.args(["send", "--json", "--", address, &text]);
                 run(command, None).await
@@ -139,7 +148,7 @@ impl Deliverer {
                 if let Some(hc) = &self.hc_for_bot {
                     command.env(HC_ENV, hc);
                 }
-                run(command, Some(&delivery.body)).await
+                run(command, Some(&typed(&delivery.body))).await
             }
             AddressKind::Http => self.post(address, delivery).await,
             AddressKind::User => Ok(()),
@@ -216,9 +225,13 @@ async fn run(mut command: Command, stdin: Option<&str>) -> Result<(), Failure> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command
-        .spawn()
-        .map_err(|err| Failure::retry(format!("cannot run {program}: {err}")))?;
+    let mut child = command.spawn().map_err(|err| {
+        let error = format!("cannot run {program}: {err}");
+        match err.kind() {
+            std::io::ErrorKind::ArgumentListTooLong => Failure::permanent(error),
+            _ => Failure::retry(error),
+        }
+    })?;
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         pipe.write_all(text.as_bytes())
             .await
@@ -232,26 +245,54 @@ async fn run(mut command: Command, stdin: Option<&str>) -> Result<(), Failure> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = error_message(stderr.trim())
-        .unwrap_or_else(|| format!("{program} failed: {}", output.status));
-    Err(Failure::retry(detail))
+    Err(match error_message(stderr.trim()) {
+        Some((message, Some(kind))) if FINAL_HC_ERRORS.contains(&kind.as_str()) => {
+            Failure::permanent(message)
+        }
+        Some((message, _)) => Failure::retry(message),
+        None => Failure::retry(format!("{program} failed: {}", output.status)),
+    })
 }
 
-/// The message of hc's JSON error (`{"error": {"message": …}}`), else the text as it is.
-fn error_message(stderr: &str) -> Option<String> {
+/// The message and kind of hc's JSON error (`{"error": {"kind": …, "message": …}}`), else the text as it is.
+fn error_message(stderr: &str) -> Option<(String, Option<String>)> {
     if stderr.is_empty() {
         return None;
     }
-    let message = serde_json::from_str::<serde_json::Value>(stderr)
+    let error = serde_json::from_str::<serde_json::Value>(stderr)
         .ok()
-        .and_then(|value| {
-            value
-                .pointer("/error/message")
-                .and_then(|message| message.as_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| stderr.to_owned());
-    Some(truncate(message))
+        .and_then(|value| value.get("error").cloned());
+    let text = |key: &str| {
+        error
+            .as_ref()
+            .and_then(|error| error.get(key))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+    };
+    let message = text("message").unwrap_or_else(|| stderr.to_owned());
+    Some((truncate(message), text("kind")))
+}
+
+/// The JSON to type into a terminal: `body` itself when it is short enough, else without its `payload`, with `body`
+/// and `text` cut and `"truncated": true` added.
+fn typed(body: &str) -> String {
+    if body.len() <= MAX_TYPED {
+        return body.to_owned();
+    }
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(body) else {
+        return body.to_owned();
+    };
+    fields.remove("payload");
+    for key in ["body", "text"] {
+        if let Some(serde_json::Value::String(text)) = fields.get_mut(key)
+            && let Some((cut, _)) = text.char_indices().nth(MAX_TYPED_FIELD)
+        {
+            text.truncate(cut);
+            text.push('…');
+        }
+    }
+    fields.insert("truncated".into(), serde_json::Value::Bool(true));
+    serde_json::Value::Object(fields).to_string()
 }
 
 fn truncate(mut text: String) -> String {
@@ -432,12 +473,36 @@ mod tests {
     }
 
     #[test]
+    fn long_typed_messages_lose_their_payload_and_long_text() {
+        let short = r#"{"id":"msg_1","payload":{"a":1}}"#;
+        assert_eq!(typed(short), short);
+
+        let long = serde_json::json!({
+            "id": "msg_1",
+            "version": 3,
+            "title": "t",
+            "body": "b".repeat(5000),
+            "payload": { "blob": "x".repeat(MAX_TYPED) },
+        })
+        .to_string();
+        let typed: serde_json::Value = serde_json::from_str(&typed(&long)).unwrap();
+        assert_eq!(typed["id"], "msg_1");
+        assert_eq!(typed["version"], 3);
+        assert_eq!(typed["truncated"], true);
+        assert!(typed.get("payload").is_none());
+        assert_eq!(
+            typed["body"].as_str().unwrap().chars().count(),
+            MAX_TYPED_FIELD + 1
+        );
+    }
+
+    #[test]
     fn hc_errors_are_read_from_json() {
         assert_eq!(
             error_message(r#"{"error":{"kind":"not_found","message":"no terminal t9"}}"#),
-            Some("no terminal t9".into())
+            Some(("no terminal t9".into(), Some("not_found".into())))
         );
-        assert_eq!(error_message("plain"), Some("plain".into()));
+        assert_eq!(error_message("plain"), Some(("plain".into(), None)));
         assert_eq!(error_message(""), None);
         assert_eq!(truncate("é".repeat(600)).chars().count(), MAX_ERROR + 1);
     }

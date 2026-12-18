@@ -294,8 +294,8 @@ impl Store {
     }
 
     /// Applies all operations or none. Operations that change nothing record nothing. A patch that sets the
-    /// resolution `forwarded` delivers the message to the recipients it adds; other added recipients, such as a bot
-    /// adding itself to hear the answer, get nothing.
+    /// resolution `forwarded` delivers the message to each recipient its operations add, even one it had already;
+    /// otherwise adding a recipient delivers nothing, so a bot can add itself to hear the answer.
     pub fn patch(&self, id: &str, if_version: u64, ops: Vec<Op>) -> Result<Message> {
         self.update(id, Some(if_version), |message| {
             let before = message.clone();
@@ -306,14 +306,15 @@ impl Store {
             let forwards = message.resolution == Some(Resolution::Forwarded)
                 && ops.contains(&Op::SetResolution(Resolution::Forwarded));
             let send = if forwards {
-                Send::Message(
-                    message
-                        .recipients
-                        .iter()
-                        .filter(|recipient| !before.has_recipient(recipient))
-                        .cloned()
-                        .collect(),
-                )
+                let mut to: Vec<Address> = Vec::new();
+                for op in &ops {
+                    if let Op::AddRecipient(address) = op
+                        && !to.iter().any(|seen| seen.same_target(address))
+                    {
+                        to.push(address.clone());
+                    }
+                }
+                Send::Message(to)
             } else {
                 Send::Nothing
             };
@@ -1353,13 +1354,18 @@ mod tests {
                 message.version,
                 vec![
                     Op::AddRecipient(Address::new(AddressKind::Hc, "t5")),
+                    Op::AddRecipient(Address::new(AddressKind::Bot, "triage")),
                     Op::SetStatus(Status::Done),
                     Op::SetResolution(Resolution::Forwarded),
                 ],
             )
             .unwrap();
         let queued = store.deliveries().unwrap();
-        assert_eq!(targets(&store), [("hc:t5".into(), false)]);
+        assert_eq!(
+            targets(&store),
+            [("hc:t5".into(), false), ("bot:triage".into(), false)],
+            "a forward reaches a recipient the message already had"
+        );
         let body: Message = serde_json::from_str(&queued[0].body).unwrap();
         assert_eq!(body.version, forwarded.version);
         assert_eq!(body.resolution, Some(Resolution::Forwarded));

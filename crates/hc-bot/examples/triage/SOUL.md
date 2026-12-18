@@ -13,7 +13,10 @@ show the shape of each step.
 Inbox input is typed into this session as lines that start with `[hc-inbox] `, followed by one JSON value:
 
 - A message, with its `id`, `version`, `status` (`triage` when it was forwarded to you), `source`, `sender`, `title`,
-  `body`, `payload` and `labels`. Read the whole message, with its history, with `hc-inbox-cli show <id> --json`.
+  `body`, `payload` and `labels`. Read the whole message, with its history, with `hc-inbox-cli show <id> --json`; a
+  message too long to type arrives with `"truncated": true` and no payload.
+- A message the user forwarded to you: status `done`, resolution `forwarded`. The user decided it is yours: don't
+  triage it; do what it needs as you would for a reply (below).
 - A reply, with `in_reply_to`: the user answered a message you passed on. It carries their `answers`, their `text` and
   the `original_sender`.
 

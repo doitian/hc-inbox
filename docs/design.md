@@ -357,8 +357,12 @@ when it is published to the recipient or forwarded to it, or a reply (above).
 | Kind   | How                                                                                                     |
 | ------ | ------------------------------------------------------------------------------------------------------- |
 | `hc`   | `hc send --json -- <address> "[hc-inbox] <JSON>"`, the JSON escaped as the Security section says        |
-| `bot`  | `hc-bot send <name> -` with the JSON on stdin; hc-bot adds the prefix and escapes it the same way        |
+| `bot`  | `hc-bot send <name> -` with the JSON on stdin; hc-bot adds the prefix and escapes it the same way       |
 | `http` | `POST <url>` with the JSON as its body, signed (below); a 2xx answer is success                         |
+
+JSON typed into a terminal (`hc` and `bot`) over 16 KiB is shortened, since a program argument is limited (128 KiB on
+Linux) and an agent can read the rest with `hc-inbox-cli show`: it loses its `payload`, `body` and `text` keep their
+first 2000 characters, and `"truncated": true` is added. An `http` delivery always carries the whole JSON.
 
 The programs are the config's `hc` (default `$HC_INBOX_HC`, else `hc` on `PATH`) and `hc_bot` (default `hc-bot`
 on `PATH`); a configured `hc` is passed on to hc-bot as `HC_INBOX_HC`. An `http` delivery carries
@@ -370,9 +374,10 @@ delivery fails.
 Each delivery is a row of the `deliveries` table, written in the same transaction as the change that causes it, so
 none is lost to a crash or a restart. A worker sends them, one at a time per address and in the order they were queued
 (a bot hears of a message before the user's answer to it), and different addresses in parallel. An attempt may take
-two minutes, since `hc send` waits for a person's unfinished draft and `hc-bot send` may start the bot. A failure is
-retried after 5 seconds, doubling up to 10 minutes, for 10 attempts in all; an `http` answer of 4xx (except 408, 425
-and 429), or an `http` address that is not a URL or has no secret to sign it, is final at once.
+three minutes, since `hc send` waits for a person's unfinished draft and `hc-bot send` may start the bot. A failure is
+retried after 5 seconds, doubling up to 10 minutes, for 10 attempts in all. Some failures are final at once: hc's
+`not_found` (the terminal is gone), an argument list too long for the system, an `http` answer of 4xx (except 408, 425
+and 429), and an `http` address that is not a URL or has no secret to sign it.
 
 Every attempt adds a `delivered` entry to the message's history: `to`, `reply` (true for a reply), `ok`, `attempt`,
 `error`, and `retry_at` when it will be tried again. These entries keep the message's version, so a bot reading the

@@ -267,7 +267,13 @@ async fn publish_update_answer_and_reply() {
         ])
         .await;
     let replied = server.message(&["show", &id, "--json"]).await;
-    let entry = serde_json::to_value(replied.history.last().unwrap()).unwrap();
+    let entry = replied
+        .history
+        .iter()
+        .rev()
+        .find(|entry| entry.event.name() == "replied")
+        .expect("a replied entry; delivery records may follow it");
+    let entry = serde_json::to_value(entry).unwrap();
     assert_eq!(entry["event"], "replied");
     assert_eq!(entry["reply"]["from"]["address"], "triage");
     assert_eq!(entry["reply"]["text"], "Waiting until 5pm.");

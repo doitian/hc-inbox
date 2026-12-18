@@ -521,3 +521,27 @@ async fn a_forwarding_patch_delivers_to_the_added_recipient() {
     );
     inbox.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_message_is_typed_without_its_payload() {
+    let inbox = Inbox::start("").await;
+    let payload = format!(r#"{{"blob":"{}"}}"#, "x".repeat(200 * 1024));
+    let message = inbox
+        .client()
+        .publish(&PublishRequest {
+            title: "big".into(),
+            recipients: vec![Address::new(AddressKind::Hc, "t5")],
+            payload: Some(hc_inbox_proto::Payload::from_json(payload).unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let calls = inbox.wait_for_calls("hc", 1).await;
+    let line = calls[0].args[4].strip_prefix("[hc-inbox] ").unwrap();
+    assert!(line.len() < 20 * 1024, "{} bytes typed", line.len());
+    let typed: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(typed["id"], message.id.as_str());
+    assert_eq!(typed["truncated"], true);
+    assert!(typed.get("payload").is_none());
+    inbox.stop().await;
+}
