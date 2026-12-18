@@ -460,18 +460,24 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
   with a folder), before it writes or stops anything: the service runs in the home folder, so they would point
   elsewhere than they do in the installing shell.
 - The service runs `hc-inbox-server --config <file>` with the given config or the default one (created empty if
-  missing), in the home folder, with `HC_INBOX_SOCKET` set to the socket the server uses when the config sets none,
+  missing), as an absolute path resolved where `install` runs, in the home folder, with `HC_INBOX_SOCKET` set to the socket the server uses when the config sets none,
   and with the variables that decide where the database and hc's own files are (`HC_SESSION`, `HC_SOCKET`, `XDG_*`)
   copied from the installing shell when set (made absolute, except `HC_SESSION`), so it listens where clients look.
   Secrets are never copied: a service reads them from `token_file` and `http_secret_file`.
 - `start`, `stop` and `status` read the installed service's config each time, as the server does when it starts, so
   an edit to `socket` applies at the next `start`: `stop` before the edit, or the server keeps the old socket while
   the commands look at the new one. A `--config` other than the installed one is an error. `install` and `uninstall`
-  replace or remove a service file they can't read. Each health
+  replace or remove a service file they can't read. `stop` stops the service even when its config doesn't parse, and
+  then only warns that it can't check that the API stopped answering.
+- `install` works out the whole service (paths, config, the service file's text) before it changes anything, so a bad
+  config, a relative path or an unwritable value fails first.
+- A service of the same name loaded from a file this tool didn't write (an admin's or a package's) is never stopped,
+  replaced or removed: `install`, `start`, `stop` and `uninstall` fail first. On Linux, `install` still goes ahead when
+  its user unit takes precedence over that file in the manager's `UnitPath`, which makes it an override. Each health
   request gives up after 2 seconds, so a server that accepts connections but never answers doesn't hang them.
 - On Linux the unit goes in the user manager's search path: the `systemd/user` folder under the home in its
-  `UnitPath` (usually `~/.config/systemd/user`), not one from the installing shell's `XDG_CONFIG_HOME`. Later commands
-  find the unit at the manager's `FragmentPath`.
+  `UnitPath` (usually `~/.config/systemd/user`), not one from the installing shell's `XDG_CONFIG_HOME`. Every command
+  uses that file, and checks the manager's `FragmentPath` only to see whether the manager loads another one.
 - It starts at login and restarts after a failure (launchd `KeepAlive` on an unsuccessful exit, systemd
   `Restart=on-failure`, both after 5 seconds). `stop` unloads the launchd agent or stops the unit, so it stays stopped
   until `start` or the next login; `start` and `stop` wait until the API answers or stops answering. `uninstall` stops
