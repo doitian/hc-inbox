@@ -251,14 +251,51 @@ fn identity(from: Option<Address>, context: &Context) -> Option<Address> {
 fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
-    let stdout = io::stdout();
-    match run(cli, &matches, &mut stdout.lock()) {
+    let mut out = Output::new(io::stdout().lock());
+    match run(cli, &matches, &mut out) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) if is_broken_pipe(&err) => ExitCode::SUCCESS,
+        Err(_) if out.closed => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("hc-inbox-cli: {}", describe(&err));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Stdout, noting when the reader went away, as with `| head`. That ends the command without
+/// failing it, unlike a broken pipe anywhere else, such as to the server.
+struct Output<W> {
+    inner: W,
+    closed: bool,
+}
+
+impl<W: Write> Output<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            closed: false,
+        }
+    }
+
+    fn note<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(err) = &result
+            && err.kind() == io::ErrorKind::BrokenPipe
+        {
+            self.closed = true;
+        }
+        result
+    }
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        self.note(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.note(result)
     }
 }
 
@@ -275,17 +312,6 @@ fn describe(err: &anyhow::Error) -> String {
         }
     }
     text
-}
-
-/// Whether stdout was closed early, as by `| head`, which is no failure.
-fn is_broken_pipe(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        let kind = match cause.downcast_ref::<serde_json::Error>() {
-            Some(err) => err.io_error_kind(),
-            None => cause.downcast_ref::<io::Error>().map(io::Error::kind),
-        };
-        kind == Some(io::ErrorKind::BrokenPipe)
-    })
 }
 
 fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
@@ -658,6 +684,29 @@ mod tests {
         assert_eq!(err.to_string(), "--skill takes no command");
     }
 
+    struct ClosedPipe;
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_closed_stdout_counts_as_closed() {
+        let mut out = Output::new(ClosedPipe);
+        assert!(serde_json::to_writer(&mut out, &[1, 2]).is_err());
+        assert!(out.closed);
+
+        let mut out = Output::new(Vec::new());
+        writeln!(out, "fine").unwrap();
+        assert!(!out.closed);
+    }
+
     #[test]
     fn describe_skips_causes_already_quoted() {
         let err = anyhow!("os error 2").context("cannot connect: os error 2");
@@ -666,7 +715,8 @@ mod tests {
         assert_eq!(describe(&err), "read plan.md: os error 2");
     }
 
-    /// Every `hc-inbox-cli` command in SKILL.md parses, so the skill can't drift from the CLI.
+    /// Every `hc-inbox-cli` command in SKILL.md parses, with shell variables standing for 1, so
+    /// the skill can't drift from the CLI.
     #[test]
     fn skill_commands_parse() {
         let mut checked = 0;
@@ -681,8 +731,17 @@ mod tests {
                 continue;
             };
             let command = line[start..].trim_end_matches(')');
-            let words =
-                shell_words::split(command).unwrap_or_else(|err| panic!("{command}: {err}"));
+            let words: Vec<String> = shell_words::split(command)
+                .unwrap_or_else(|err| panic!("{command}: {err}"))
+                .into_iter()
+                .map(|word| {
+                    if word.starts_with('$') {
+                        "1".into()
+                    } else {
+                        word
+                    }
+                })
+                .collect();
             let matches = Cli::command()
                 .try_get_matches_from(&words)
                 .unwrap_or_else(|err| panic!("{command}:\n{err}"));
