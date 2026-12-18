@@ -1,0 +1,305 @@
+# hc-inbox design overview
+
+hc-inbox is a local inbox shared by people and the coding agents they run in herdr-core (`hc`). Messages arrive from
+webhooks, agents and scripts. Bots triage them. The ones that need a person wait in a terminal inbox until they are
+answered, and each answer goes back to whoever is waiting on it.
+
+```
+ webhook ─▶ hc-inbox-webhook (Cloudflare Worker) ═WebSocket═▶ ┐
+ other SSE / NDJSON / WebSocket feeds ═══════════════════════▶ │
+ hc-inbox-cli publish, agents, scripts ─────── API ──────────▶ hc-inbox-server ──▶ redb
+                                                               │   │
+                                    forward rules ─────────────┘   └── API + event stream ──▶ hc-inbox-tui, hc-inbox-cli
+                                          ▼
+                                hc-bot send ─▶ bot agent in hc ─▶ hc-inbox-cli update (pending, questions)
+                                                               ◀── reply delivery ── answered and done
+```
+
+## Components
+
+| Crate / folder      | Kind                                 | Role                                                                      |
+| ------------------- | ------------------------------------ | ------------------------------------------------------------------------- |
+| `hc-inbox-proto`    | library                              | Message model, API types and a blocking/async client                      |
+| `hc-inbox-server`   | daemon                               | Owns the database. Serves the API, runs feeds, forwards, delivers replies |
+| `hc-inbox-cli`      | binary                               | Scriptable API wrapper for people and agents; `--skill`                   |
+| `hc-inbox-tui`      | binary                               | Works through pending messages                                            |
+| `hc-bot`            | binary                               | Creates bots and sends them messages, starting them in hc                 |
+| `hc-inbox-webhook`  | Cloudflare Worker (Rust, workers-rs) | Turns webhook POSTs into a stream the server subscribes to                |
+
+Everything is Rust, edition 2024, in one Cargo workspace. The worker builds with `worker-build` to Wasm and is
+excluded from the default workspace build so `cargo test` stays native.
+
+## Storage and access
+
+The server stores messages in **redb**, as agent-berth does. redb takes an exclusive lock on its file: a second process
+that opens the database while the server holds it fails with "Database already open. Cannot acquire lock" (checked on
+redb 4.3). So clients never read the file. Every client goes through the server's API, and the server pushes changes
+to them, which the TUI needs anyway.
+
+Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `events` (seq → event), `feeds` (feed name →
+checkpoint), `deliveries` (id → delivery state, for retries), `meta` (schema version).
+
+## API
+
+**HTTP/1.1 + JSON**, served by axum on two listeners with the same routes:
+
+- **Unix socket** (default, `$XDG_RUNTIME_DIR/hc-inbox/server.sock` or `~/Library/Caches/hc-inbox/server.sock`,
+  mode 0600). No token: the file permission is the access check.
+- **TCP** (optional, off by default, `listen = "127.0.0.1:7317"`), bearer token required.
+
+HTTP rather than agent-berth's line JSON so the same API works over TCP, from `curl --unix-socket`, and for the event
+stream.
+
+| Method and path                  | Effect                                                                 |
+| -------------------------------- | ---------------------------------------------------------------------- |
+| `POST /v1/messages`              | Publish. Returns the message. An `idempotency_key` makes retries safe. |
+| `GET /v1/messages?status=&recipient=&source=&limit=` | List                                             |
+| `GET /v1/messages/{id}`          | One message with its history                                           |
+| `PATCH /v1/messages/{id}`        | Update (below). Requires `if_version`; a stale version gets 409.       |
+| `POST /v1/messages/{id}/answers` | Answer questions, optionally finishing the message                     |
+| `POST /v1/messages/{id}/replies` | Add a reply to the thread, delivered to the recipients                 |
+| `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
+| `GET /v1/health`                 | Version and counts                                                     |
+
+## Message model
+
+```jsonc
+{
+  "id": "msg_01J…",               // ULID
+  "version": 7,                   // bumped on every change
+  "status": "pending",            // new | triage | pending | done
+  "source": "feed:github",         // where it came in: feed:<name>, cli, bot:<name>, api
+  "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
+  "recipients": [{ "kind": "bot", "address": "triage" }, { "kind": "user" }],
+  "title": "Deploy failed on main",
+  "body": "markdown",
+  "payload": { /* the raw feed event, untouched */ },
+  "labels": ["ci"],
+  "questions": [{
+    "id": "q1",
+    "prompt": "Roll back?",
+    "context": "markdown",
+    "choices": ["Roll back", "Wait"],
+    "recommended": "Roll back",
+    "multi": false
+  }],
+  "answers": [{ "question": "q1", "selected": ["Roll back"], "other": null, "note": "after 5pm" }],
+  "review": { "kind": "diff", "repo": "/path/to/repo", "base": "main", "terminal": "t12" },  // optional, see below
+  "resolution": null,             // done: answered | dismissed | forwarded
+  "history": [ /* events: created, updated, forwarded, answered, replied, delivered */ ],
+  "created": "…", "updated": "…"
+}
+```
+
+**Addresses.** A sender or recipient is `{kind, address, name?}`. `kind` is one of:
+
+- `hc`: a terminal (`t12`, `machine/t12`). Delivered with `hc send`.
+- `bot`: an hc-bot by name. Delivered with `hc-bot send`, which starts the bot if needed.
+- `http`: a URL. Delivered with a signed POST.
+- `user`: the person. Delivered by being pending in the TUI.
+
+**Statuses.**
+
+```
+new ──forward rule──▶ triage ──bot: needs the user──▶ pending ──user answers──▶ done
+ │                      └──bot: nothing to do──────────────────────────────────▶ done (dismissed)
+ └──no rule matches──▶ pending
+```
+
+**Updates.** `PATCH` takes a list of operations, applied together, so a bot can do the whole hand-off in one call:
+
+```json
+{ "if_version": 3, "ops": [
+  { "add_recipient": { "kind": "bot", "address": "triage" } },
+  { "add_question": { "prompt": "Reply now?", "choices": ["Yes", "Draft only"] } },
+  { "set_status": "pending" },
+  { "set_title": "…" }, { "set_body": "…" }, { "add_label": "ci" }
+] }
+```
+
+**Replies carry the sender.** When the user answers and finishes a message, the server builds a reply and delivers it
+to every recipient except the user:
+
+```json
+{ "in_reply_to": "msg_01J…", "from": { "kind": "user" }, "original_sender": { "kind": "hc", "address": "t12" },
+  "answers": [ … ], "text": "…", "reply_to": "hc-inbox-cli reply msg_01J… --text …" }
+```
+
+So a bot that added itself as recipient learns the answer and who first wrote, and can continue the conversation:
+it replies through the server (`POST /replies`), and the server delivers to the original sender. Deliveries are
+retried with backoff and recorded in the message history.
+
+## Questions and plannotator-tui
+
+The question and answer shapes follow Plannotator Inbox's `:::question` blocks: prompt, context, choices,
+recommended, multi-select, a free-text "other", and a note on each choice. An agent that already writes those blocks
+can post the same content.
+
+A message can carry a **review request**, which the TUI hands to plannotator-tui's hc subcommands. Each kind maps to
+one of them:
+
+| `kind`  | Fields                                                     | The TUI runs                                              |
+| ------- | ---------------------------------------------------------- | --------------------------------------------------------- |
+| `file`  | `path` (a file or folder)                                  | `plannotator-tui hc open <path> --gate --result-file <tmp>` |
+| `diff`  | `repo`, and one of `base`, `commit`, `pr`, `staged`, `unstaged` | `plannotator-tui hc review <scope> --gate`, in `repo`  |
+| `last`  | `terminal`, optional `session` (a transcript)              | `plannotator-tui hc last --terminal <t> [--session …]`    |
+
+Every kind takes an optional `terminal`: the agent waiting on the review, usually the sender. The TUI passes it as
+`--terminal`, so plannotator-tui delivers the feedback straight to that agent, and the server only records that the
+review happened and marks the message done. Without a `terminal`, the result (approval and annotations) becomes the
+answer: approved → done with the annotations as a note; changes requested → a reply to the recipients with the
+annotations, and the message stays pending until they publish a new version.
+
+An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md`,
+`--review-diff [--base main | --commit SHA | --pr N]` or `--review-last`. The last two fill in `repo` and `terminal`
+from the agent's own folder and `$HC_TERMINAL_ID`. A long body with no request opens as a `file` review of the body.
+
+Still to confirm in step 7: what `hc review --gate` and `hc last` return to the program that started them (the usage
+text shows `--result-file` only for `open`). If they return nothing, the TUI marks the message done when
+plannotator-tui exits and relies on the direct delivery.
+
+## Feeds
+
+The server subscribes to feeds listed in its config. Each feed has a name, a URL, a transport and optional auth:
+
+| Transport   | Framing                                | Resume                                        |
+| ----------- | -------------------------------------- | --------------------------------------------- |
+| `websocket` | one JSON or text frame per message     | the hc-inbox-webhook ack protocol (below), or none |
+| `sse`       | `data:` lines; `id:` is the checkpoint | `Last-Event-ID`                              |
+| `ndjson`    | one JSON object per line               | `?after=<checkpoint>` if `cursor_field` is set |
+| `raw`       | each chunk, or each line, is a message | none                                          |
+
+Each item becomes a message with `source = feed:<name>`, the item in `payload`, and title and body taken from
+configurable JSON pointers (default: the whole item, pretty-printed). Reconnects back off exponentially up to a
+minute; the server saves each item before it advances the checkpoint, and drops replays by the feed's item id.
+
+## hc-inbox-webhook and its protocol
+
+The worker accepts `POST /hook/{channel}` and keeps each body in a SQLite-backed Durable Object until the server
+acknowledges it, then deletes it. Unacknowledged items expire after 14 days. Bodies over 512 KiB are refused.
+
+Each channel has its own verification: a shared bearer token, or an HMAC-SHA256 signature over
+`timestamp + "." + body` with configurable header names,
+with a 5-minute clock-skew limit.
+
+**Recommended protocol: WebSocket with acknowledgements.** Reasons:
+
+- **Hibernation.** A Durable Object with a hibernating WebSocket costs nothing between messages, and pings are
+  answered without waking it (`setWebSocketAutoResponse`). An SSE or streaming HTTP response keeps the object awake,
+  and billed, for as long as the server is connected, which is always.
+- **Acks on the same connection.** The server sends `{"ack": seq}` after saving; the worker deletes everything up to
+  it. SSE would need a second request for each ack.
+- **Simple resume.** On connect the worker replays everything unacknowledged, in order.
+
+Frames: worker → server `{"event":"open"}`, `{"event":"message","seq":n,"id":"…","time":t,"channel":"…","message":"…"}`;
+server → worker `{"ack":n}` and `ping` (answered `pong`). `GET /subscribe` with the subscribe token, a WebSocket
+upgrade. workers-rs 0.9 has everything this needs: `accept_web_socket`, `websocket_message`, the auto-response pair,
+SQL storage and alarms.
+
+## hc-bot
+
+A bot is a folder, `~/.config/hc-inbox/bots/<name>/`:
+
+```
+SOUL.md      the bot's instructions, sent as its first prompt
+bot.toml     command = ["claude", "--permission-mode", "auto"], cwd = "…", env = {…}
+```
+
+| Command                                      | Effect                                                     |
+| -------------------------------------------- | ---------------------------------------------------------- |
+| `hc-bot new <name> [--soul FILE] -- <cmd…>` | Create a bot. Without `--soul`, starts from a template.    |
+| `hc-bot list`, `show <name>`, `rm <name>`    | Inspect or remove                                          |
+| `hc-bot send <name> <text \| ->`             | Deliver a message. Starts the bot first if it isn't live.  |
+| `hc-bot start <name>`, `stop <name>`         | Explicit control                                           |
+
+`send` finds the bot by its hc label `hc-bot=<name>` (a terminal's name stays taken by terminals it outlived, so the
+label is the identity). If none is live, it runs
+`hc run --bg --json --outlive-parent --name hc-bot-<name> --label hc-bot=<name> --cwd <cwd> -- <cmd…> "<SOUL.md + first message>"`
+and checks `first_message.sent`. A live but busy bot gets the message through `hc send`, which waits for its turn.
+
+hc templates are similar (name, instructions, command). hc-bot keeps its own folder because a bot also needs a stable
+label, its own working folder and environment, and lifecycle commands. `hc-bot new --from-template <t>` can import one.
+
+## hc-inbox-cli
+
+```
+hc-inbox-cli publish --title T [--body - | --file F] [--to bot:triage] [--question "…" --choice A --choice B]
+                     [--review-file F | --review-diff [--base B | --commit C | --pr N] | --review-last]
+hc-inbox-cli list [--status pending] [--json]       hc-inbox-cli show <id> [--json]
+hc-inbox-cli update <id> --status pending --add-recipient bot:me --add-question …
+hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done]
+hc-inbox-cli reply <id> --text …                    hc-inbox-cli watch [--status triage]  (NDJSON event stream)
+hc-inbox-cli triage                                 (interactive: next triage message, act on it)
+hc-inbox-cli --skill                                (prints the embedded SKILL.md: how an agent uses the inbox)
+```
+
+Every command has `--json`. The `update` flags map one-to-one to PATCH operations and send `if_version`
+automatically, retrying once on a conflict after showing what changed.
+
+## hc-inbox-tui
+
+ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
+left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` answers the current
+question (choices, then an optional note, or free text); `r` opens the message's review request in plannotator-tui; `f` forwards to another
+hc agent or bot; `d` marks done; `x` dismisses. It follows `/v1/events`, so changes from bots appear without a
+refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message becomes pending.
+
+## Forward rules
+
+In `~/.config/hc-inbox/server.toml`:
+
+```toml
+[[feed]]
+name = "github"
+url = "https://hc-inbox-webhook.example.workers.dev/subscribe"
+transport = "websocket"
+token_env = "HC_INBOX_GITHUB_TOKEN"
+title = "/title"
+
+[[forward]]
+name = "triage-webhooks"
+match = { source = "feed:*", status = "new" }   # glob on source; also label, sender kind, title regex
+to = "bot:triage"
+set_status = "triage"
+```
+
+Rules are checked in order on every new message; the first match forwards it (adds the recipient, sets the status,
+delivers it). No match → `pending`. A message published with explicit recipients is delivered to them and skips the
+rules unless `--rules` is given.
+
+## Service
+
+`hc-inbox-server service install|uninstall|start|stop|status|log`: a launchd agent on macOS and a systemd user unit on
+Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at install time, because a service's `PATH`
+has neither.
+
+## Security
+
+- The Unix socket is 0600; TCP requires a token and binds to loopback unless told otherwise.
+- Feed and webhook payloads are untrusted. Bots get them as data in a fenced block, and SOUL.md templates say so.
+- Text typed into a terminal with `hc send` is escaped (as JSON, plus DEL, C1 controls and `<`), so payloads can't inject
+  control sequences or close an hc tag.
+- Secrets come from the environment or files named in the config, never from the config itself.
+
+## Steps
+
+Each step is one PR to `main`, with tests and docs for what it adds.
+
+| # | PR                                                        | Depends on |
+| - | --------------------------------------------------------- | ---------- |
+| 0 | This design, README, license                              | –          |
+| 1 | Workspace, CI, `hc-inbox-proto` (model, ops, client), `hc-inbox-server` core: redb store, API on Unix socket and TCP, event stream | 0 |
+| 2 | `hc-inbox-cli`: publish, list, show, update, answer, reply, watch, `--skill` | 1 |
+| 3 | Server feeds: websocket, SSE, NDJSON, raw, with checkpoints and replay protection | 1 |
+| 4 | `hc-inbox-webhook`: the worker, its tests under Miniflare, deploy docs | 3 (protocol only) |
+| 5 | `hc-bot`: new, list, show, rm, send, start, stop; an example triage SOUL.md | 1 |
+| 6 | Forward rules and reply delivery (hc, bot, http), retries, `hc-inbox-cli triage` | 2, 5 |
+| 7 | `hc-inbox-tui`, with plannotator-tui file, diff and last reviews | 2 |
+| 8 | Service install, release workflow (binaries, cargo-binstall), end-to-end test with a fake bot | 6, 7 |
+
+After step 1, steps 2, 3 and 5 can run in parallel; 4 follows 3 and 7 follows 2.
+
+## Left out
+
+Integrations with particular services live in bots (a SOUL.md plus the agent's MCP servers), not in server code.
+Multiple users and remote servers are out of scope: one person, one machine (feeds may be remote).
