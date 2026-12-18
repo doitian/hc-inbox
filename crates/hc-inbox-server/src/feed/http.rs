@@ -189,15 +189,37 @@ fn set_after(url: &mut Url, after: &str) {
         .append_pair("after", after);
 }
 
-/// Splits on LF, dropping a trailing CR and blank lines. A line over [`MAX_ITEM`] bytes is
+/// Splits on LF or CRLF, dropping blank lines. A line whose content is over the limit is
 /// skipped with a warning rather than buffered.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Lines {
     buf: Vec<u8>,
     skipping: bool,
+    limit: usize,
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        Self::new(MAX_ITEM)
+    }
+}
+
+/// A line without its terminator: an LF and the CR before it. A trailing CR still waiting
+/// for its LF counts as terminator too, so the same length holds however the line is split.
+fn content(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 impl Lines {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            skipping: false,
+            limit,
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
@@ -205,29 +227,31 @@ impl Lines {
     fn next_line(&mut self) -> Option<String> {
         loop {
             let Some(end) = self.buf.iter().position(|&byte| byte == b'\n') else {
-                if self.buf.len() > MAX_ITEM {
-                    if !self.skipping {
-                        tracing::warn!("skipping a line over {MAX_ITEM} bytes");
-                    }
-                    self.skipping = true;
+                if content(&self.buf).len() > self.limit {
+                    self.skip();
                     self.buf.clear();
                 }
                 return None;
             };
             let line: Vec<u8> = self.buf.drain(..=end).collect();
+            if content(&line).len() > self.limit {
+                self.skip();
+            }
             if std::mem::take(&mut self.skipping) {
                 continue;
             }
-            if line.len() - 1 > MAX_ITEM {
-                tracing::warn!("skipping a line over {MAX_ITEM} bytes");
-                continue;
-            }
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end_matches(['\n', '\r']);
+            let line = String::from_utf8_lossy(content(&line)).into_owned();
             if !line.trim().is_empty() {
-                return Some(line.to_string());
+                return Some(line);
             }
         }
+    }
+
+    fn skip(&mut self) {
+        if !self.skipping {
+            tracing::warn!("skipping a line over {} bytes", self.limit);
+        }
+        self.skipping = true;
     }
 }
 
@@ -255,11 +279,42 @@ mod tests {
         );
     }
 
+    /// Every way of cutting `text` into two chunks, and into single bytes.
+    fn splits(text: &[u8]) -> Vec<Vec<&[u8]>> {
+        let mut all: Vec<Vec<&[u8]>> = (0..=text.len())
+            .map(|at| vec![&text[..at], &text[at..]])
+            .collect();
+        all.push(text.chunks(1).collect());
+        all
+    }
+
     #[test]
-    fn a_line_that_crosses_the_limit_in_the_chunk_with_its_newline_is_skipped() {
-        let at_limit = vec![b'x'; MAX_ITEM];
-        assert_eq!(lines(&[&at_limit, b"x\nnext\n"]), ["next"]);
-        assert_eq!(lines(&[&at_limit, b"\nnext\n"]).len(), 2);
+    fn the_limit_counts_content_without_the_terminator_however_it_is_split() {
+        for ending in ["\n", "\r\n"] {
+            for (content, kept) in [("abcd", true), ("abcde", false)] {
+                let text = format!("{content}{ending}next{ending}");
+                for chunks in splits(text.as_bytes()) {
+                    let mut lines = Lines::new(4);
+                    let mut found = Vec::new();
+                    for chunk in &chunks {
+                        lines.push(chunk);
+                        while let Some(line) = lines.next_line() {
+                            found.push(line);
+                        }
+                    }
+                    let expected: &[&str] = if kept { &[content, "next"] } else { &["next"] };
+                    assert_eq!(found, expected, "{chunks:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cr_not_before_an_lf_is_content() {
+        let mut lines = Lines::new(4);
+        lines.push(b"abc\rd\nab\r\r\nok\n");
+        let found: Vec<_> = std::iter::from_fn(|| lines.next_line()).collect();
+        assert_eq!(found, ["ab\r", "ok"]);
     }
 
     #[test]

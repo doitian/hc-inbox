@@ -317,6 +317,32 @@ mod tests {
     }
 
     #[test]
+    fn the_line_limit_excludes_the_terminator_however_it_is_split() {
+        for ending in ["\n", "\r\n", "\r"] {
+            for (line, kept) in [("data: ab", true), ("data: abc", false)] {
+                let text = format!("{line}{ending}{ending}data: ok{ending}{ending}");
+                let text = text.as_bytes();
+                let mut splits: Vec<Vec<&[u8]>> = (0..=text.len())
+                    .map(|at| vec![&text[..at], &text[at..]])
+                    .collect();
+                splits.push(text.chunks(1).collect());
+                for chunks in splits {
+                    let mut parser = SseParser::new(line.len().min(8));
+                    let mut found = Vec::new();
+                    for chunk in &chunks {
+                        parser.push(chunk);
+                        while let Some(event) = parser.next_event() {
+                            found.push(event.data);
+                        }
+                    }
+                    let expected: &[&str] = if kept { &["ab", "ok"] } else { &["ok"] };
+                    assert_eq!(found, expected, "{ending:?} {chunks:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_id_with_nul_is_ignored() {
         let found = events(&[b"id: 1\0\ndata: a\n\n"]);
         assert_eq!(found[0].id, None);
