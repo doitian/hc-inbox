@@ -79,6 +79,7 @@ fn config(dir: &tempfile::TempDir) -> Config {
         listen: Some("127.0.0.1:0".parse().unwrap()),
         token_env: None,
         token_file: Some(token_file),
+        ..Default::default()
     }
 }
 

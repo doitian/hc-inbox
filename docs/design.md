@@ -37,8 +37,10 @@ redb 4.3). So clients never read the file. Every client goes through the server'
 to them, which the TUI needs anyway.
 
 Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `events` (seq → event), `idempotency`
-(publish key → message id), `feeds` (feed name → checkpoint), `deliveries` (id → delivery state, for retries), `meta`
-(schema version). A change writes the message, its `by_status` entry and its event in one transaction.
+(publish key → message id), `feeds` (feed name → checkpoint), `feed_items` ((feed name, item id) → message id, for
+replay protection), `deliveries` (id → delivery state, for retries), `meta` (schema version). A change writes the
+message, its `by_status` entry and its event in one transaction; a feed item also writes its item id and the feed's
+checkpoint in that transaction.
 
 ## API
 
@@ -193,6 +195,25 @@ The server subscribes to feeds listed in its config. Each feed has a name, a URL
 Each item becomes a message with `source = feed:<name>`, the item in `payload`, and title and body taken from
 configurable JSON pointers (default: the whole item, pretty-printed). Reconnects back off exponentially up to a
 minute; the server saves each item before it advances the checkpoint, and drops replays by the feed's item id.
+
+The keys of a `[[feed]]` table:
+
+| Key                       | Meaning                                                                                         |
+| ------------------------- | ----------------------------------------------------------------------------------------------- |
+| `name`, `url`, `transport` | Required. A websocket `url` may be `http(s)://`, which becomes `ws(s)://`                      |
+| `token_file`, `token_env` | The bearer token, from a file or an environment variable (the file wins); none when both unset |
+| `title`, `body`           | JSON pointers into the item. The title defaults to the item's first line, cut to 200 characters |
+| `id`                      | A JSON pointer to the item id, for transports without one of their own                          |
+| `cursor_field`            | `ndjson`: a JSON pointer (or top-level field name) to the cursor; also the item id unless `id` is set |
+| `split`                   | `raw`: `line` (default) or `chunk`                                                              |
+| `ack`                     | `websocket`: the hc-inbox-webhook protocol (default `true`); `false` makes each text frame an item |
+
+The item id comes from the transport where it has one: the webhook frame's `id`, or an SSE event's own `id:` line (an
+event without one is not deduplicated, since the last event ID carries over to it). The checkpoint is the webhook's
+`seq` (the worker itself keeps what is unacknowledged), the SSE last event ID, or the NDJSON cursor; raw feeds have
+none. A payload that isn't JSON (a text frame, a raw line, a non-JSON webhook body) is kept as a JSON string. A
+webhook frame's `channel` becomes a label. Items over 1 MiB are refused. Websocket feeds are pinged every 30 seconds
+(text `ping` with `ack`, a ping frame without) and reconnected after 75 seconds of silence.
 
 ## hc-inbox-webhook and its protocol
 
