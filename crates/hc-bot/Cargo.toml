@@ -20,4 +20,10 @@ shell-words.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+axum = { workspace = true, features = ["ws"] }
+hc-inbox-proto.workspace = true
+hc-inbox-server = { path = "../hc-inbox-server" }
+hc-inbox-tui = { path = "../hc-inbox-tui" }
+ratatui.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
