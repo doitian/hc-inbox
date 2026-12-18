@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,57 @@ pub struct Config {
     pub token_env: Option<String>,
     /// A file holding the TCP token; takes precedence over `token_env`.
     pub token_file: Option<PathBuf>,
+    /// The `[[feed]]` tables.
+    #[serde(rename = "feed")]
+    pub feeds: Vec<FeedConfig>,
+}
+
+/// One `[[feed]]`: a stream the server subscribes to, each item becoming a message with
+/// source `feed:<name>`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedConfig {
+    pub name: String,
+    /// `http(s)://` or `ws(s)://`; a websocket feed turns `http` into `ws`.
+    pub url: String,
+    pub transport: Transport,
+    /// The environment variable holding the feed's bearer token.
+    pub token_env: Option<String>,
+    /// A file holding the feed's bearer token; takes precedence over `token_env`.
+    pub token_file: Option<PathBuf>,
+    /// A JSON pointer to the title in the item. Defaults to a one-line form of the item.
+    pub title: Option<String>,
+    /// A JSON pointer to the body in the item. Defaults to the whole item, pretty-printed.
+    pub body: Option<String>,
+    /// A JSON pointer to the item id that replay protection uses, for transports that carry
+    /// no id of their own.
+    pub id: Option<String>,
+    /// `ndjson`: a JSON pointer (or top-level field name) to each item's cursor. The last one
+    /// is the checkpoint, sent back as `?after=` on reconnect, and the item id unless `id` is
+    /// set.
+    pub cursor_field: Option<String>,
+    /// `raw`: whether each line (the default) or each chunk is an item.
+    pub split: Option<Split>,
+    /// `websocket`: whether the feed speaks the hc-inbox-webhook acknowledgement protocol.
+    /// Defaults to true; false makes each text frame an item.
+    pub ack: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Websocket,
+    Sse,
+    Ndjson,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Split {
+    #[default]
+    Line,
+    Chunk,
 }
 
 impl Config {
@@ -57,22 +109,113 @@ impl Config {
 
     /// The TCP bearer token, from `token_file` or the `token_env` variable.
     pub fn token(&self) -> Result<Option<String>> {
-        if let Some(path) = &self.token_file {
-            let path = expand_home(path)?;
-            let token = std::fs::read_to_string(&path)
-                .with_context(|| format!("read token_file {}", path.display()))?;
-            let token = token.trim();
-            if token.is_empty() {
-                bail!("token_file {} is empty", path.display());
-            }
-            return Ok(Some(token.to_string()));
-        }
         let name = self.token_env.as_deref().unwrap_or(endpoint::TOKEN_ENV);
-        Ok(std::env::var(name)
-            .ok()
-            .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty()))
+        read_secret(self.token_file.as_deref(), Some(name), env_var)
     }
+
+    /// Checks that feed names are unique and each feed is complete.
+    pub fn check_feeds(&self) -> Result<()> {
+        let mut names = HashSet::new();
+        for feed in &self.feeds {
+            feed.check()
+                .with_context(|| format!("feed {:?}", feed.name))?;
+            if !names.insert(feed.name.as_str()) {
+                bail!("two feeds are named {:?}", feed.name);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FeedConfig {
+    pub fn check(&self) -> Result<()> {
+        if self.name.is_empty()
+            || self
+                .name
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            bail!("a feed name must be non-empty, without spaces");
+        }
+        for (key, pointer) in [
+            ("title", &self.title),
+            ("body", &self.body),
+            ("id", &self.id),
+        ] {
+            if let Some(pointer) = pointer
+                && !pointer.is_empty()
+                && !pointer.starts_with('/')
+            {
+                bail!("{key} {pointer:?} is not a JSON pointer: it starts with /");
+            }
+        }
+        let only = |key: &str, set: bool, transport: Transport| {
+            if set && self.transport != transport {
+                bail!("{key} is only for {transport:?} feeds");
+            }
+            Ok(())
+        };
+        only(
+            "cursor_field",
+            self.cursor_field.is_some(),
+            Transport::Ndjson,
+        )?;
+        only("split", self.split.is_some(), Transport::Raw)?;
+        only("ack", self.ack.is_some(), Transport::Websocket)?;
+        if self.cursor_field.as_deref() == Some("") {
+            bail!("cursor_field is empty");
+        }
+        Ok(())
+    }
+
+    /// The feed's bearer token, from `token_file` or the variable named by `token_env`.
+    pub fn token(&self, env: impl Fn(&str) -> Option<String>) -> Result<Option<String>> {
+        let token = read_secret(self.token_file.as_deref(), self.token_env.as_deref(), env)?;
+        if token.is_none()
+            && let Some(name) = &self.token_env
+            && self.token_file.is_none()
+        {
+            bail!("token_env names {name}, which is unset or empty");
+        }
+        Ok(token)
+    }
+
+    /// `cursor_field` as a JSON pointer.
+    pub fn cursor_pointer(&self) -> Option<String> {
+        self.cursor_field.as_ref().map(|field| {
+            if field.starts_with('/') {
+                field.clone()
+            } else {
+                format!("/{}", field.replace('~', "~0").replace('/', "~1"))
+            }
+        })
+    }
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// A trimmed, non-empty secret from `file`, else from the variable `env_name`.
+fn read_secret(
+    file: Option<&Path>,
+    env_name: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>> {
+    if let Some(path) = file {
+        let path = expand_home(path)?;
+        let secret = std::fs::read_to_string(&path)
+            .with_context(|| format!("read token_file {}", path.display()))?;
+        let secret = secret.trim();
+        if secret.is_empty() {
+            bail!("token_file {} is empty", path.display());
+        }
+        return Ok(Some(secret.to_string()));
+    }
+    Ok(env_name
+        .and_then(env)
+        .map(|secret| secret.trim().to_string())
+        .filter(|secret| !secret.is_empty()))
 }
 
 fn expand_home(path: &Path) -> Result<PathBuf> {
@@ -100,6 +243,77 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen, Some("127.0.0.1:7317".parse().unwrap()));
         assert_eq!(config.socket_path().unwrap(), PathBuf::from("/tmp/hc.sock"));
+    }
+
+    fn feeds(text: &str) -> Result<Config> {
+        let config: Config = toml::from_str(text)?;
+        config.check_feeds()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn parses_the_design_example_feed() {
+        let config = feeds(
+            r#"
+            [[feed]]
+            name = "github"
+            url = "https://hc-inbox-webhook.example.workers.dev/subscribe"
+            transport = "websocket"
+            token_env = "HC_INBOX_GITHUB_TOKEN"
+            title = "/title"
+            "#,
+        )
+        .unwrap();
+        let feed = &config.feeds[0];
+        assert_eq!(feed.transport, Transport::Websocket);
+        assert_eq!(feed.title.as_deref(), Some("/title"));
+        let env = |name: &str| (name == "HC_INBOX_GITHUB_TOKEN").then(|| " s3cret\n".to_string());
+        assert_eq!(feed.token(env).unwrap().as_deref(), Some("s3cret"));
+        assert!(feed.token(|_| None).is_err());
+    }
+
+    #[test]
+    fn feed_options_must_fit_the_transport() {
+        let base = "name = \"f\"\nurl = \"http://127.0.0.1:1\"\n";
+        let feed = |extra: &str| feeds(&format!("[[feed]]\n{base}{extra}"));
+        assert!(feed("transport = \"ndjson\"\ncursor_field = \"seq\"").is_ok());
+        assert!(feed("transport = \"sse\"\ncursor_field = \"seq\"").is_err());
+        assert!(feed("transport = \"raw\"\nsplit = \"chunk\"").is_ok());
+        assert!(feed("transport = \"ndjson\"\nsplit = \"chunk\"").is_err());
+        assert!(feed("transport = \"websocket\"\nack = false").is_ok());
+        assert!(feed("transport = \"raw\"\nack = false").is_err());
+        assert!(feed("transport = \"raw\"\ntitle = \"title\"").is_err());
+        assert!(feed("transport = \"carrier-pigeon\"").is_err());
+        assert!(
+            feeds(&format!(
+                "[[feed]]\n{base}transport = \"raw\"\n[[feed]]\n{base}transport = \"sse\""
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cursor_field_accepts_a_name_or_a_pointer() {
+        let config = feeds(
+            r#"
+            [[feed]]
+            name = "a"
+            url = "http://127.0.0.1:1"
+            transport = "ndjson"
+            cursor_field = "a/b"
+            [[feed]]
+            name = "b"
+            url = "http://127.0.0.1:1"
+            transport = "ndjson"
+            cursor_field = "/meta/seq"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.feeds[0].cursor_pointer().as_deref(), Some("/a~1b"));
+        assert_eq!(
+            config.feeds[1].cursor_pointer().as_deref(),
+            Some("/meta/seq")
+        );
     }
 
     #[test]

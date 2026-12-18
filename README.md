@@ -7,11 +7,12 @@ wait in a terminal inbox until they are answered. Each answer goes back to whoev
 
 Work in progress: see [the design overview](docs/design.md) and its steps. What exists so far:
 
-| Crate             | What it is                                                                         |
-| ----------------- | ---------------------------------------------------------------------------------- |
-| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking) |
-| `hc-inbox-server` | The daemon: a redb store and the HTTP API on a Unix socket and optional TCP        |
-| `hc-bot`          | Creates bots and sends them messages, starting them in hc                          |
+| Crate             | What it is                                                                          |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking)  |
+| `hc-inbox-server` | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, and feeds |
+| `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill             |
+| `hc-bot`          | Creates bots and sends them messages, starting them in hc                           |
 
 ## Running the server
 
@@ -32,6 +33,30 @@ token_env = "HC_INBOX_TOKEN"      # used when token_file is unset
 The Unix socket is `$XDG_RUNTIME_DIR/hc-inbox/server.sock`, or `~/Library/Caches/hc-inbox/server.sock` on macOS when
 `XDG_RUNTIME_DIR` is unset, with mode 0600 and no token. TCP is off unless `listen` is set, and then every request needs
 `Authorization: Bearer <token>`. The token comes from a file or the environment, never from the config itself.
+
+### Feeds
+
+Each `[[feed]]` is a stream the server subscribes to; every item becomes a message with source `feed:<name>`:
+
+```toml
+[[feed]]
+name = "github"
+url = "https://hc-inbox-webhook.example.workers.dev/subscribe"
+transport = "websocket"           # websocket, sse, ndjson or raw
+token_env = "HC_INBOX_GITHUB_TOKEN"
+title = "/title"                  # JSON pointers into the item
+body = "/body"
+
+[[feed]]
+name = "builds"
+url = "https://ci.example.com/builds.ndjson"
+transport = "ndjson"
+token_file = "~/.config/hc-inbox/ci-token"
+cursor_field = "seq"              # resumes with ?after=<seq>
+```
+
+Feeds resume from a checkpoint after a reconnect or a restart, drop items they have already saved, and reconnect with
+exponential backoff up to a minute. See [Feeds](docs/design.md#feeds) for every key.
 
 Only one server can open a database: redb locks the file, so clients always go through the API. The database is
 0600, and a server also locks `<socket>.lock`, so two servers can't share a socket path.
@@ -58,6 +83,32 @@ field.
 `hc_inbox_proto::Client` (async, tokio) and `hc_inbox_proto::client::blocking::Client` talk to the server.
 `Client::from_env()` connects to `$HC_INBOX_URL` (`http://host:port`, with `$HC_INBOX_TOKEN`) when it is set, else to
 `$HC_INBOX_SOCKET`, else to the default socket.
+
+## Command line
+
+```sh
+cargo install --path crates/hc-inbox-cli
+id=$(hc-inbox-cli publish --to user --status pending --title "Roll back?" \
+  --question "Roll back the deploy?" --choice "Roll back" --choice "Wait")
+hc-inbox-cli list --status pending
+hc-inbox-cli show $id
+hc-inbox-cli update $id --add-label ci --status triage
+hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done
+hc-inbox-cli reply $id --text "Rolling back at 5pm."
+hc-inbox-cli watch --status pending        # one JSON event per line
+```
+
+Every command takes `--json`, and `hc-inbox-cli <command> --help` lists its flags. Flags that describe a question
+(`--choice`, `--recommended`, `--multi`, `--context`) or an answer (`--choice`, `--other`, `--note`) apply to the
+`--question` before them. `update` turns each flag into one `PATCH` operation, in the order given, and sends the
+message's current version; if the message changes in between, it says what changed and retries once.
+
+Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from` overrides it. `--review-file`,
+`--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
+attach a plannotator-tui review request.
+
+`hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
+triage and reply. Install it as a skill, or point an agent at the command.
 
 ## Bots
 

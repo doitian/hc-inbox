@@ -7,6 +7,7 @@ pub mod endpoint;
 pub mod json;
 pub mod model;
 pub mod ops;
+pub mod sse;
 pub mod terminal;
 
 pub use api::*;

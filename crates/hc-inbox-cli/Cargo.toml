@@ -1,0 +1,25 @@
+[package]
+name = "hc-inbox-cli"
+description = "Command-line client of hc-inbox, for people and agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hc-inbox-cli"
+path = "src/main.rs"
+
+[dependencies]
+hc-inbox-proto.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hc-inbox-server = { path = "../hc-inbox-server" }
+shell-words.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
