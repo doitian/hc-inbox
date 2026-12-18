@@ -36,9 +36,9 @@ pub enum Action {
 }
 
 /// Variables that decide where the server, hc and hc-bot find their files and sockets. A service
-/// starts without the installing shell's environment, so install keeps the ones that are set.
+/// starts without the installing shell's environment, so install keeps the ones that are set, and
+/// sets `HC_INBOX_SOCKET` to the socket it resolved.
 const KEPT_ENV: &[&str] = &[
-    endpoint::SOCKET_ENV,
     "HC_SESSION",
     "HC_SOCKET",
     "XDG_CACHE_HOME",
@@ -57,7 +57,6 @@ struct Definition {
     exe: PathBuf,
     config: Option<PathBuf>,
     env: Vec<(String, String)>,
-    log: PathBuf,
 }
 
 impl Definition {
@@ -81,14 +80,22 @@ pub fn run(action: Action, config: Option<&Path>) -> Result<()> {
         Action::Start => start(config_path.as_deref()),
         Action::Stop => stop(config_path.as_deref()),
         Action::Status => status(config_path.as_deref()),
-        Action::Log { follow, lines } => Err(backend::log(&log_path()?, follow, lines)),
+        Action::Log { follow, lines } => Err(backend::log(follow, lines)),
     }
 }
 
-fn load(config: Option<&Path>) -> Result<Config> {
-    match config {
-        Some(path) => Config::load(path),
-        None => Config::load_default(),
+/// The socket of `config` when one is given, else the installed service's, else the default
+/// config's.
+fn socket(config: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = config {
+        return Config::load(path)?.socket_path();
+    }
+    let installed = std::fs::read_to_string(backend::definition_path()?)
+        .ok()
+        .and_then(|text| backend::env_value(&text, endpoint::SOCKET_ENV));
+    match installed {
+        Some(socket) => Ok(PathBuf::from(socket)),
+        None => Config::load_default()?.socket_path(),
     }
 }
 
@@ -116,21 +123,18 @@ fn install(config_path: Option<PathBuf>) -> Result<()> {
         );
     }
 
-    let log = log_path()?;
-    if let Some(dir) = log.parent() {
-        hc_inbox_server::create_private_dir(dir)?;
-    }
+    let socket_text = socket
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", socket.display()))?;
+    let mut env = vec![(endpoint::SOCKET_ENV.to_string(), socket_text.to_string())];
+    env.extend(KEPT_ENV.iter().filter_map(|name| {
+        let value = std::env::var(name).ok().filter(|value| !value.is_empty())?;
+        Some((name.to_string(), value))
+    }));
     let definition = Definition {
         exe: std::env::current_exe().context("find this program")?,
         config: config_path,
-        env: KEPT_ENV
-            .iter()
-            .filter_map(|name| {
-                let value = std::env::var(name).ok().filter(|value| !value.is_empty())?;
-                Some((name.to_string(), value))
-            })
-            .collect(),
-        log,
+        env,
     };
     let path = backend::install(&definition)?;
     println!("Installed {}", path.display());
@@ -148,7 +152,7 @@ fn uninstall() -> Result<()> {
 }
 
 fn start(config: Option<&Path>) -> Result<()> {
-    let socket = load(config)?.socket_path()?;
+    let socket = socket(config)?;
     if answers(&socket) {
         println!("The server already answers on {}", socket.display());
         return Ok(());
@@ -159,7 +163,7 @@ fn start(config: Option<&Path>) -> Result<()> {
 }
 
 fn stop(config: Option<&Path>) -> Result<()> {
-    let socket = load(config)?.socket_path()?;
+    let socket = socket(config)?;
     ensure_installed()?;
     backend::stop()?;
     if !wait_until(STOP_TIMEOUT, || !answers(&socket)) {
@@ -173,7 +177,7 @@ fn stop(config: Option<&Path>) -> Result<()> {
 }
 
 fn status(config: Option<&Path>) -> Result<()> {
-    let socket = load(config)?.socket_path()?;
+    let socket = socket(config)?;
     let path = backend::definition_path()?;
     if backend::installed()? {
         println!("service: {} ({})", path.display(), backend::state());
@@ -193,11 +197,11 @@ fn status(config: Option<&Path>) -> Result<()> {
                 "server:  {} answers; {} pending, {} triage, {} new, {} done",
                 health.version, counts.pending, counts.triage, counts.new, counts.done
             );
-            println!("log:     {}", backend::log_hint(&log_path()?));
+            println!("log:     {}", backend::log_hint()?);
             Ok(())
         }
         Err(err) => {
-            println!("log:     {}", backend::log_hint(&log_path()?));
+            println!("log:     {}", backend::log_hint()?);
             bail!("the server does not answer on {}: {err}", socket.display())
         }
     }
@@ -208,10 +212,6 @@ fn ensure_installed() -> Result<()> {
         bail!("the service is not installed: run hc-inbox-server service install");
     }
     Ok(())
-}
-
-fn log_path() -> Result<PathBuf> {
-    Ok(endpoint::state_dir()?.join("server.log"))
 }
 
 fn answers(socket: &Path) -> bool {
@@ -365,7 +365,7 @@ mod launchd {
 
     pub const LABEL: &str = "com.hc-inbox.server";
 
-    pub fn plist(definition: &Definition) -> Result<String> {
+    pub fn plist(definition: &Definition, log: &Path) -> Result<String> {
         let mut args = String::new();
         for arg in definition.args() {
             args.push_str(&format!("        <string>{}</string>\n", xml(arg)?));
@@ -382,7 +382,7 @@ mod launchd {
             }
             env.push_str("    </dict>\n");
         }
-        let log = xml(&definition.log)?;
+        let log = xml(log)?;
         Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -426,6 +426,23 @@ mod launchd {
             .replace('"', "&quot;")
             .replace('\'', "&apos;")
     }
+
+    /// The string after `<key>key</key>` in a plist [`plist`] wrote.
+    pub fn value(plist: &str, key: &str) -> Option<String> {
+        let (_, rest) = plist.split_once(&format!("<key>{}</key>", escape(key)))?;
+        let (value, _) = rest
+            .trim_start()
+            .strip_prefix("<string>")?
+            .split_once("</string>")?;
+        Some(
+            value
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&"),
+        )
+    }
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -468,6 +485,27 @@ WantedBy=default.target
         ))
     }
 
+    /// The value of `name` in an `Environment=` line of a unit [`unit`] wrote.
+    pub fn env(unit: &str, name: &str) -> Option<String> {
+        unit.lines().find_map(|line| {
+            let assignment = unquote(line.strip_prefix("Environment=")?)?;
+            Some(assignment.strip_prefix(name)?.strip_prefix('=')?.to_owned())
+        })
+    }
+
+    fn unquote(word: &str) -> Option<String> {
+        let mut chars = word.strip_prefix('"')?.strip_suffix('"')?.chars();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.push(chars.next()?),
+                '%' => out.push(chars.next().filter(|c| *c == '%')?),
+                c => out.push(c),
+            }
+        }
+        Some(out)
+    }
+
     /// A double-quoted word, with `%` escaped from specifier expansion and, in a command line,
     /// `$` from variable expansion.
     fn quote(text: &str, command: bool) -> Result<String> {
@@ -491,8 +529,23 @@ WantedBy=default.target
 
 #[cfg(target_os = "macos")]
 mod backend {
-    use super::launchd::{LABEL, plist};
+    use super::launchd::{LABEL, plist, value};
     use super::*;
+
+    pub fn env_value(definition: &str, name: &str) -> Option<String> {
+        value(definition, name)
+    }
+
+    /// Where the installed agent writes its log, else where an installed one would.
+    fn log_path() -> Result<PathBuf> {
+        let installed = std::fs::read_to_string(definition_path()?)
+            .ok()
+            .and_then(|text| value(&text, "StandardErrorPath"));
+        match installed {
+            Some(log) => Ok(PathBuf::from(log)),
+            None => Ok(endpoint::state_dir()?.join("server.log")),
+        }
+    }
 
     pub fn definition_path() -> Result<PathBuf> {
         Ok(endpoint::home()?
@@ -525,11 +578,15 @@ mod backend {
     }
 
     pub fn install(definition: &Definition) -> Result<PathBuf> {
+        let log = endpoint::state_dir()?.join("server.log");
+        if let Some(dir) = log.parent() {
+            hc_inbox_server::create_private_dir(dir)?;
+        }
         let path = definition_path()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
-        std::fs::write(&path, plist(definition)?)
+        std::fs::write(&path, plist(definition, &log)?)
             .with_context(|| format!("write {}", path.display()))?;
         bootout()?;
         launchctl(&["bootstrap", &domain(), &path.display().to_string()])?;
@@ -578,11 +635,15 @@ mod backend {
         if loaded() { "loaded" } else { "not loaded" }
     }
 
-    pub fn log_hint(log: &Path) -> String {
-        log.display().to_string()
+    pub fn log_hint() -> Result<String> {
+        Ok(log_path()?.display().to_string())
     }
 
-    pub fn log(log: &Path, follow: bool, lines: usize) -> anyhow::Error {
+    pub fn log(follow: bool, lines: usize) -> anyhow::Error {
+        let log = match log_path() {
+            Ok(log) => log,
+            Err(err) => return err,
+        };
         if !log.exists() {
             return anyhow::anyhow!("no log yet at {}", log.display());
         }
@@ -591,14 +652,18 @@ mod backend {
         if follow {
             command.arg("-F");
         }
-        exec(command.arg(log))
+        exec(command.arg(&log))
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod backend {
-    use super::systemd::unit;
+    use super::systemd::{env, unit};
     use super::*;
+
+    pub fn env_value(definition: &str, name: &str) -> Option<String> {
+        env(definition, name)
+    }
 
     const UNIT: &str = "hc-inbox-server.service";
 
@@ -655,11 +720,11 @@ mod backend {
             .unwrap_or_else(|| "unknown".into())
     }
 
-    pub fn log_hint(_log: &Path) -> String {
-        format!("journalctl --user -u {UNIT}")
+    pub fn log_hint() -> Result<String> {
+        Ok(format!("journalctl --user -u {UNIT}"))
     }
 
-    pub fn log(_log: &Path, follow: bool, lines: usize) -> anyhow::Error {
+    pub fn log(follow: bool, lines: usize) -> anyhow::Error {
         let mut command = Command::new("journalctl");
         command
             .args(["--user", "-u", UNIT, "-o", "cat", "--no-pager", "-n"])
@@ -679,14 +744,21 @@ mod tests {
         Definition {
             exe: "/opt/hc inbox/hc-inbox-server".into(),
             config: Some("/home/me/100% <inbox>/server.toml".into()),
-            env: vec![("XDG_RUNTIME_DIR".into(), "/run/user/$UID & co".into())],
-            log: "/home/me/.local/state/hc-inbox/server.log".into(),
+            env: vec![
+                (
+                    "HC_INBOX_SOCKET".into(),
+                    "/run/100% \"<inbox>\"\\s.sock".into(),
+                ),
+                ("XDG_RUNTIME_DIR".into(), "/run/user/$UID & co".into()),
+            ],
         }
     }
 
+    const LOG: &str = "/home/me/.local/state/hc-inbox/server.log";
+
     #[test]
     fn the_launchd_agent_runs_the_server_with_its_config_environment_and_log() {
-        let plist = launchd::plist(&definition()).unwrap();
+        let plist = launchd::plist(&definition(), Path::new(LOG)).unwrap();
         assert!(plist.contains(
             "    <array>\n        <string>/opt/hc inbox/hc-inbox-server</string>\n        \
              <string>--config</string>\n        <string>/home/me/100% &lt;inbox&gt;/server.toml</string>\n    </array>"
@@ -703,14 +775,34 @@ mod tests {
 
     #[test]
     fn the_launchd_agent_leaves_out_what_is_unset() {
-        let plist = launchd::plist(&Definition {
-            config: None,
-            env: Vec::new(),
-            ..definition()
-        })
+        let plist = launchd::plist(
+            &Definition {
+                config: None,
+                env: Vec::new(),
+                ..definition()
+            },
+            Path::new(LOG),
+        )
         .unwrap();
         assert!(!plist.contains("--config"));
         assert!(!plist.contains("EnvironmentVariables"));
+    }
+
+    #[test]
+    fn the_installed_socket_and_log_are_read_back_from_the_definition() {
+        let plist = launchd::plist(&definition(), Path::new(LOG)).unwrap();
+        let unit = systemd::unit(&definition()).unwrap();
+        for (name, value) in &definition().env {
+            assert_eq!(launchd::value(&plist, name).as_ref(), Some(value));
+            assert_eq!(systemd::env(&unit, name).as_ref(), Some(value));
+        }
+        assert_eq!(
+            launchd::value(&plist, "StandardErrorPath").as_deref(),
+            Some(LOG)
+        );
+        assert_eq!(launchd::value(&plist, "XDG_STATE_HOME"), None);
+        assert_eq!(systemd::env(&unit, "XDG_STATE_HOME"), None);
+        assert_eq!(systemd::env(&unit, "HC_INBOX"), None);
     }
 
     #[test]

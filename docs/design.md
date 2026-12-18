@@ -456,10 +456,11 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
   `PATH`, else next to the server. One it can't find is left out with a warning. It then writes the service, replacing
   an installed one, starts it, and waits up to 15 seconds for the API to answer. It refuses to start while a server it
   didn't start answers on the socket.
-- The service runs `hc-inbox-server`, with `--config` when one was given to `install`, and with the variables that
-  decide where the socket, the config, the database and hc's own files are (`HC_INBOX_SOCKET`, `HC_SESSION`,
-  `HC_SOCKET`, `XDG_*`) copied from the installing shell when set, so it listens where clients look. Secrets are never
-  copied: a service reads them from `token_file` and `http_secret_file`.
+- The service runs `hc-inbox-server`, with `--config` when one was given to `install`, with `HC_INBOX_SOCKET` set to
+  the socket `install` resolved, and with the variables that decide where the config, the database and hc's own files
+  are (`HC_SESSION`, `HC_SOCKET`, `XDG_*`) copied from the installing shell when set, so it listens where clients look.
+  Secrets are never copied: a service reads them from `token_file` and `http_secret_file`. `start`, `stop` and
+  `status` find the socket (and on macOS the log) in the installed service unless given `--config`.
 - It starts at login and restarts after a failure (launchd `KeepAlive` on an unsuccessful exit, systemd
   `Restart=on-failure`, both after 5 seconds). `stop` unloads the launchd agent or stops the unit, so it stays stopped
   until `start` or the next login; `start` and `stop` wait until the API answers or stops answering. `uninstall` stops

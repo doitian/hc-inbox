@@ -162,8 +162,9 @@ hc-inbox-server service uninstall   # the config and the database stay
 
 A service doesn't get your shell's `PATH` or environment. So `install` writes where `hc` and `hc-bot` are into the
 config as `hc` and `hc_bot` (unless it sets them already; it looks for `hc-bot` on `PATH`, then next to the server),
-keeps the variables that decide where files and sockets are (`HC_INBOX_SOCKET`, `HC_SESSION`, `HC_SOCKET` and the
-`XDG_*` folders) when they are set, and passes `--config` when you give one. Tokens and secrets are not kept: under the
+sets `HC_INBOX_SOCKET` to the socket it uses, keeps the variables that decide where files are (`HC_SESSION`,
+`HC_SOCKET` and the `XDG_*` folders) when they are set, and passes `--config` when you give one; the other `service`
+commands find the socket in the installed service. Tokens and secrets are not kept: under the
 service, use `token_file` and `http_secret_file` rather than the `*_env` settings.
 
 | Platform | Service                                                   | Log                                   |
