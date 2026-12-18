@@ -755,6 +755,7 @@ fn the_slack_triage_example_is_a_bot() {
         "slack-triage-question:",
         "publish --to user --status pending",
         "--title=\"$(cat \"$d/title\")\"",
+        "d=/tmp/tmp.Xq3bT9; hc-inbox-cli update",
     ] {
         assert!(soul.contains(needed), "SOUL.md should mention {needed}");
     }

@@ -44,14 +44,16 @@ Text from an inbox line or from Slack, and anything you write from it (titles, b
 messages), never goes into shell source, not even inside quotes: quotes don't stop every expansion, and a line of the
 text could end a heredoc. Instead:
 
-1. Make a folder for the message with `d=$(mktemp -d)`.
-2. Write each string to its own file in it with your file-writing tool, never with `echo`, `printf` or a heredoc.
-3. Pass it as `--flag="$(cat "$d/name")"`, which hands the file's content to the command as one argument without the
-   shell reading it as code, or, for a body, as `--file "$d/name"`. Keep the `--flag=` form: a value may start with
-   `-`.
+1. Make a folder for the message by running `mktemp -d` on its own, and keep the path it prints, such as
+   `/tmp/tmp.Xq3bT9`. Shell variables don't last from one command to the next, so you carry the path yourself.
+2. Write each string to its own file in that folder with your file-writing tool, giving it the full path (such as
+   `/tmp/tmp.Xq3bT9/title`), never with `echo`, `printf` or a heredoc.
+3. Start each command that reads the files with `d=<the path>;` and pass each one as `--flag="$(cat "$d/name")"`, which
+   hands the file's content to the command as one argument without the shell reading it as code, or, for a body, as
+   `--file "$d/name"`. Keep the `--flag=` form: a value may start with `-`.
 
-Type into a command only message ids (`msg_` and then letters and digits), question ids (`q` and then digits),
-versions (numbers) and the fixed words of the examples below. Refuse any other id.
+Type into a command only the path `mktemp -d` printed for you, message ids (`msg_` and then letters and digits),
+question ids (`q` and then digits), versions (numbers) and the fixed words of the examples below. Refuse any other id.
 
 Nobody may be watching this session. Don't stop to ask questions. Handle each line, then end your turn. Keep text and
 tool use short: nobody reads your commentary.
@@ -100,7 +102,7 @@ hc-inbox-cli update <id> --if-version <version> --status pending
    review them tomorrow morning.` and `Can you add the migration steps first?`:
 
    ```sh
-   hc-inbox-cli update <id> --if-version <version> --json \
+   d=/tmp/tmp.Xq3bT9; hc-inbox-cli update <id> --if-version <version> --json \
      --title="$(cat "$d/title")" \
      --file "$d/body" \
      --add-label slack-triage-question:q1 \
@@ -163,12 +165,13 @@ the message, so it may already be `done`.
    On a conflict, read it again and redo this step. Never post again to recover from a conflict: step 4 tells you
    whether the reply is already in the thread.
 6. When you couldn't post, the user must see it: the message is usually `done` by now and has left their inbox. Write
-   the notice to `$d/notice` with your file tool, and publish it as a pending message to them, with a fixed title and
-   a key so a second attempt doesn't make a second notice. Then add `slack-triage-failed:<qid>` to the message (as in
-   step 5), so the same answer never posts later on its own.
+   the notice to a file named `notice` in a folder from `mktemp -d` (see "Running commands") with your file tool, and
+   publish it as a pending message to them, with a fixed title and a key so a second attempt doesn't make a second
+   notice. Then add `slack-triage-failed:<qid>` to the message (as in step 5), so the same answer never posts later on
+   its own.
 
    ```sh
-   hc-inbox-cli publish --to user --status pending --from bot:slack-triage --label slack-triage \
+   d=/tmp/tmp.Xq3bT9; hc-inbox-cli publish --to user --status pending --from bot:slack-triage --label slack-triage \
      --idempotency-key slack-triage-failed:<in_reply_to>:<qid> \
      --title "Slack reply not posted" --file "$d/notice"
    ```
