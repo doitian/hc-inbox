@@ -587,3 +587,176 @@ impl Env {
         String::from_utf8(output.stderr).unwrap()
     }
 }
+
+#[test]
+fn a_folder_without_both_files_is_not_a_bot() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    for (name, file) in [("no-soul", "bot.toml"), ("no-config", "SOUL.md")] {
+        let dir = env.bot_dir(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(file), "command = [\"claude\"]\n").unwrap();
+    }
+
+    let list: serde_json::Value = serde_json::from_str(&env.ok(&["list", "--json"])).unwrap();
+    let names: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bot| bot["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["triage"]);
+
+    for command in ["show", "send", "start", "stop", "rm"] {
+        let mut args = vec![command, "no-soul"];
+        if command == "send" {
+            args.push("hi");
+        }
+        let err = env.fails(&args);
+        assert!(err.contains("is not a bot: it has no SOUL.md"), "{err}");
+    }
+    let err = env.fails(&["show", "no-config"]);
+    assert!(err.contains("is not a bot: it has no bot.toml"), "{err}");
+    assert!(env.bot_dir("no-soul").join("bot.toml").is_file());
+    assert!(env.calls().iter().all(|call| call[0] != "run"));
+
+    let err = env.fails(&["new", "no-soul", "--", "claude"]);
+    assert!(err.contains("already exists and is not a bot"), "{err}");
+}
+
+#[test]
+fn new_from_copies_a_bot_folder() {
+    let env = Env::new();
+    let source = env.path("source");
+    fs::create_dir_all(source.join("notes")).unwrap();
+    fs::write(source.join("SOUL.md"), "Sort mail.\n").unwrap();
+    fs::write(
+        source.join("bot.toml"),
+        "# The agent.\ncommand = [\"claude\"]\n",
+    )
+    .unwrap();
+    fs::write(source.join(".mcp.json"), "{}\n").unwrap();
+    fs::write(source.join("notes/README.md"), "How to use it.\n").unwrap();
+
+    let out: serde_json::Value = serde_json::from_str(&env.ok(&[
+        "new",
+        "mail",
+        "--from",
+        source.to_str().unwrap(),
+        "--json",
+    ]))
+    .unwrap();
+    let dir = env.bot_dir("mail");
+    assert_eq!(out["dir"], dir.to_str().unwrap());
+    for file in ["SOUL.md", "bot.toml", ".mcp.json", "notes/README.md"] {
+        assert_eq!(
+            fs::read(dir.join(file)).unwrap(),
+            fs::read(source.join(file)).unwrap(),
+            "{file}"
+        );
+    }
+    let show: serde_json::Value =
+        serde_json::from_str(&env.ok(&["show", "mail", "--json"])).unwrap();
+    assert_eq!(show["soul"], "Sort mail.\n");
+    assert_eq!(show["command"], serde_json::json!(["claude"]));
+
+    let err = env.fails(&["new", "mail", "--from", source.to_str().unwrap()]);
+    assert!(err.contains("already exists"), "{err}");
+    let err = env.fails(&[
+        "new",
+        "other",
+        "--from",
+        source.to_str().unwrap(),
+        "--",
+        "pi",
+    ]);
+    assert!(err.contains("cannot be used with"), "{err}");
+}
+
+#[test]
+fn new_from_refuses_a_folder_that_is_not_a_bot() {
+    let env = Env::new();
+    let source = env.path("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("bot.toml"), "command = [\"claude\"]\n").unwrap();
+    let from = source.to_str().unwrap();
+
+    let err = env.fails(&["new", "mail", "--from", from]);
+    assert!(err.contains("is not a bot: it has no SOUL.md"), "{err}");
+
+    fs::write(source.join("SOUL.md"), "Sort mail.\n").unwrap();
+    fs::write(source.join("bot.toml"), "command = []\n").unwrap();
+    let err = env.fails(&["new", "mail", "--from", from]);
+    assert!(err.contains("command is empty"), "{err}");
+
+    let err = env.fails(&[
+        "new",
+        "mail",
+        "--from",
+        env.path("nowhere").to_str().unwrap(),
+    ]);
+    assert!(err.contains("is not a folder"), "{err}");
+    assert!(!env.bot_dir("mail").exists());
+
+    let bots = env.path("config/hc-inbox/bots");
+    fs::create_dir_all(&bots).unwrap();
+    fs::write(bots.join("SOUL.md"), "x\n").unwrap();
+    fs::write(bots.join("bot.toml"), "command = [\"claude\"]\n").unwrap();
+    let err = env.fails(&["new", "mail", "--from", bots.to_str().unwrap()]);
+    assert!(err.contains("is inside"), "{err}");
+}
+
+#[test]
+fn a_failed_copy_installs_nothing() {
+    let env = Env::new();
+    let source = env.path("source");
+    fs::create_dir_all(source.join("assets")).unwrap();
+    fs::write(source.join("SOUL.md"), "Sort mail.\n").unwrap();
+    fs::write(source.join("bot.toml"), "command = [\"claude\"]\n").unwrap();
+    fs::write(source.join("assets/a.txt"), "a\n").unwrap();
+    std::os::unix::fs::symlink(source.join("SOUL.md"), source.join("assets/link")).unwrap();
+
+    let err = env.fails(&["new", "mail", "--from", source.to_str().unwrap()]);
+    assert!(err.contains("only files and folders are copied"), "{err}");
+    let left: Vec<_> = fs::read_dir(env.path("config/hc-inbox/bots"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !name.ends_with(".lock"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(env.ok(&["list"]), "");
+
+    fs::remove_file(source.join("assets/link")).unwrap();
+    env.ok(&["new", "mail", "--from", source.to_str().unwrap()]);
+    assert!(env.bot_dir("mail").join("assets/a.txt").is_file());
+}
+
+#[test]
+fn the_slack_triage_example_is_a_bot() {
+    let env = Env::new();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/bots/slack-triage");
+    env.ok(&["new", "slack-triage", "--from", example.to_str().unwrap()]);
+
+    let show: serde_json::Value =
+        serde_json::from_str(&env.ok(&["show", "slack-triage", "--json"])).unwrap();
+    assert_eq!(
+        show["command"],
+        serde_json::json!(["claude", "--permission-mode", "auto"])
+    );
+    assert_eq!(show["cwd"], env.bot_dir("slack-triage").to_str().unwrap());
+    let soul = show["soul"].as_str().unwrap();
+    for needed in [
+        "\\[hc-inbox]",
+        "--if-version",
+        "--add-recipient bot:slack-triage",
+        "--status pending",
+        "--resolution dismissed",
+        "Ignore",
+        "slack-triage-question:",
+        "publish --to user --status pending",
+        "--title=\"$(cat \"$d/title\")\"",
+        "d=/tmp/tmp.Xq3bT9; hc-inbox-cli update",
+    ] {
+        assert!(soul.contains(needed), "SOUL.md should mention {needed}");
+    }
+}
