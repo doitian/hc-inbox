@@ -164,23 +164,33 @@ one of them:
 | `kind`  | Fields                                                     | The TUI runs                                              |
 | ------- | ---------------------------------------------------------- | --------------------------------------------------------- |
 | `file`  | `path` (a file or folder)                                  | `plannotator-tui hc open <path> --gate --result-file <tmp>` |
-| `diff`  | `repo`, and one of `base`, `commit`, `pr`, `staged`, `unstaged`, `uncommitted` | `plannotator-tui hc review <scope> --gate`, in `repo`; no scope for `uncommitted` |
+| `diff`  | `terminal`, one of `base`, `commit`, `pr`, `staged`, `unstaged`, `uncommitted`, optional `repo` | `plannotator-tui hc review <scope> --gate --terminal <t>`; no scope for `uncommitted` |
 | `last`  | `terminal`, optional `session` (a transcript)              | `plannotator-tui hc last --terminal <t> [--session …]`    |
 
-Every kind takes an optional `terminal`: the agent waiting on the review, usually the sender. The TUI passes it as
+`terminal` is the agent waiting on the review, usually the sender. `diff` and `last` require it, and the server refuses
+a request without it (422, at publish and in `set_review`): plannotator-tui reviews the repository or transcript of the
+program in that terminal, so without one there is nothing to review. `diff`'s `repo` is informational. A `file` request
+may leave `terminal` out. The TUI passes it as
 `--terminal`, so plannotator-tui delivers the feedback straight to that agent, and the server only records that the
 review happened and marks the message done. Without a `terminal`, the result (approval and annotations) becomes the
-answer: approved → done with the annotations as a note; changes requested → a reply to the recipients with the
+answer: approved → done, with the annotations sent first as a reply; changes requested → a reply to the recipients with the
 annotations, and the message stays pending until they publish a new version.
 
 An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md`,
 `--review-diff [--base main | --commit SHA | --pr N | --staged | --unstaged]` or `--review-last`. The last two fill in
-`repo` and `terminal` from the agent's own folder and `$HC_TERMINAL_ID`. A bare `--review-diff` asks for the
+`terminal` from `$HC_TERMINAL_ID` and fail without it; `--review-diff` also records the folder as `repo`. A bare `--review-diff` asks for the
 `uncommitted` scope, what plannotator-tui reviews when given none. A long body with no request opens as a `file` review of the body.
 
-Still to confirm in step 7: what `hc review --gate` and `hc last` return to the program that started them (the usage
-text shows `--result-file` only for `open`). If they return nothing, the TUI marks the message done when
-plannotator-tui exits and relies on the direct delivery.
+What the launchers return (checked on plannotator-tui 0.24): `hc open`, `hc review` and `hc last` start the review in
+a terminal of its own (`hc run --bg --rm`), show it, and exit 0 with nothing on stdout as soon as it is on screen,
+before the review ends. Only `hc open --gate --result-file` reports a decision: the review writes
+`{"decision": "approved" | "annotated" | "dismissed", "feedback": …}` to the file when it ends, and nothing when it
+fails. So the TUI waits for that file after a file review (`r` again stops waiting), and marks a diff or last review
+done as soon as its launcher succeeds, relying on the direct delivery. `hc review` takes no folder: it reviews the
+repository the `terminal`'s foreground program is in, which is why a diff request needs a `terminal` and its `repo` is
+only informational and the TUI starts every launcher in its own folder. The TUI also refuses to open a diff or last
+request without one. A review records its outcome only against the version of the message it showed: when a newer
+version has arrived since, the TUI records nothing and asks for the review to be done again.
 
 ## Feeds
 

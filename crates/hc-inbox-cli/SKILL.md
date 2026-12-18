@@ -64,10 +64,10 @@ hc-inbox-cli publish --to user --status pending --title "Review the branch" --re
 hc-inbox-cli publish --to user --status pending --title "Review my last turn" --review-last
 ```
 
-`--review-diff` reviews the uncommitted changes of the repository in the current folder;
-follow it with `--base REF`, `--commit SHA`, `--pr N`, `--staged` or `--unstaged` to
-review something else. The feedback on a diff or last-turn review is sent straight to
-your terminal (`$HC_TERMINAL_ID`).
+`--review-diff` reviews the uncommitted changes of the repository your terminal
+(`$HC_TERMINAL_ID`) is working in; follow it with `--base REF`, `--commit SHA`, `--pr N`,
+`--staged` or `--unstaged` to review something else. Diff and last-turn reviews need
+`$HC_TERMINAL_ID`, and their feedback is sent straight to that terminal.
 
 A file review's result is recorded on the message instead, in one of two ways: approval
 finishes it (status `done`, the annotations in an answer's note), and a request for

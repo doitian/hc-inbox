@@ -218,7 +218,11 @@ fn review_line(review: &ReviewRequest) -> String {
                 _ if *uncommitted => "uncommitted".to_string(),
                 _ => String::new(),
             };
-            (format!("diff {scope} in {repo}"), terminal.as_deref())
+            let what = match repo {
+                Some(repo) => format!("diff {scope} in {repo}"),
+                None => format!("diff {scope}"),
+            };
+            (what, terminal.as_deref())
         }
         ReviewRequest::Last { terminal, session } => {
             let session = session

@@ -1,0 +1,25 @@
+[package]
+name = "hc-inbox-tui"
+description = "Terminal inbox of hc-inbox: works through pending messages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hc-inbox-tui"
+path = "src/main.rs"
+
+[dependencies]
+hc-inbox-proto.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+jiff.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+hc-inbox-server = { path = "../hc-inbox-server" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
