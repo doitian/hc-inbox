@@ -139,7 +139,7 @@ async fn jobs_report_saves_and_conflicts() {
     };
     assert_eq!(current.unwrap().version, message.version);
 
-    jobs.send(Job {
+    let reply = |if_version| Job {
         id: message.id.clone(),
         label: "Replied".into(),
         request: Request::Reply {
@@ -147,10 +147,19 @@ async fn jobs_report_saves_and_conflicts() {
                 text: Some("nit".into()),
                 ..Default::default()
             },
+            if_version,
             finish: true,
         },
-    })
-    .unwrap();
+    };
+    jobs.send(reply(message.version + 1)).unwrap();
+    let Update::Rejected { current, .. } = next(&updates).await else {
+        panic!("a reply to a version the message is not at is rejected");
+    };
+    assert_eq!(current.unwrap().version, message.version);
+    let unreplied = server.client().get(&message.id).await.unwrap();
+    assert_eq!(unreplied.history.len(), 1, "nothing was posted");
+
+    jobs.send(reply(message.version)).unwrap();
     let Update::Saved { message: saved, .. } = next(&updates).await else {
         panic!("the reply and the finish are saved");
     };
@@ -183,7 +192,7 @@ async fn a_file_review_waits_for_the_result_file() {
             ..pending("plan")
         })
         .await;
-    let review = review::prepare(&message).unwrap();
+    let review = review::prepare(&message, 1).unwrap();
     let events = tokio::task::spawn_blocking(move || {
         let mut events = Vec::new();
         review::run(
@@ -245,6 +254,7 @@ async fn a_diff_review_is_done_when_its_launcher_succeeds_and_failures_say_why()
         events,
         [ReviewEvent::Opened {
             id: message.id.clone(),
+            token: 1,
             waits: false,
             notice: None
         }]
@@ -253,7 +263,8 @@ async fn a_diff_review_is_done_when_its_launcher_succeeds_and_failures_say_why()
     let mut lines = recorded.lines();
     assert_eq!(
         Path::new(lines.next().unwrap()).canonicalize().unwrap(),
-        repo.canonicalize().unwrap()
+        std::env::current_dir().unwrap().canonicalize().unwrap(),
+        "repo is informational: the launcher runs where the inbox does"
     );
     assert_eq!(
         lines.next().unwrap(),
@@ -266,13 +277,14 @@ async fn a_diff_review_is_done_when_its_launcher_succeeds_and_failures_say_why()
         run_review(&failing, &message).await,
         [ReviewEvent::Failed {
             id: message.id.clone(),
+            token: 1,
             error: "a review of t12 is already open".into()
         }]
     );
 }
 
 async fn run_review(program: &Path, message: &Message) -> Vec<ReviewEvent> {
-    let review = review::prepare(message).unwrap();
+    let review = review::prepare(message, 1).unwrap();
     let program = program.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let mut events = Vec::new();
@@ -302,15 +314,18 @@ async fn r_on_a_body_ends_with_the_message_answered_on_the_server() {
     let saved = tokio::task::spawn_blocking(move || {
         let mut app = App::new(false);
         app.update(Update::Connected(vec![message]));
-        let Some(Effect::Review { message, cancel }) =
-            app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+        let Some(Effect::Review {
+            message,
+            token,
+            cancel,
+        }) = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
         else {
             panic!("r reviews the body");
         };
         let mut job = None;
         review::run(
             &program,
-            review::prepare(&message).unwrap(),
+            review::prepare(&message, token).unwrap(),
             &cancel,
             |event| {
                 if let Some(Effect::Job(next)) = app.update(Update::Review(event)) {

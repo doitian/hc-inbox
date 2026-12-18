@@ -188,7 +188,9 @@ before the review ends. Only `hc open --gate --result-file` reports a decision: 
 fails. So the TUI waits for that file after a file review (`r` again stops waiting), and marks a diff or last review
 done as soon as its launcher succeeds, relying on the direct delivery. `hc review` takes no folder: it reviews the
 repository the `terminal`'s foreground program is in, which is why a diff request needs a `terminal` and its `repo` is
-only informational. The TUI also refuses to open a diff or last request without one.
+only informational and the TUI starts every launcher in its own folder. The TUI also refuses to open a diff or last
+request without one. A review records its outcome only against the version of the message it showed: when a newer
+version has arrived since, the TUI records nothing and asks for the review to be done again.
 
 ## Feeds
 

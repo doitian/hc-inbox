@@ -333,10 +333,21 @@ fn render_help(frame: &mut Frame) {
     );
 }
 
+/// The rows of a list shown in `rows` lines: a window that always holds `cursor`.
+pub fn window(len: usize, cursor: usize, rows: usize) -> std::ops::Range<usize> {
+    let rows = rows.max(1).min(len);
+    let start = (cursor + 1).saturating_sub(rows).min(len - rows);
+    start..start + rows
+}
+
 fn render_prompt(frame: &mut Frame, mode: &Mode) {
-    let (title, lines, hint) = match mode {
+    let reversed = Style::new().add_modifier(Modifier::REVERSED);
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut head: Vec<Line> = Vec::new();
+    let mut items: Vec<Line> = Vec::new();
+    let mut cursor = None;
+    let (title, hint) = match mode {
         Mode::Choose(choose) => {
-            let mut lines = Vec::new();
             for (index, choice) in choose
                 .question
                 .choices
@@ -352,40 +363,33 @@ fn render_prompt(frame: &mut Frame, mode: &Mode) {
                 } else {
                     "[ ] "
                 };
-                let line = Line::raw(format!("{box_}{choice}"));
-                lines.push(if index == choose.cursor {
-                    line.style(Style::new().add_modifier(Modifier::REVERSED))
-                } else {
-                    line
-                });
+                items.push(Line::raw(format!("{box_}{choice}")));
             }
+            cursor = Some(choose.cursor);
             let hint = if choose.question.multi {
                 "space pick  enter confirm  esc cancel"
             } else {
                 "enter pick  esc cancel"
             };
-            (clean(&choose.question.prompt), lines, hint)
+            (clean(&choose.question.prompt), hint)
         }
         Mode::Text { typing, text } => {
-            let (title, hint) = match typing {
-                Typing::Other(draft) => (clean(&draft.question.prompt), "enter send  esc cancel"),
-                Typing::Note(draft) => (
-                    format!("Note on {} (optional)", clean(&draft.selected.join(", "))),
-                    "enter send  esc cancel",
-                ),
+            let title = match typing {
+                Typing::Other(draft) => clean(&draft.question.prompt),
+                Typing::Note(draft) => {
+                    format!("Note on {} (optional)", clean(&draft.selected.join(", ")))
+                }
             };
-            (title, vec![Line::raw(format!("{}▏", clean(text)))], hint)
+            head.push(Line::raw(format!("{}▏", clean(text))));
+            (title, "enter send  esc cancel")
         }
         Mode::Forward(forward) => {
-            let mut lines = vec![Line::raw(format!("to: {}▏", clean(&forward.query)))];
+            head.push(Line::raw(format!("to: {}▏", clean(&forward.query))));
             match &forward.agents {
-                None => lines.push(Line::styled(
-                    "listing hc terminals…",
-                    Style::new().fg(Color::DarkGray),
-                )),
-                Some(Err(err)) => lines.push(Line::styled(clean(err), Style::new().fg(Color::Red))),
+                None => head.push(Line::styled("listing hc terminals…", dim)),
+                Some(Err(err)) => head.push(Line::styled(clean(err), Style::new().fg(Color::Red))),
                 Some(Ok(_)) => {
-                    for (index, agent) in forward.matches().into_iter().take(8).enumerate() {
+                    for agent in forward.matches() {
                         let mut text = clean(&agent.address);
                         for part in [&agent.name, &agent.agent, &agent.place]
                             .into_iter()
@@ -394,34 +398,46 @@ fn render_prompt(frame: &mut Frame, mode: &Mode) {
                             text.push_str("  ");
                             text.push_str(&clean(part));
                         }
-                        let line = Line::raw(text);
-                        lines.push(if index == forward.cursor {
-                            line.style(Style::new().add_modifier(Modifier::REVERSED))
-                        } else {
-                            line
-                        });
+                        items.push(Line::raw(text));
                     }
+                    cursor = Some(forward.cursor);
                 }
             }
             (
                 "Forward".to_string(),
-                lines,
                 "type to filter or bot:name, hc:t12  ctrl-j/ctrl-k move  enter forward  esc cancel",
             )
         }
         Mode::Normal | Mode::Help => return,
     };
-    let height = lines.len() as u16 + 3;
-    let area = popup(frame.area(), height);
+    let screen = frame.area();
+    let max_height = screen.height.saturating_sub(2).max(3);
+    let fixed = head.len() as u16 + 3;
+    let rows = usize::from(max_height.saturating_sub(fixed).max(1));
+    let mut body = head;
+    if !items.is_empty() {
+        let shown = window(items.len(), cursor.unwrap_or(0), rows);
+        for (index, line) in items.into_iter().enumerate() {
+            if shown.contains(&index) {
+                body.push(if Some(index) == cursor {
+                    line.style(reversed)
+                } else {
+                    line
+                });
+            }
+        }
+    }
+    body.push(Line::styled(hint, dim));
+    let area = popup(screen, (body.len() as u16 + 2).min(max_height));
     frame.render_widget(Clear, area);
-    let mut body = lines;
-    body.push(Line::styled(hint, Style::new().fg(Color::DarkGray)));
-    frame.render_widget(
-        Paragraph::new(body).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {title} ")),
-        ),
-        area,
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {title} "));
+    let paragraph = Paragraph::new(body).block(block);
+    let paragraph = if cursor.is_none() {
+        paragraph.wrap(Wrap { trim: false })
+    } else {
+        paragraph
+    };
+    frame.render_widget(paragraph, area);
 }

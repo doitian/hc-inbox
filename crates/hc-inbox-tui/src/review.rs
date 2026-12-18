@@ -24,7 +24,6 @@ const RESULT_POLL: Duration = Duration::from_millis(250);
 pub struct Launch {
     /// The arguments after `plannotator-tui`.
     pub args: Vec<String>,
-    pub cwd: Option<PathBuf>,
     /// Where the review writes its decision; only file reviews have one.
     pub result_file: Option<PathBuf>,
     /// The agent the review sends its feedback to.
@@ -33,7 +32,7 @@ pub struct Launch {
 
 pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
     let mut args: Vec<String> = vec!["hc".into()];
-    let (cwd, result, terminal) = match request {
+    let (result, terminal) = match request {
         ReviewRequest::File { path, terminal } => {
             args.extend([
                 "open".into(),
@@ -42,10 +41,10 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
                 "--result-file".into(),
                 result_file.display().to_string(),
             ]);
-            (None, Some(result_file.to_path_buf()), terminal)
+            (Some(result_file.to_path_buf()), terminal)
         }
         ReviewRequest::Diff {
-            repo,
+            repo: _,
             base,
             commit,
             pr,
@@ -67,7 +66,7 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
                 args.push("--unstaged".into());
             }
             args.push("--gate".into());
-            (repo.as_ref().map(PathBuf::from), None, terminal)
+            (None, terminal)
         }
         ReviewRequest::Last { terminal, session } => {
             args.extend(["last".into(), "--terminal".into(), terminal.clone()]);
@@ -76,7 +75,6 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
             }
             return Launch {
                 args,
-                cwd: None,
                 result_file: None,
                 terminal: Some(terminal.clone()),
             };
@@ -87,7 +85,6 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
     }
     Launch {
         args,
-        cwd,
         result_file: result,
         terminal: terminal.clone(),
     }
@@ -98,12 +95,14 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
 #[derive(Debug)]
 pub struct Review {
     pub id: String,
+    /// Set by the caller for one launch; every event of the launch carries it.
+    pub token: u64,
     pub launch: Launch,
     _dir: TempDir,
 }
 
 /// The message's review request, or a file review of its body when it has none.
-pub fn prepare(message: &Message) -> io::Result<Review> {
+pub fn prepare(message: &Message, token: u64) -> io::Result<Review> {
     let dir = tempfile::Builder::new()
         .prefix("hc-inbox-review")
         .tempdir()?;
@@ -120,6 +119,7 @@ pub fn prepare(message: &Message) -> io::Result<Review> {
     };
     Ok(Review {
         id: message.id.clone(),
+        token,
         launch: launch(&request, &dir.path().join("result.json")),
         _dir: dir,
     })
@@ -202,16 +202,19 @@ pub enum ReviewEvent {
     /// `notice` is what the launcher printed, such as how to attach when no window showed it.
     Opened {
         id: String,
+        token: u64,
         waits: bool,
         notice: Option<String>,
     },
     Decided {
         id: String,
+        token: u64,
         decision: Decision,
         direct: bool,
     },
     Failed {
         id: String,
+        token: u64,
         error: String,
     },
 }
@@ -224,8 +227,10 @@ pub fn run(
     mut report: impl FnMut(ReviewEvent),
 ) {
     let id = review.id.clone();
+    let token = review.token;
     let failed = |error: String| ReviewEvent::Failed {
         id: id.clone(),
+        token,
         error,
     };
     let mut command = Command::new(program);
@@ -234,9 +239,6 @@ pub fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(cwd) = review.launch.cwd.as_deref().filter(|cwd| cwd.is_dir()) {
-        command.current_dir(cwd);
-    }
     let output = match command.output() {
         Ok(output) => output,
         Err(err) => return report(failed(format!("cannot run {}: {err}", program.display()))),
@@ -248,6 +250,7 @@ pub fn run(
     let result_file = review.launch.result_file.clone();
     report(ReviewEvent::Opened {
         id: id.clone(),
+        token,
         waits: result_file.is_some(),
         notice: (!notice.is_empty()).then_some(notice),
     });
@@ -261,6 +264,7 @@ pub fn run(
                 return report(match serde_json::from_str(text.trim()) {
                     Ok(decision) => ReviewEvent::Decided {
                         id,
+                        token,
                         decision,
                         direct,
                     },
@@ -328,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn a_diff_review_names_its_scope_and_runs_in_the_repo() {
+    fn a_diff_review_names_its_scope() {
         let result = Path::new("/tmp/r/result.json");
         let cases = [
             (json!({ "base": "main" }), vec!["--base", "main"]),
@@ -349,7 +353,6 @@ mod tests {
             expected.extend(strings(&flags));
             expected.extend(strings(&["--gate", "--terminal", "t12"]));
             assert_eq!(diff.args, expected);
-            assert_eq!(diff.cwd.as_deref(), Some(Path::new("/work/app")));
             assert_eq!(diff.result_file, None, "hc review reports no decision");
         }
     }
@@ -376,7 +379,7 @@ mod tests {
             "created": "2026-01-02T03:04:05Z", "updated": "2026-01-02T03:04:05Z"
         }))
         .unwrap();
-        let review = prepare(&message).unwrap();
+        let review = prepare(&message, 1).unwrap();
         let path = PathBuf::from(&review.launch.args[2]);
         assert_eq!(review.launch.args[1], "open");
         assert_eq!(

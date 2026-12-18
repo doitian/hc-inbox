@@ -22,9 +22,12 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 pub enum Request {
     Answer(AnswerRequest),
     Patch(PatchRequest),
-    /// A reply, then, when `finish` is set, the message finished with no further answers.
+    /// A reply to version `if_version`, then, when `finish` is set, the message finished with
+    /// no further answers. Replies take no version, so the message is read first: a newer
+    /// version is a conflict, and so is a change between the reply and the finish.
     Reply {
         reply: ReplyRequest,
+        if_version: u64,
         finish: bool,
     },
 }
@@ -99,10 +102,21 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
     match &job.request {
         Request::Answer(answer) => client.answer(&job.id, answer),
         Request::Patch(patch) => client.patch(&job.id, patch),
-        Request::Reply { reply, finish } => {
+        Request::Reply {
+            reply,
+            if_version,
+            finish,
+        } => {
+            let current = client.get(&job.id)?;
+            if current.version != *if_version {
+                return Err(conflict(current));
+            }
             let replied = client.reply(&job.id, reply)?;
             if !finish {
                 return Ok(replied);
+            }
+            if replied.version != if_version + 1 {
+                return Err(conflict(replied));
             }
             client.answer(
                 &job.id,
@@ -113,6 +127,14 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
                 },
             )
         }
+    }
+}
+
+fn conflict(current: Message) -> hc_inbox_proto::client::Error {
+    hc_inbox_proto::client::Error::Api {
+        status: 409,
+        error: format!("the message is at version {}", current.version),
+        current: Some(Box::new(current.summary())),
     }
 }
 

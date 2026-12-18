@@ -169,7 +169,9 @@ follows the server's event stream, so changes made elsewhere appear at once.
 
 Answering the last open question finishes the message. Reviews run `plannotator-tui hc open|review|last`; see
 [Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for what happens to the message after
-each kind. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries when they aren't on `PATH`.
+each kind. A review of a message body, or of a file request without a `terminal`, opens on the inbox's own hc
+terminal, so run `hc-inbox-tui` inside hc for those. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries
+when they aren't on `PATH`.
 
 ## Development
 

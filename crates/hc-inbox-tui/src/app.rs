@@ -20,6 +20,7 @@ pub enum Effect {
     Job(Job),
     Review {
         message: Box<Message>,
+        token: u64,
         cancel: Arc<AtomicBool>,
     },
     LoadAgents,
@@ -42,6 +43,9 @@ pub struct Notice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choose {
     pub id: String,
+    /// The message's version when the prompt opened: the answer is sent against it, so a
+    /// change made meanwhile is a conflict rather than overwritten.
+    pub version: u64,
     pub question: Question,
     pub cursor: usize,
     pub picked: Vec<bool>,
@@ -57,6 +61,8 @@ impl Choose {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draft {
     pub id: String,
+    /// As [`Choose::version`].
+    pub version: u64,
     pub question: Question,
     pub selected: Vec<String>,
 }
@@ -72,6 +78,8 @@ pub enum Typing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forward {
     pub id: String,
+    /// As [`Choose::version`].
+    pub version: u64,
     pub query: String,
     /// `None` until hc has listed them.
     pub agents: Option<Result<Vec<Agent>, String>>,
@@ -141,7 +149,8 @@ pub struct App {
     pub mode: Mode,
     pub notice: Option<Notice>,
     pub connection: Connection,
-    reviews: HashMap<String, Arc<AtomicBool>>,
+    reviews: HashMap<String, Waiting>,
+    next_token: u64,
     pub detail_scroll: u16,
 }
 
@@ -156,6 +165,7 @@ impl App {
             notice: None,
             connection: Connection::Connecting,
             reviews: HashMap::new(),
+            next_token: 0,
             detail_scroll: 0,
         }
     }
@@ -296,12 +306,25 @@ impl App {
         None
     }
 
+    /// The wait the event belongs to, taken out of [`App::reviews`] when `ends`. An event from
+    /// a launch the user stopped waiting for, or one replaced by a newer launch, has none.
+    fn claim(&mut self, id: &str, token: u64, ends: bool) -> Option<Waiting> {
+        let waiting = self.reviews.get(id).filter(|w| w.token == token)?.clone();
+        if ends {
+            self.reviews.remove(id);
+        }
+        Some(waiting)
+    }
+
     fn review_event(&mut self, event: ReviewEvent) -> Option<Effect> {
         match event {
-            ReviewEvent::Opened { id, waits, notice } => {
-                if !self.reviews.contains_key(&id) {
-                    return None;
-                }
+            ReviewEvent::Opened {
+                id,
+                token,
+                waits,
+                notice,
+            } => {
+                let waiting = self.claim(&id, token, !waits)?;
                 let notice = notice.map(|n| format!(" ({n})")).unwrap_or_default();
                 if waits {
                     self.say(format!(
@@ -309,16 +332,16 @@ impl App {
                     ));
                     return None;
                 }
-                self.reviews.remove(&id);
                 let label = format!("Review open in plannotator-tui; marked done{notice}");
-                self.finish_by_review(&id, Outcome::Done, label)
+                self.finish_by_review(&id, waiting.version, Outcome::Done, label)
             }
             ReviewEvent::Decided {
                 id,
+                token,
                 decision,
                 direct,
             } => {
-                self.reviews.remove(&id)?;
+                let waiting = self.claim(&id, token, true)?;
                 let outcome = review::outcome(Some(&decision), direct);
                 let label = match &outcome {
                     Outcome::Done if direct => "Reviewed; feedback went to the agent, marked done",
@@ -330,29 +353,45 @@ impl App {
                         return None;
                     }
                 };
-                self.finish_by_review(&id, outcome, label.to_string())
+                self.finish_by_review(&id, waiting.version, outcome, label.to_string())
             }
-            ReviewEvent::Failed { id, error } => {
-                self.reviews.remove(&id);
+            ReviewEvent::Failed { id, token, error } => {
+                self.claim(&id, token, true)?;
                 self.warn(format!("Review failed: {error}"));
                 None
             }
         }
     }
 
-    fn finish_by_review(&mut self, id: &str, outcome: Outcome, label: String) -> Option<Effect> {
+    /// Applies a review of version `reviewed` of the message. A newer version means the review
+    /// no longer covers what is there, so nothing is written.
+    fn finish_by_review(
+        &mut self,
+        id: &str,
+        reviewed: u64,
+        outcome: Outcome,
+        label: String,
+    ) -> Option<Effect> {
         let Some(message) = self.message(id) else {
             self.warn(format!("{label}, but {id} is no longer listed"));
             return None;
         };
+        if message.version != reviewed {
+            let current = message.version;
+            self.warn(format!(
+                "The message changed after the review opened (v{reviewed}, now v{current}); \
+                 nothing recorded, review it again"
+            ));
+            return None;
+        }
         let request = match outcome {
             Outcome::Done => Request::Answer(AnswerRequest {
-                if_version: Some(message.version),
+                if_version: Some(reviewed),
                 answers: Vec::new(),
                 done: true,
             }),
-            Outcome::ReplyAndDone(text) => reply(text, true),
-            Outcome::Reply(text) => reply(text, false),
+            Outcome::ReplyAndDone(text) => reply(text, reviewed, true),
+            Outcome::Reply(text) => reply(text, reviewed, false),
             Outcome::Nothing => return None,
         };
         Some(Effect::Job(Job {
@@ -402,6 +441,7 @@ impl App {
                 let message = self.selected()?;
                 self.mode = Mode::Forward(Forward {
                     id: message.id.clone(),
+                    version: message.version,
                     query: String::new(),
                     agents: None,
                     cursor: 0,
@@ -461,6 +501,7 @@ impl App {
         };
         let draft = Draft {
             id: message.id.clone(),
+            version: message.version,
             question: question.clone(),
             selected: Vec::new(),
         };
@@ -478,6 +519,7 @@ impl App {
             .unwrap_or(0);
         self.mode = Mode::Choose(Choose {
             id: message.id.clone(),
+            version: message.version,
             picked: vec![false; question.choices.len()],
             question: question.clone(),
             cursor,
@@ -513,6 +555,7 @@ impl App {
                 self.mode = Mode::Text {
                     typing: Typing::Other(Draft {
                         id: choose.id,
+                        version: choose.version,
                         question: choose.question,
                         selected: picked,
                     }),
@@ -528,6 +571,7 @@ impl App {
                 self.mode = Mode::Text {
                     typing: Typing::Note(Draft {
                         id: choose.id,
+                        version: choose.version,
                         question: choose.question,
                         selected,
                     }),
@@ -603,7 +647,7 @@ impl App {
             id: draft.id,
             label: label.into(),
             request: Request::Answer(AnswerRequest {
-                if_version: Some(message.version),
+                if_version: Some(draft.version),
                 answers: vec![answer],
                 done,
             }),
@@ -625,12 +669,11 @@ impl App {
                     self.mode = Mode::Forward(forward);
                     return None;
                 };
-                let message = self.message(&forward.id)?;
                 return Some(Effect::Job(Job {
                     id: forward.id.clone(),
                     label: format!("Forwarded to {target}"),
                     request: Request::Patch(PatchRequest {
-                        if_version: message.version,
+                        if_version: forward.version,
                         ops: vec![
                             Op::AddRecipient(target),
                             Op::SetStatus(Status::Done),
@@ -663,8 +706,8 @@ impl App {
 
     fn review(&mut self) -> Option<Effect> {
         let message = self.selected()?.clone();
-        if let Some(cancel) = self.reviews.remove(&message.id) {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(waiting) = self.reviews.remove(&message.id) {
+            waiting.cancel.store(true, Ordering::Relaxed);
             self.say("Stopped waiting for the review");
             return None;
         }
@@ -676,25 +719,42 @@ impl App {
             self.warn("Nothing to review: no review request and no body");
             return None;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.reviews.insert(message.id.clone(), cancel.clone());
+        self.next_token += 1;
+        let waiting = Waiting {
+            token: self.next_token,
+            version: message.version,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        self.reviews.insert(message.id.clone(), waiting.clone());
         self.say("Opening the review…");
         Some(Effect::Review {
             message: Box::new(message),
-            cancel,
+            token: waiting.token,
+            cancel: waiting.cancel,
         })
     }
 }
 
-fn reply(text: String, finish: bool) -> Request {
+fn reply(text: String, if_version: u64, finish: bool) -> Request {
     Request::Reply {
         reply: ReplyRequest {
             from: None,
             text: Some(text),
             answers: Vec::new(),
         },
+        if_version,
         finish,
     }
+}
+
+/// A review launched from the TUI and not yet finished.
+#[derive(Debug, Clone)]
+struct Waiting {
+    /// Tells this launch's events from those of an earlier launch for the same message.
+    token: u64,
+    /// The version the review shows.
+    version: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 /// The first question without an answer.

@@ -203,6 +203,38 @@ fn enter_picks_a_choice_then_takes_an_optional_note() {
 }
 
 #[test]
+fn an_answer_is_sent_against_the_version_its_prompt_opened_on() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n");
+    let mut answered_elsewhere = rollback();
+    answered_elsewhere.version = 5;
+    answered_elsewhere.answers = vec![Answer {
+        question: "q1".into(),
+        selected: vec!["Wait".into()],
+        other: None,
+        note: None,
+    }];
+    app.update(Update::Event(Box::new(event(answered_elsewhere))));
+    assert!(matches!(app.mode, Mode::Choose(_)), "the prompt stays open");
+    let request = answer_request(press(&mut app, "\n\n"));
+    assert_eq!(
+        request.if_version,
+        Some(4),
+        "the stale draft conflicts instead of replacing the other answer"
+    );
+
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "f");
+    let mut newer = rollback();
+    newer.version = 5;
+    app.update(Update::Event(Box::new(event(newer))));
+    let Request::Patch(patch) = job(press(&mut app, "bot:triage\n")).request else {
+        panic!("forward patches");
+    };
+    assert_eq!(patch.if_version, 4);
+}
+
+#[test]
 fn the_last_open_question_finishes_the_message_with_free_text() {
     let mut answered = rollback();
     answered.answers = vec![Answer {
@@ -347,6 +379,64 @@ fn f_forwards_to_the_agent_picked_or_the_address_typed() {
     );
 }
 
+/// The text of each row drawn reversed, on a `width` x `height` screen.
+fn highlighted(app: &App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::render(frame, app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .filter_map(|y| {
+            let row: String = (0..width)
+                .filter(|x| {
+                    buffer[(*x, y)]
+                        .modifier
+                        .contains(ratatui::style::Modifier::REVERSED)
+                })
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            (!row.trim().is_empty()).then(|| row.trim().to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn the_forward_target_enter_picks_is_the_one_highlighted() {
+    let many: Vec<Agent> = (1..=12)
+        .map(|n| {
+            serde_json::from_value(json!({ "address": format!("t{n:02}"), "where": "app" }))
+                .unwrap()
+        })
+        .collect();
+    for height in [12, 30] {
+        let mut app = app_with(vec![rollback()]);
+        press(&mut app, "f");
+        app.update(Update::Agents(Ok(many.clone())));
+        for _ in 0..10 {
+            app.handle_key(ctrl('j'));
+        }
+        let rows = highlighted(&app, 100, height);
+        let picked = forward_ops(app.handle_key(key(KeyCode::Enter)));
+        assert_eq!(picked[0], Op::AddRecipient("hc:t11".parse().unwrap()));
+        assert!(
+            rows.iter().any(|row| row.starts_with("t11")),
+            "t11 is on screen and highlighted at height {height}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn a_window_always_holds_the_cursor() {
+    use crate::ui::window;
+    assert_eq!(window(12, 0, 8), 0..8);
+    assert_eq!(window(12, 7, 8), 0..8);
+    assert_eq!(window(12, 8, 8), 1..9);
+    assert_eq!(window(12, 11, 8), 4..12);
+    assert_eq!(window(3, 2, 8), 0..3);
+    assert_eq!(window(5, 4, 0), 4..5);
+}
+
 #[test]
 fn j_and_k_are_typed_in_the_forward_filter() {
     let mut app = app_with(vec![rollback()]);
@@ -358,6 +448,35 @@ fn j_and_k_are_typed_in_the_forward_filter() {
     assert_eq!(forward.query, "jk");
 }
 
+/// Presses `r` and returns the launch's token.
+fn start_review(app: &mut App) -> u64 {
+    match press(app, "r") {
+        Some(Effect::Review { token, .. }) => token,
+        other => panic!("r reviews, got {other:?}"),
+    }
+}
+
+fn opened(id: &str, token: u64, waits: bool) -> Update {
+    Update::Review(ReviewEvent::Opened {
+        id: id.into(),
+        token,
+        waits,
+        notice: None,
+    })
+}
+
+fn decided(id: &str, token: u64, verdict: Verdict, feedback: Option<&str>, direct: bool) -> Update {
+    Update::Review(ReviewEvent::Decided {
+        id: id.into(),
+        token,
+        decision: Decision {
+            decision: verdict,
+            feedback: feedback.map(str::to_string),
+        },
+        direct,
+    })
+}
+
 #[test]
 fn r_starts_a_review_and_again_stops_waiting() {
     let mut app = app_with(vec![message(
@@ -365,7 +484,10 @@ fn r_starts_a_review_and_again_stops_waiting() {
         "2026-01-02T03:04:00Z",
         json!({ "review": { "kind": "file", "path": "/plan.md" } }),
     )]);
-    let Some(Effect::Review { message, cancel }) = press(&mut app, "r") else {
+    let Some(Effect::Review {
+        message, cancel, ..
+    }) = press(&mut app, "r")
+    else {
         panic!("r reviews");
     };
     assert_eq!(message.id, "m");
@@ -404,14 +526,9 @@ fn r_needs_a_request_or_a_body() {
 #[test]
 fn a_review_that_reports_nothing_marks_the_message_done_once_open() {
     let mut app = app_with(vec![rollback()]);
-    press(&mut app, "r");
-    let effect = app.update(Update::Review(ReviewEvent::Opened {
-        id: "m1".into(),
-        waits: false,
-        notice: None,
-    }));
+    let token = start_review(&mut app);
     assert_eq!(
-        answer_request(effect),
+        answer_request(app.update(opened("m1", token, false))),
         AnswerRequest {
             if_version: Some(4),
             answers: Vec::new(),
@@ -423,76 +540,117 @@ fn a_review_that_reports_nothing_marks_the_message_done_once_open() {
 
 #[test]
 fn a_file_review_decision_becomes_the_answer() {
-    let decided = |verdict, feedback: Option<&str>, direct| {
+    let outcome = |verdict, feedback: Option<&str>, direct| {
         let mut app = app_with(vec![rollback()]);
-        press(&mut app, "r");
-        let opened = app.update(Update::Review(ReviewEvent::Opened {
-            id: "m1".into(),
-            waits: true,
-            notice: None,
-        }));
-        assert!(opened.is_none(), "a file review waits for its decision");
-        app.update(Update::Review(ReviewEvent::Decided {
-            id: "m1".into(),
-            decision: Decision {
-                decision: verdict,
-                feedback: feedback.map(str::to_string),
-            },
-            direct,
-        }))
-        .map(|effect| job(Some(effect)).request)
+        let token = start_review(&mut app);
+        assert!(
+            app.update(opened("m1", token, true)).is_none(),
+            "a file review waits for its decision"
+        );
+        app.update(decided("m1", token, verdict, feedback, direct))
+            .map(|effect| job(Some(effect)).request)
     };
     assert!(matches!(
-        decided(Verdict::Annotated, Some("1. fix"), true),
-        Some(Request::Answer(AnswerRequest { done: true, .. }))
+        outcome(Verdict::Annotated, Some("1. fix"), true),
+        Some(Request::Answer(AnswerRequest {
+            done: true,
+            if_version: Some(4),
+            ..
+        }))
     ));
     assert!(matches!(
-        decided(Verdict::Approved, None, false),
+        outcome(Verdict::Approved, None, false),
         Some(Request::Answer(AnswerRequest { done: true, .. }))
     ));
-    let Some(Request::Reply { reply, finish }) = decided(Verdict::Approved, Some("nit"), false)
+    let Some(Request::Reply {
+        reply,
+        if_version,
+        finish,
+    }) = outcome(Verdict::Approved, Some("nit"), false)
     else {
         panic!("an approval with notes replies");
     };
     assert!(finish);
+    assert_eq!(if_version, 4, "against the version reviewed");
     assert_eq!(reply.text.as_deref(), Some("nit"));
-    let Some(Request::Reply { finish, .. }) = decided(Verdict::Annotated, Some("fix"), false)
+    let Some(Request::Reply { finish, .. }) = outcome(Verdict::Annotated, Some("fix"), false)
     else {
         panic!("requested changes reply");
     };
     assert!(!finish, "the message stays pending");
-    assert_eq!(decided(Verdict::Dismissed, None, false), None);
+    assert_eq!(outcome(Verdict::Dismissed, None, false), None);
+}
+
+#[test]
+fn a_review_of_an_older_version_records_nothing() {
+    let newer = || {
+        let mut rewritten = rollback();
+        rewritten.version = 5;
+        rewritten.body = "A different plan.".into();
+        Update::Event(Box::new(event(rewritten)))
+    };
+    for verdict in [Verdict::Approved, Verdict::Annotated] {
+        let mut app = app_with(vec![rollback()]);
+        let token = start_review(&mut app);
+        app.update(opened("m1", token, true));
+        app.update(newer());
+        assert!(
+            app.update(decided("m1", token, verdict, Some("notes"), false))
+                .is_none(),
+            "{verdict:?} of v4 after v5 arrived"
+        );
+        let notice = app.notice.clone().unwrap();
+        assert!(notice.error && notice.text.contains("changed after the review"));
+        assert!(!app.is_reviewing("m1"));
+    }
+    let mut app = app_with(vec![rollback()]);
+    let token = start_review(&mut app);
+    app.update(newer());
+    assert!(
+        app.update(opened("m1", token, false)).is_none(),
+        "nor does the diff fallback finish a newer version"
+    );
 }
 
 #[test]
 fn a_launch_the_user_stopped_waiting_for_changes_nothing() {
     let mut app = app_with(vec![rollback()]);
-    press(&mut app, "rr");
-    let effect = app.update(Update::Review(ReviewEvent::Opened {
-        id: "m1".into(),
-        waits: false,
-        notice: None,
-    }));
-    assert!(effect.is_none());
+    let token = start_review(&mut app);
+    press(&mut app, "r");
+    assert!(app.update(opened("m1", token, false)).is_none());
     assert_eq!(
         app.notice.as_ref().unwrap().text,
         "Stopped waiting for the review"
     );
+    assert!(
+        app.update(decided("m1", token, Verdict::Approved, None, false))
+            .is_none()
+    );
 }
 
 #[test]
-fn a_decision_after_the_user_stopped_waiting_is_ignored() {
+fn late_events_from_a_replaced_launch_leave_the_new_one_alone() {
     let mut app = app_with(vec![rollback()]);
-    press(&mut app, "rr");
-    let effect = app.update(Update::Review(ReviewEvent::Decided {
+    let first = start_review(&mut app);
+    press(&mut app, "r");
+    let second = start_review(&mut app);
+    assert_ne!(first, second);
+    assert!(app.update(opened("m1", first, false)).is_none());
+    app.update(Update::Review(ReviewEvent::Failed {
         id: "m1".into(),
-        decision: Decision {
-            decision: Verdict::Approved,
-            feedback: None,
-        },
-        direct: false,
+        token: first,
+        error: "late".into(),
     }));
-    assert!(effect.is_none());
+    assert!(
+        app.update(decided("m1", first, Verdict::Approved, None, false))
+            .is_none()
+    );
+    assert!(app.is_reviewing("m1"), "the second launch still waits");
+    assert!(!app.notice.as_ref().unwrap().text.contains("late"));
+    assert!(matches!(
+        app.update(decided("m1", second, Verdict::Approved, None, false)),
+        Some(Effect::Job(_))
+    ));
 }
 
 #[test]

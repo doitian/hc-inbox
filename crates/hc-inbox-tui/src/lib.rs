@@ -101,9 +101,13 @@ fn carry_out(
                 app.connection = app::Connection::Lost("the request thread stopped".into());
             }
         }
-        Effect::Review { message, cancel } => {
+        Effect::Review {
+            message,
+            token,
+            cancel,
+        } => {
             let id = message.id.clone();
-            match review::prepare(&message) {
+            match review::prepare(&message, token) {
                 Ok(review) => {
                     let program = options.plannotator.clone();
                     let updates = updates.clone();
@@ -116,6 +120,7 @@ fn carry_out(
                 Err(err) => {
                     app.update(Update::Review(review::ReviewEvent::Failed {
                         id,
+                        token,
                         error: format!("cannot prepare the review: {err}"),
                     }));
                 }
