@@ -1,0 +1,240 @@
+//! `hc-inbox-cli triage`: shows the oldest message waiting in triage and acts on it, one answer per line, until
+//! none is left.
+
+use std::collections::HashSet;
+use std::io::{BufRead, Write};
+
+use anyhow::{Result, bail};
+use hc_inbox_proto::client::blocking::Client;
+use hc_inbox_proto::{Address, ListQuery, Op, PatchRequest, Question, Resolution, Status};
+
+use crate::{print_json, render, update};
+
+pub const HELP: &str = "\
+d          dismiss: done, nothing to do
+p          pending: the user decides
+q          ask the user a question, then make it pending
+f ADDRESS  forward to an agent or bot, such as hc:t12 or bot:review
+s          skip it for now
+x          quit";
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Dismiss,
+    Pending,
+    Question,
+    Forward(Address),
+    Skip,
+    Quit,
+}
+
+fn parse(line: &str) -> Result<Action, String> {
+    let line = line.trim();
+    let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let rest = rest.trim();
+    let action = match word {
+        "d" | "dismiss" => Action::Dismiss,
+        "p" | "pending" => Action::Pending,
+        "q" | "question" => Action::Question,
+        "f" | "forward" if rest.is_empty() => return Err("forward to whom? f ADDRESS".into()),
+        "f" | "forward" => return rest.parse().map(Action::Forward),
+        "s" | "skip" => Action::Skip,
+        "x" | "quit" => Action::Quit,
+        _ => return Err(format!("unknown action {line:?}")),
+    };
+    if !rest.is_empty() {
+        return Err(format!("{word} takes nothing after it"));
+    }
+    Ok(action)
+}
+
+/// What the user typed, or `None` at the end of the input.
+fn ask(input: &mut impl BufRead, log: &mut impl Write, prompt: &str) -> Result<Option<String>> {
+    write!(log, "{prompt}")?;
+    log.flush()?;
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        writeln!(log)?;
+        return Ok(None);
+    }
+    Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
+/// Messages and results go to `out`; prompts and notes to `log`, so `--json` output stays parseable.
+pub fn run(
+    client: &Client,
+    recipient: Option<&Address>,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    log: &mut impl Write,
+    json: bool,
+) -> Result<()> {
+    let mut skipped: HashSet<String> = HashSet::new();
+    loop {
+        let waiting = client.list(&ListQuery {
+            status: Some(Status::Triage),
+            recipient: recipient.map(ToString::to_string),
+            limit: Some(1000),
+            ..Default::default()
+        })?;
+        let Some(next) = waiting
+            .iter()
+            .rev()
+            .find(|message| !skipped.contains(&message.id))
+        else {
+            writeln!(log, "Nothing left to triage.")?;
+            return Ok(());
+        };
+        let message = client.get(&next.id)?;
+        if json {
+            print_json(out, &message)?;
+        } else {
+            render::show(out, &message)?;
+            writeln!(out)?;
+        }
+        let ops = loop {
+            let Some(line) = ask(
+                input,
+                log,
+                "[d]ismiss [p]ending [q]uestion [f]orward [s]kip [x] quit (? for help): ",
+            )?
+            else {
+                return Ok(());
+            };
+            if line.trim() == "?" {
+                writeln!(log, "{HELP}")?;
+                continue;
+            }
+            match parse(&line) {
+                Ok(Action::Quit) => return Ok(()),
+                Ok(Action::Skip) => break None,
+                Ok(action) => match ops(action, input, log)? {
+                    Some(ops) => break Some(ops),
+                    None => return Ok(()),
+                },
+                Err(err) => writeln!(log, "{err}; ? lists the actions")?,
+            }
+        };
+        let Some(ops) = ops else {
+            skipped.insert(message.id);
+            continue;
+        };
+        let request = PatchRequest {
+            if_version: message.version,
+            ops,
+        };
+        match client.patch(&message.id, &request) {
+            Ok(changed) => {
+                if json {
+                    print_json(out, &changed)?;
+                } else {
+                    render::changed(out, &changed)?;
+                    writeln!(out)?;
+                }
+            }
+            Err(err) if err.is_conflict() => {
+                let now = match err.current() {
+                    Some(current) => current.clone(),
+                    None => client.get(&message.id)?,
+                };
+                writeln!(
+                    log,
+                    "{}; showing it again",
+                    update::describe_changes(&message, &now)
+                )?;
+            }
+            Err(err) => bail!(err),
+        }
+    }
+}
+
+/// The operations of `action`, asking for what it needs; `None` when the input ends.
+fn ops(action: Action, input: &mut impl BufRead, log: &mut impl Write) -> Result<Option<Vec<Op>>> {
+    Ok(Some(match action {
+        Action::Dismiss => vec![
+            Op::SetStatus(Status::Done),
+            Op::SetResolution(Resolution::Dismissed),
+        ],
+        Action::Pending => vec![Op::SetStatus(Status::Pending)],
+        Action::Forward(to) => vec![
+            Op::AddRecipient(to),
+            Op::SetStatus(Status::Done),
+            Op::SetResolution(Resolution::Forwarded),
+        ],
+        Action::Question => {
+            let prompt = loop {
+                let Some(prompt) = ask(input, log, "Question: ")? else {
+                    return Ok(None);
+                };
+                if !prompt.trim().is_empty() {
+                    break prompt;
+                }
+            };
+            let Some(choices) = ask(
+                input,
+                log,
+                "Choices, separated by commas (none for free text): ",
+            )?
+            else {
+                return Ok(None);
+            };
+            let choices = choices
+                .split(',')
+                .map(str::trim)
+                .filter(|choice| !choice.is_empty())
+                .map(str::to_owned)
+                .collect();
+            vec![
+                Op::AddQuestion(Question {
+                    id: String::new(),
+                    prompt,
+                    context: None,
+                    choices,
+                    recommended: None,
+                    multi: false,
+                }),
+                Op::SetStatus(Status::Pending),
+            ]
+        }
+        Action::Skip | Action::Quit => unreachable!("handled by the caller"),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hc_inbox_proto::AddressKind;
+
+    #[test]
+    fn actions_parse_by_letter_or_word() {
+        assert_eq!(parse("d"), Ok(Action::Dismiss));
+        assert_eq!(parse(" pending "), Ok(Action::Pending));
+        assert_eq!(
+            parse("f bot:review"),
+            Ok(Action::Forward(Address::new(AddressKind::Bot, "review")))
+        );
+        assert!(parse("f").is_err());
+        assert!(parse("f mail:x").is_err());
+        assert!(parse("d now").is_err());
+        assert!(parse("y").is_err());
+        assert_eq!(parse("x"), Ok(Action::Quit));
+    }
+
+    #[test]
+    fn a_question_takes_a_prompt_and_choices() {
+        let mut input = "\nRoll back?\nRoll back, Wait ,\n".as_bytes();
+        let ops = ops(Action::Question, &mut input, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let Op::AddQuestion(question) = &ops[0] else {
+            panic!("{ops:?}");
+        };
+        assert_eq!(question.prompt, "Roll back?");
+        assert_eq!(question.choices, ["Roll back", "Wait"]);
+        assert_eq!(ops[1], Op::SetStatus(Status::Pending));
+        assert_eq!(
+            super::ops(Action::Question, &mut "Why?".as_bytes(), &mut Vec::new()).unwrap(),
+            None
+        );
+    }
+}

@@ -79,9 +79,14 @@ fn config(dir: &tempfile::TempDir) -> Config {
         listen: Some("127.0.0.1:0".parse().unwrap()),
         token_env: None,
         token_file: Some(token_file),
+        hc: Some(NO_PROGRAM.into()),
+        hc_bot: Some(NO_PROGRAM.into()),
         ..Default::default()
     }
 }
+
+/// Stands in for hc and hc-bot, so no test types into a real terminal.
+const NO_PROGRAM: &str = "/usr/bin/false";
 
 fn titled(title: &str) -> PublishRequest {
     PublishRequest {

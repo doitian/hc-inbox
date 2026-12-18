@@ -1,5 +1,6 @@
 mod args;
 mod render;
+mod triage;
 mod update;
 mod watch;
 
@@ -63,6 +64,16 @@ enum Command {
     Reply(ReplyArgs),
     /// Print changes as they happen, one JSON event per line
     Watch(WatchArgs),
+    /// Work through the messages waiting in triage: show the oldest, then act on it
+    #[command(after_help = triage::HELP)]
+    Triage(TriageArgs),
+}
+
+#[derive(Debug, Args)]
+struct TriageArgs {
+    /// Only messages addressed to this recipient, such as bot:triage
+    #[arg(long, value_name = "ADDRESS")]
+    recipient: Option<Address>,
 }
 
 #[derive(Debug, Args)]
@@ -414,6 +425,14 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             };
             watch::run(&client, &filter, args.after, args.count, out)
         }
+        Command::Triage(args) => triage::run(
+            &client,
+            args.recipient.as_ref(),
+            &mut io::stdin().lock(),
+            out,
+            &mut io::stderr(),
+            json,
+        ),
     }
 }
 

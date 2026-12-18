@@ -1,10 +1,12 @@
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use hc_inbox_proto::{Client, Endpoint, Event, Message, Resolution, ReviewRequest, Status};
-use hc_inbox_server::{Config, Server};
+use hc_inbox_server::config::{ForwardConfig, MatchConfig};
+use hc_inbox_server::{Config, DeliveryTiming, Server};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -17,13 +19,28 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Self {
+        Self::start_with(|_, _| {}).await
+    }
+
+    /// `configure` adjusts the configuration, given the server's folder; by default hc and hc-bot are programs that
+    /// fail, so no test types into a real terminal.
+    async fn start_with(configure: impl FnOnce(&mut Config, &Path)) -> Self {
         let dir = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
-        let config = Config {
+        let mut config = Config {
             socket: Some(dir.path().join("s.sock")),
             db: Some(dir.path().join("inbox.redb")),
+            hc: Some("/usr/bin/false".into()),
+            hc_bot: Some("/usr/bin/false".into()),
             ..Default::default()
         };
-        let server = Server::bind(&config).await.unwrap();
+        configure(&mut config, dir.path());
+        let mut server = Server::bind(&config).await.unwrap();
+        server.set_delivery_timing(DeliveryTiming {
+            backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_millis(400),
+            attempts: 3,
+            timeout: Duration::from_secs(20),
+        });
         let socket = server.socket_path().to_path_buf();
         let (stop, stopped) = oneshot::channel();
         tokio::spawn(server.run(async {
@@ -42,6 +59,48 @@ impl TestServer {
 
     fn command(&self, args: &[&str]) -> Command {
         command(&self.socket, args)
+    }
+
+    /// Runs a command with `input` on its stdin.
+    async fn run_with_input(&self, args: &[&str], input: &str) -> Output {
+        let mut command = self.command(args);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let input = input.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut child = command.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn until_message(
+        &self,
+        id: &str,
+        what: &str,
+        check: impl Fn(&Message) -> bool,
+    ) -> Message {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let message = self.client().get(id).await.unwrap();
+            if check(&message) {
+                return message;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}: {message:#?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     async fn run(&self, args: &[&str]) -> Output {
@@ -356,4 +415,173 @@ async fn text_output_escapes_control_characters_and_json_keeps_them() {
     let raw = server.message(&["show", &id, "--json"]).await;
     assert_eq!(raw.title, title);
     assert_eq!(raw.body, "a\u{9b}b\nc");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn triage_works_through_the_waiting_messages() {
+    let server = TestServer::start().await;
+    let mut ids = Vec::new();
+    for title in ["Oldest", "Middle", "Newest"] {
+        let id = server
+            .ok(&["publish", "--title", title, "--to", "bot:triage"])
+            .await
+            .trim()
+            .to_string();
+        ids.push(id);
+    }
+    let output = server
+        .run_with_input(
+            &["triage"],
+            "s\nwhat\nq\nRoll back?\nRoll back, Wait\nf hc:t7\n",
+        )
+        .await;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("Oldest"), "{stdout}");
+    assert!(stderr.contains("unknown action \"what\""), "{stderr}");
+    assert!(stderr.contains("Nothing left to triage."), "{stderr}");
+
+    let oldest = server.client().get(&ids[0]).await.unwrap();
+    assert_eq!(oldest.status, Status::Triage, "skipped");
+    let middle = server.client().get(&ids[1]).await.unwrap();
+    assert_eq!(middle.status, Status::Pending);
+    assert_eq!(middle.questions[0].choices, ["Roll back", "Wait"]);
+    let newest = server.client().get(&ids[2]).await.unwrap();
+    assert_eq!(newest.status, Status::Done);
+    assert_eq!(newest.resolution, Some(Resolution::Forwarded));
+    assert!(newest.recipients.iter().any(|r| r.to_string() == "hc:t7"));
+
+    let output = server.run_with_input(&["triage", "--json"], "d\n").await;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut values = serde_json::Deserializer::from_str(&stdout).into_iter::<Message>();
+    assert_eq!(values.next().unwrap().unwrap().id, ids[0]);
+    let dismissed = values.next().unwrap().unwrap();
+    assert_eq!(dismissed.resolution, Some(Resolution::Dismissed));
+}
+
+/// Stands in for hc-bot running a triage agent: it logs each line it is sent, and acts on it with the real CLI. A
+/// message gets a question for the user, with the bot as a recipient; a reply gets a reply of its own, which the
+/// server takes back to the message's original sender.
+const FAKE_BOT: &str = r#"#!/bin/sh
+export HC_INBOX_SOCKET='@SOCKET@'
+unset HC_TERMINAL_ID HC_INBOX_URL HC_INBOX_TOKEN
+cli='@CLI@'
+input=$(cat)
+printf '%s\n' "$input" >> '@DIR@/bot.log'
+case $input in
+  *'"in_reply_to":'*)
+    id=$(printf '%s' "$input" | sed -n 's/^{"in_reply_to":"\([^"]*\)".*/\1/p')
+    exec "$cli" reply "$id" --from bot:triage --text "Rolled back."
+    ;;
+  *)
+    id=$(printf '%s' "$input" | sed -n 's/^{"id":"\([^"]*\)","version":\([0-9]*\).*/\1/p')
+    version=$(printf '%s' "$input" | sed -n 's/^{"id":"\([^"]*\)","version":\([0-9]*\).*/\2/p')
+    exec "$cli" update "$id" --if-version "$version" --add-recipient bot:triage \
+      --add-question "Roll back?" --choice "Roll back" --choice "Wait" --status pending
+    ;;
+esac
+"#;
+
+/// Logs what hc is asked to type into a terminal.
+const FAKE_HC: &str = r#"#!/bin/sh
+printf '%s\n' "$5" >> '@DIR@/hc.log'
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bot_triages_a_forwarded_message_and_the_answer_comes_back() {
+    let server = TestServer::start_with(|config, dir| {
+        let socket = dir.join("s.sock");
+        for (name, script) in [("bot", FAKE_BOT), ("hc", FAKE_HC)] {
+            let path = dir.join(name);
+            let script = script
+                .replace("@SOCKET@", &socket.display().to_string())
+                .replace("@CLI@", env!("CARGO_BIN_EXE_hc-inbox-cli"))
+                .replace("@DIR@", &dir.display().to_string());
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        config.hc = Some(dir.join("hc"));
+        config.hc_bot = Some(dir.join("bot"));
+        config.forwards = vec![ForwardConfig {
+            name: "ci".into(),
+            when: MatchConfig {
+                label: Some("ci".into()),
+                status: Some(Status::New),
+                ..Default::default()
+            },
+            to: "bot:triage".into(),
+            set_status: None,
+        }];
+    })
+    .await;
+    let dir = server.socket.parent().unwrap().to_path_buf();
+
+    let id = server
+        .ok(&["publish", "--title", "Deploy failed", "--label", "ci"])
+        .await
+        .trim()
+        .to_string();
+    let triaged = server
+        .until_message(&id, "the bot's triage", |m| m.status == Status::Pending)
+        .await;
+    assert_eq!(triaged.questions[0].prompt, "Roll back?");
+    assert!(
+        triaged
+            .recipients
+            .iter()
+            .any(|r| r.to_string() == "bot:triage")
+    );
+
+    server
+        .ok(&[
+            "answer",
+            &id,
+            "--question",
+            "q1",
+            "--choice",
+            "Roll back",
+            "--done",
+        ])
+        .await;
+    server
+        .until_message(&id, "the bot's reply", |m| {
+            m.history.iter().any(|e| e.event.name() == "replied")
+        })
+        .await;
+    let typed = server
+        .until_message(&id, "the reply delivered to the sender", |m| {
+            m.history.iter().any(|e| {
+                matches!(&e.event, hc_inbox_proto::HistoryEvent::Delivered { to, ok: true, reply: true, .. }
+                    if to.to_string() == "hc:t12")
+            })
+        })
+        .await;
+    assert_eq!(typed.status, Status::Done);
+
+    let bot_log = std::fs::read_to_string(dir.join("bot.log")).unwrap();
+    let lines: Vec<Value> = bot_log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "the message, then the user's answer: {bot_log}"
+    );
+    assert_eq!(lines[0]["status"], "triage");
+    assert_eq!(lines[1]["in_reply_to"], id.as_str());
+    assert_eq!(lines[1]["original_sender"]["address"], "t12");
+    assert_eq!(lines[1]["answers"][0]["selected"][0], "Roll back");
+    assert_eq!(
+        lines[1]["reply_to"],
+        format!("hc-inbox-cli reply {id} --text …").as_str()
+    );
+
+    let hc_log = std::fs::read_to_string(dir.join("hc.log")).unwrap();
+    let line = hc_log.trim().strip_prefix("[hc-inbox] ").unwrap();
+    let reply: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(reply["from"]["address"], "triage");
+    assert_eq!(reply["text"], "Rolled back.");
 }
