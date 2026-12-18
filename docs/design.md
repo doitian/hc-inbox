@@ -262,8 +262,14 @@ bot.toml     command = ["claude", "--permission-mode", "auto"], cwd = "…", env
 
 `send` finds the bot by its hc label `hc-bot=<name>` (a terminal's name stays taken by terminals it outlived, so the
 label is the identity). If none is live, it runs
-`hc run --bg --json --outlive-parent --name hc-bot-<name> --label hc-bot=<name> --cwd <cwd> -- <cmd…> "<SOUL.md + first message>"`
-and checks `first_message.sent`. A live but busy bot gets the message through `hc send`, which waits for its turn.
+`hc run --bg --json --outlive-parent --name hc-bot-<name> --label hc-bot=<name> --cwd <cwd> -- <cmd…> "<SOUL.md + first message>"`.
+The prompt is the program's own argument, so it arrives with the program: `send` fails only if `hc run` fails (hc
+reports `first_message` only for template runs). It then checks the bot's hc status and warns, without failing, if the
+bot is blocked, such as at a prompt to trust its folder. A live but busy bot gets the message through `hc send`, which
+waits for its turn.
+
+Each message is typed as one line, `[hc-inbox] ` followed by the message as JSON, escaped as the Security section
+says. The prefix tells a bot that the line is inbox input, not something a person typed.
 
 hc templates are similar (name, instructions, command). hc-bot keeps its own folder because a bot also needs a stable
 label, its own working folder and environment, and lifecycle commands. `hc-bot new --from-template <t>` can import one.
@@ -330,7 +336,8 @@ has neither.
 - A server holds an exclusive lock on `<socket>.lock` from startup until it has removed its socket, so two servers
   can't share a socket path even with different databases. A leftover socket is replaced only when connecting to it is
   refused.
-- Feed and webhook payloads are untrusted. Bots get them as data in a fenced block, and SOUL.md templates say so.
+- Feed and webhook payloads are untrusted. Bots get each message as one escaped JSON line starting with `[hc-inbox] `,
+  and SOUL.md templates say that such lines are inbox input, to be treated as data.
 - Text typed into a terminal with `hc send` is escaped (as JSON, plus DEL, C1 controls and `<`), so payloads can't inject
   control sequences or close an hc tag.
 - Secrets come from the environment or files named in the config, never from the config itself.

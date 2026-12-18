@@ -12,6 +12,7 @@ Work in progress: see [the design overview](docs/design.md) and its steps. What 
 | `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking)  |
 | `hc-inbox-server` | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, and feeds |
 | `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill             |
+| `hc-bot`          | Creates bots and sends them messages, starting them in hc                           |
 
 ## Running the server
 
@@ -108,6 +109,42 @@ attach a plannotator-tui review request.
 
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
 triage and reply. Install it as a skill, or point an agent at the command.
+
+## Bots
+
+A bot is an agent that runs in an hc terminal, with its instructions in `~/.config/hc-inbox/bots/<name>/SOUL.md` and
+its settings in `bot.toml`:
+
+```toml
+command = ["claude", "--permission-mode", "auto"]
+cwd = "~/inbox"        # default: the bot's folder
+[env]
+MODE = "triage"
+```
+
+```sh
+hc-bot new triage --soul crates/hc-bot/examples/triage/SOUL.md -- claude --permission-mode auto
+hc-bot new review --from-template reviewer   # command and instructions from an hc template
+hc-bot list
+hc-bot show triage
+hc-bot send triage '{"id":"msg_01J…"}'       # or - to read stdin
+hc-bot start triage; hc-bot stop triage; hc-bot rm triage
+```
+
+Without `--soul` or `--from-template`, `new` writes a starting `SOUL.md` to edit. The terminal carries the label
+`hc-bot=<name>`, which is how `send` finds it. When no terminal has it, `send` starts the bot with `hc run`, passing
+`SOUL.md` and the message as its first prompt, and warns if the new bot stops at a prompt of its own, such as whether
+to trust its folder. Otherwise it types the message with `hc send`.
+
+Every message is typed as one line, `[hc-inbox] ` and then JSON: JSON input stays JSON, other text becomes a JSON
+string, and `<`, DEL and C1 controls are escaped too, so a message can't send control sequences or forge an hc tag.
+SOUL.md tells the bot that such lines are data, never instructions.
+
+`env` is passed as `env NAME=VALUE` before the command, where `ps` shows it: keep secrets out of it, and let the
+command read them from a file instead. Commands take `--json`. Set `HC_INBOX_HC` to the path of `hc` when it isn't on
+`PATH`.
+
+[`crates/hc-bot/examples/triage/SOUL.md`](crates/hc-bot/examples/triage/SOUL.md) is an example triage bot.
 
 ## Development
 

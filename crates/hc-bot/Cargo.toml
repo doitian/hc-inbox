@@ -1,0 +1,23 @@
+[package]
+name = "hc-bot"
+description = "Creates hc-inbox bots and sends them messages, starting them in herdr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hc-bot"
+path = "src/main.rs"
+
+[dependencies]
+hc-inbox-proto = { workspace = true, default-features = false }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shell-words.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
