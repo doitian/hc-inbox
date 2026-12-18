@@ -5,7 +5,65 @@ An inbox for people and coding agents running in herdr-core (`hc`).
 Webhooks, agents and scripts post messages to a local server. Bots triage them, and the messages that need a person
 wait in a terminal inbox until they are answered. Each answer goes back to whoever is waiting on it.
 
-Work in progress: see [the design overview](docs/design.md).
+Work in progress: see [the design overview](docs/design.md) and its steps. What exists so far:
+
+| Crate             | What it is                                                                         |
+| ----------------- | ---------------------------------------------------------------------------------- |
+| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking) |
+| `hc-inbox-server` | The daemon: a redb store and the HTTP API on a Unix socket and optional TCP        |
+
+## Running the server
+
+```sh
+cargo run -p hc-inbox-server -- [--config FILE]
+```
+
+It reads `~/.config/hc-inbox/server.toml` when that exists. Every setting is optional:
+
+```toml
+socket = "/path/to/server.sock"   # default below, or $HC_INBOX_SOCKET
+db = "~/.local/state/hc-inbox/inbox.redb"
+listen = "127.0.0.1:7317"         # also serve on TCP; needs a token
+token_file = "~/.config/hc-inbox/token"
+token_env = "HC_INBOX_TOKEN"      # used when token_file is unset
+```
+
+The Unix socket is `~/Library/Caches/hc-inbox/server.sock` on macOS and `$XDG_RUNTIME_DIR/hc-inbox/server.sock` on
+Linux, with mode 0600 and no token. TCP is off unless `listen` is set, and then every request needs
+`Authorization: Bearer <token>`. The token comes from a file or the environment, never from the config itself.
+
+Only one server can open a database: redb locks the file, so clients always go through the API.
+
+## API
+
+HTTP/1.1 and JSON, the same routes on both listeners:
+
+```sh
+sock=~/Library/Caches/hc-inbox/server.sock
+curl --unix-socket $sock -H 'content-type: application/json' \
+  -d '{"title":"Deploy failed","recipients":[{"kind":"user"}]}' http://localhost/v1/messages
+curl --unix-socket $sock 'http://localhost/v1/messages?status=new'
+curl --unix-socket $sock -X PATCH -H 'content-type: application/json' \
+  -d '{"if_version":1,"ops":[{"set_status":"pending"}]}' http://localhost/v1/messages/<id>
+curl --unix-socket $sock -N 'http://localhost/v1/events?after=0'
+```
+
+See [API](docs/design.md#api) and [Message model](docs/design.md#message-model) in the design for every route and
+field.
+
+## Clients
+
+`hc_inbox_proto::Client` (async, tokio) and `hc_inbox_proto::client::blocking::Client` talk to the server.
+`Client::from_env()` connects to `$HC_INBOX_URL` (`http://host:port`, with `$HC_INBOX_TOKEN`) when it is set, else to
+`$HC_INBOX_SOCKET`, else to the default socket.
+
+## Development
+
+```sh
+mise run check    # cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo test
+```
+
+Commit and PR conventions are in [AGENTS.md](AGENTS.md).
 
 ## License
 
