@@ -1,7 +1,8 @@
-//! The hc-inbox server: owns the message database and serves the API on a Unix socket and,
-//! optionally, on TCP with a bearer token.
+//! The hc-inbox server: owns the message database, serves the API on a Unix socket and,
+//! optionally, on TCP with a bearer token, and subscribes to the configured feeds.
 
 pub mod config;
+mod feed;
 mod http;
 pub mod store;
 
@@ -26,6 +27,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 pub use config::Config;
+pub use feed::FeedTiming;
 pub use store::Store;
 
 /// How long shutdown waits for open connections before closing them.
@@ -39,6 +41,9 @@ pub struct Server {
     unix: UnixListener,
     tcp: Option<(TcpListener, Arc<str>)>,
     shutdown_grace: Duration,
+    feeds: Vec<feed::Feed>,
+    net: Option<feed::Net>,
+    feed_timing: FeedTiming,
 }
 
 impl Server {
@@ -49,6 +54,13 @@ impl Server {
             })?),
             None => None,
         };
+        config.check_feeds()?;
+        let feeds = config
+            .feeds
+            .iter()
+            .map(|feed| feed::Feed::new(feed).with_context(|| format!("feed {:?}", feed.name)))
+            .collect::<Result<Vec<_>>>()?;
+        let net = (!feeds.is_empty()).then(feed::Net::new).transpose()?;
 
         let db_path = config.db_path()?;
         let store = tokio::task::spawn_blocking(move || Store::open(&db_path)).await??;
@@ -73,6 +85,9 @@ impl Server {
             unix,
             tcp,
             shutdown_grace: SHUTDOWN_GRACE,
+            feeds,
+            net,
+            feed_timing: FeedTiming::default(),
         })
     }
 
@@ -90,11 +105,25 @@ impl Server {
         self.shutdown_grace = grace;
     }
 
-    /// Serves until `shutdown` completes. Then it stops accepting, ends the event streams,
-    /// gives open connections the shutdown grace to finish, closes the rest, and removes the
-    /// socket before releasing its lock.
+    pub fn set_feed_timing(&mut self, timing: FeedTiming) {
+        self.feed_timing = timing;
+    }
+
+    /// Serves and runs the feeds until `shutdown` completes. Then it stops accepting, ends
+    /// the event streams and the feeds, gives open connections the shutdown grace to finish,
+    /// closes the rest, and removes the socket before releasing its lock.
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
         let (stop, stopped) = watch::channel(false);
+        let mut feeds = match self.net {
+            Some(net) => feed::spawn(
+                self.feeds,
+                self.store.clone(),
+                net,
+                self.feed_timing,
+                stopped.clone(),
+            ),
+            None => JoinSet::new(),
+        };
         let app = http::router(http::AppState {
             store: self.store,
             shutdown: stopped.clone(),
@@ -117,6 +146,7 @@ impl Server {
             }
         };
         tokio::join!(serve(self.unix, app.clone(), stopped.clone(), grace), tcp);
+        while feeds.join_next().await.is_some() {}
 
         let _ = std::fs::remove_file(&self.socket_path);
         drop(self.socket_lock);

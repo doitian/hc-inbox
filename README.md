@@ -7,11 +7,11 @@ wait in a terminal inbox until they are answered. Each answer goes back to whoev
 
 Work in progress: see [the design overview](docs/design.md) and its steps. What exists so far:
 
-| Crate             | What it is                                                                         |
-| ----------------- | ---------------------------------------------------------------------------------- |
-| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking) |
-| `hc-inbox-server` | The daemon: a redb store and the HTTP API on a Unix socket and optional TCP        |
-| `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill            |
+| Crate             | What it is                                                                          |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking)  |
+| `hc-inbox-server` | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, and feeds |
+| `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill             |
 
 ## Running the server
 
@@ -32,6 +32,30 @@ token_env = "HC_INBOX_TOKEN"      # used when token_file is unset
 The Unix socket is `$XDG_RUNTIME_DIR/hc-inbox/server.sock`, or `~/Library/Caches/hc-inbox/server.sock` on macOS when
 `XDG_RUNTIME_DIR` is unset, with mode 0600 and no token. TCP is off unless `listen` is set, and then every request needs
 `Authorization: Bearer <token>`. The token comes from a file or the environment, never from the config itself.
+
+### Feeds
+
+Each `[[feed]]` is a stream the server subscribes to; every item becomes a message with source `feed:<name>`:
+
+```toml
+[[feed]]
+name = "github"
+url = "https://hc-inbox-webhook.example.workers.dev/subscribe"
+transport = "websocket"           # websocket, sse, ndjson or raw
+token_env = "HC_INBOX_GITHUB_TOKEN"
+title = "/title"                  # JSON pointers into the item
+body = "/body"
+
+[[feed]]
+name = "builds"
+url = "https://ci.example.com/builds.ndjson"
+transport = "ndjson"
+token_file = "~/.config/hc-inbox/ci-token"
+cursor_field = "seq"              # resumes with ?after=<seq>
+```
+
+Feeds resume from a checkpoint after a reconnect or a restart, drop items they have already saved, and reconnect with
+exponential backoff up to a minute. See [Feeds](docs/design.md#feeds) for every key.
 
 Only one server can open a database: redb locks the file, so clients always go through the API. The database is
 0600, and a server also locks `<socket>.lock`, so two servers can't share a socket path.
