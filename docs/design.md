@@ -72,7 +72,9 @@ Each event is `{"seq": n, "change": <history entry>, "message": …}`; the SSE `
 change's name (`created`, `updated`, …). `after=0` replays everything, a missing `after` (and no `Last-Event-ID`)
 sends only new events; `Last-Event-ID` takes precedence over `after`, since a reconnecting client resends both. On
 shutdown the streams end, and connections still open after a few seconds (a client that stopped reading) are closed.
-`payload` is kept as the exact JSON text it arrived as, so large numbers keep every digit. The stream reads from the `events` table, so a reconnect with the last `seq` misses nothing.
+`payload` is kept as the exact JSON text it arrived as, so large numbers keep every digit. Events send it with the
+whitespace between tokens removed, so each event is a single SSE `data` line; clients accept CR, LF and CRLF line
+endings as SSE allows. The stream reads from the `events` table, so a reconnect with the last `seq` misses nothing.
 
 ## Message model
 

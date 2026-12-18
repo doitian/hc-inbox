@@ -472,6 +472,70 @@ async fn payload_numbers_are_kept_exactly() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn multiline_payloads_replay_over_the_event_stream() {
+    let server = TestServer::start().await;
+    for (title, ending) in [("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")] {
+        let body = format!(
+            "{{\"title\":\"{title}\",\"payload\":{{{ending}\"n\":{ending}18446744073709551617{ending}}}}}"
+        );
+        let response = raw_unix(
+            &server.socket,
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+        let stored = format!("\"payload\":{{{ending}\"n\":{ending}18446744073709551617{ending}}}");
+        assert!(
+            response.contains(&stored),
+            "{title} keeps its text: {response}"
+        );
+    }
+    let compact = r#"{"n":18446744073709551617}"#;
+
+    let mut stream = server.unix().events(Some(0)).await.unwrap();
+    for title in ["lf", "crlf", "cr"] {
+        let event = next_event(&mut stream).await;
+        assert_eq!(event.message.title, title);
+        assert_eq!(event.message.payload.unwrap().get(), compact);
+    }
+
+    let socket = server.socket.clone();
+    tokio::task::spawn_blocking(move || {
+        let client = blocking::Client::new(Endpoint::Unix(socket)).unwrap();
+        let titles: Vec<String> = client
+            .events(Some(0))
+            .unwrap()
+            .take(3)
+            .map(|event| {
+                let event = event.unwrap();
+                assert_eq!(event.message.payload.as_ref().unwrap().get(), compact);
+                event.message.title
+            })
+            .collect();
+        assert_eq!(titles, ["lf", "crlf", "cr"]);
+    })
+    .await
+    .unwrap();
+
+    let raw = raw_unix_head(
+        &server.socket,
+        "GET /v1/events?after=0 HTTP/1.1\r\nHost: x\r\n\r\n",
+        "\"title\":\"cr\"",
+    )
+    .await;
+    let data: Vec<&str> = raw
+        .split('\n')
+        .filter(|line| line.starts_with("data:"))
+        .collect();
+    assert_eq!(data.len(), 3, "one data line per event: {raw:?}");
+    assert!(data.iter().all(|line| !line.contains('\r')), "{raw:?}");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_server_on_the_same_socket_with_another_database_fails() {
     let server = TestServer::start().await;
     let other = tempfile::Builder::new().prefix("hci").tempdir().unwrap();

@@ -137,7 +137,7 @@ impl Client {
         }
         Ok(EventStream {
             body: response.into_body(),
-            buf: Vec::new(),
+            parser: SseParser::default(),
         })
     }
 
@@ -257,21 +257,19 @@ fn message_path(id: &str, suffix: &str) -> String {
 #[derive(Debug)]
 pub struct EventStream {
     body: Incoming,
-    buf: Vec<u8>,
+    parser: SseParser,
 }
 
 impl EventStream {
     pub async fn next(&mut self) -> Option<Result<Event>> {
         loop {
-            while let Some(block) = take_block(&mut self.buf) {
-                if let Some(data) = block_data(&block) {
-                    return Some(serde_json::from_str(&data).map_err(Error::from));
-                }
+            if let Some(data) = self.parser.next_data() {
+                return Some(serde_json::from_str(&data).map_err(Error::from));
             }
             match self.body.frame().await? {
                 Ok(frame) => {
                     if let Ok(data) = frame.into_data() {
-                        self.buf.extend(data.iter().filter(|byte| **byte != b'\r'));
+                        self.parser.push(&data);
                     }
                 }
                 Err(err) => return Some(Err(err.into())),
@@ -280,28 +278,65 @@ impl EventStream {
     }
 }
 
-fn take_block(buf: &mut Vec<u8>) -> Option<String> {
-    let end = buf.windows(2).position(|pair| pair == b"\n\n")?;
-    let block = String::from_utf8_lossy(&buf[..end]).into_owned();
-    buf.drain(..end + 2);
-    Some(block)
+/// Collects the `data` of each SSE event. Lines end with CRLF, LF or a lone CR, as the SSE
+/// format allows, and a blank line ends an event.
+#[derive(Debug, Default)]
+struct SseParser {
+    buf: Vec<u8>,
+    data: Option<String>,
+    /// The last line ended with a CR at the end of the buffer, so an LF that follows
+    /// belongs to it.
+    skip_lf: bool,
 }
 
-fn block_data(block: &str) -> Option<String> {
-    let mut data: Option<String> = None;
-    for line in block.lines() {
-        if let Some(value) = line.strip_prefix("data:") {
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match &mut data {
-                Some(data) => {
-                    data.push('\n');
-                    data.push_str(value);
+impl SseParser {
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn next_data(&mut self) -> Option<String> {
+        while let Some(line) = self.next_line() {
+            if line.is_empty() {
+                if let Some(data) = self.data.take() {
+                    return Some(data);
                 }
-                None => data = Some(value.to_string()),
+            } else if let Some(value) = line.strip_prefix("data:") {
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                match &mut self.data {
+                    Some(data) => {
+                        data.push('\n');
+                        data.push_str(value);
+                    }
+                    None => self.data = Some(value.to_string()),
+                }
             }
         }
+        None
     }
-    data
+
+    fn next_line(&mut self) -> Option<String> {
+        if self.skip_lf && !self.buf.is_empty() {
+            if self.buf[0] == b'\n' {
+                self.buf.remove(0);
+            }
+            self.skip_lf = false;
+        }
+        let end = self
+            .buf
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'))?;
+        let terminator = match (self.buf[end], self.buf.get(end + 1)) {
+            (b'\r', Some(b'\n')) => 2,
+            (b'\r', None) => {
+                self.skip_lf = true;
+                1
+            }
+            _ => 1,
+        };
+        let line = String::from_utf8_lossy(&self.buf[..end]).into_owned();
+        self.buf.drain(..end + terminator);
+        Some(line)
+    }
 }
 
 pub mod blocking {
@@ -403,16 +438,42 @@ pub mod blocking {
 mod tests {
     use super::*;
 
+    fn events(chunks: &[&[u8]]) -> Vec<String> {
+        let mut parser = SseParser::default();
+        let mut found = Vec::new();
+        for chunk in chunks {
+            parser.push(chunk);
+            while let Some(data) = parser.next_data() {
+                found.push(data);
+            }
+        }
+        found
+    }
+
     #[test]
-    fn sse_blocks_join_data_lines_and_skip_comments() {
-        let mut buf =
-            b": keep-alive\n\nid: 3\nevent: updated\ndata: {\"a\":\ndata: 1}\n\npartial".to_vec();
-        let first = take_block(&mut buf).unwrap();
-        assert_eq!(block_data(&first), None);
-        let second = take_block(&mut buf).unwrap();
-        assert_eq!(block_data(&second).as_deref(), Some("{\"a\":\n1}"));
-        assert_eq!(take_block(&mut buf), None);
-        assert_eq!(buf, b"partial");
+    fn sse_joins_data_lines_and_skips_comments() {
+        assert_eq!(
+            events(&[b": keep-alive\n\nid: 3\nevent: updated\ndata: {\"a\":\ndata: 1}\n\npartial"]),
+            ["{\"a\":\n1}"]
+        );
+    }
+
+    #[test]
+    fn sse_accepts_every_line_ending() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let stream =
+                format!("data: {{\"a\":{ending}data: 1}}{ending}{ending}data: 2{ending}{ending}");
+            assert_eq!(
+                events(&[stream.as_bytes()]),
+                ["{\"a\":\n1}", "2"],
+                "{ending:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sse_waits_for_the_lf_after_a_cr_at_a_chunk_end() {
+        assert_eq!(events(&[b"data: 1\r", b"\ndata: 2\r\n\r", b"\n"]), ["1\n2"]);
     }
 
     #[test]

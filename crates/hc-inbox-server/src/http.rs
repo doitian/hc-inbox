@@ -280,10 +280,56 @@ async fn events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+/// Sends the event as one `data` line: a payload keeps the whitespace it was published with,
+/// and SSE would split its CR and LF into separate lines.
 fn to_sse(event: &Event) -> sse::Event {
-    let data = serde_json::to_string(event).expect("an event always serializes");
+    let data = compact_json(&serde_json::to_string(event).expect("an event always serializes"));
     sse::Event::default()
         .id(event.seq.to_string())
         .event(event.change.event.name())
         .data(data)
+}
+
+/// Drops the whitespace between JSON tokens. Strings can't hold raw whitespace other than
+/// spaces and tabs, which stay, so every value, including each digit of a number, is kept.
+fn compact_json(json: &str) -> String {
+    let mut compact = String::with_capacity(json.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in json.chars() {
+        if in_string {
+            compact.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+            compact.push(c);
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            compact.push(c);
+        }
+    }
+    compact
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_json;
+
+    #[test]
+    fn compact_json_keeps_strings_and_numbers() {
+        let json = "{\r\n \"a b\" :\t[18446744073709551617,\r 1.50],\n\"q\\\"\\\\\": \" x \\\" \"}";
+        let compact = compact_json(json);
+        assert_eq!(
+            compact,
+            "{\"a b\":[18446744073709551617,1.50],\"q\\\"\\\\\":\" x \\\" \"}"
+        );
+        let original: serde_json::Value = serde_json::from_str(json).unwrap();
+        let reparsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
+        assert_eq!(original, reparsed);
+    }
 }
