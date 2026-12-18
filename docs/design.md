@@ -467,12 +467,15 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
 - `start`, `stop` and `status` read the installed service's config each time, as the server does when it starts, so
   an edit to `socket` applies at the next `start`: `stop` before the edit, or the server keeps the old socket while
   the commands look at the new one. A `--config` other than the installed one is an error. `install` and `uninstall`
-  replace or remove a service file they can't read. `stop` stops the service even when its config doesn't parse, and
+  replace or remove a service file an older version wrote. `stop` stops the service even when its config doesn't parse, and
   then only warns that it can't check that the API stopped answering.
 - `service` first makes the path variables it reads (`HOME`, `HC_INBOX_SOCKET`, `HC_SOCKET`, `XDG_*`) absolute in the
   current folder, so the config file, socket, log and copied variables all name the files the shell would. `install`
   works out the whole service (paths, config, the service file's text) before it changes anything, so a bad config,
   a relative path or an unwritable value fails first, as does a server it didn't start answering on the socket.
+- The service file's path holds nothing or a regular file this tool wrote (in this version or an older one). A link,
+  a folder, another kind of file or someone else's file there makes every command fail before it changes the config
+  or the service. `install` writes a new file and renames it into place, so it never writes through a link.
 - A service of the same name loaded from a file this tool didn't write (an admin's or a package's) is never stopped,
   replaced or removed: `install`, `start`, `stop` and `uninstall` fail first. On Linux, `install` still goes ahead when
   its user unit takes precedence over that file in the manager's `UnitPath`, which makes it an override. Each health

@@ -156,26 +156,77 @@ fn path_text(path: &Path) -> Result<String> {
         .with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
-/// Whether a service file is there, whether or not [`installed`] can read it.
+/// Whether this tool's service file is there, whether or not [`installed`] can read it.
 fn has_service() -> Result<bool> {
-    Ok(backend::definition_path()?.exists())
+    Ok(read_service(&backend::definition_path()?, backend::is_ours)?.is_some())
 }
 
 /// The installed service, or `None` when there is none.
 fn installed() -> Result<Option<Definition>> {
     let path = backend::definition_path()?;
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    let Some(text) = read_service(&path, backend::is_ours)? else {
+        return Ok(None);
     };
     match backend::parse(&text) {
         Some(definition) => Ok(Some(definition)),
         None => bail!(
-            "{} is not a service hc-inbox-server wrote: uninstall it and install again",
+            "{} was written by an older hc-inbox-server: uninstall it and install again",
             path.display()
         ),
     }
+}
+
+/// The text of the service file at `path`, or `None` when nothing is there. Fails on anything
+/// else there, which no command may change: a link, a folder, any other kind of file, or a file
+/// that `is_ours` says this tool didn't write.
+fn read_service(path: &Path, is_ours: impl Fn(&str) -> bool) -> Result<Option<String>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
+    };
+    let kind = metadata.file_type();
+    if !kind.is_file() {
+        let kind = if kind.is_symlink() {
+            "a link"
+        } else if kind.is_dir() {
+            "a folder"
+        } else {
+            "not a regular file"
+        };
+        bail!(
+            "{} is {kind}, not a service file hc-inbox-server wrote; move it away first",
+            path.display()
+        );
+    }
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if !is_ours(&text) {
+        bail!(
+            "{} is not a service file hc-inbox-server wrote; move it away first",
+            path.display()
+        );
+    }
+    Ok(Some(text))
+}
+
+/// Writes `text` to a new file and renames it to `path`, which replaces whatever is at `path`
+/// rather than writing through it.
+fn write_service(path: &Path, text: &str) -> Result<()> {
+    let dir = path
+        .parent()
+        .with_context(|| format!("{} has no folder", path.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("write in {}", dir.display()))?;
+    std::io::Write::write_all(&mut file, text.as_bytes())
+        .and_then(|()| {
+            file.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o644))
+        })
+        .with_context(|| format!("write {}", file.path().display()))?;
+    file.persist(path)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
 }
 
 /// Fails when `config` is not the config `definition` runs with.
@@ -679,6 +730,11 @@ mod launchd {
         Definition::from_parts(args, env)
     }
 
+    /// Whether `plist` is one this tool wrote, in this version or an older one.
+    pub fn is_ours(plist: &str) -> bool {
+        definition(plist).is_some() || value(plist, "Label").as_deref() == Some(LABEL)
+    }
+
     /// The plist path in what `launchctl print` says about a loaded service.
     pub fn loaded_path(print: &str) -> Option<&str> {
         print
@@ -688,10 +744,12 @@ mod launchd {
 
     /// The string after `<key>key</key>` in a plist [`plist`] wrote.
     pub fn value(plist: &str, key: &str) -> Option<String> {
-        match elements(section(plist, key, "\n")?).as_slice() {
-            [("string", value)] => Some(value.clone()),
-            _ => None,
-        }
+        let (_, rest) = plist.split_once(&format!("<key>{}</key>", escape(key)))?;
+        let (value, _) = rest
+            .trim_start()
+            .strip_prefix("<string>")?
+            .split_once("</string>")?;
+        Some(unescape(value))
     }
 
     /// What follows `<key>key</key>` up to `end`.
@@ -771,7 +829,7 @@ mod systemd {
         Ok(format!(
             "[Unit]
 Description=hc-inbox server
-Documentation=https://github.com/doitian/hc-inbox
+{DOCUMENTATION}
 
 [Service]
 Type=simple
@@ -784,6 +842,13 @@ RestartSec=5
 WantedBy=default.target
 "
         ))
+    }
+
+    const DOCUMENTATION: &str = "Documentation=https://github.com/doitian/hc-inbox";
+
+    /// Whether `unit` is one this tool wrote, in this version or an older one.
+    pub fn is_ours(unit: &str) -> bool {
+        definition(unit).is_some() || unit.lines().any(|line| line == DOCUMENTATION)
     }
 
     /// The definition in a unit [`unit`] wrote.
@@ -882,6 +947,10 @@ mod backend {
         definition(text)
     }
 
+    pub fn is_ours(text: &str) -> bool {
+        launchd::is_ours(text)
+    }
+
     pub fn render(definition: &Definition) -> Result<String> {
         plist(
             definition,
@@ -956,10 +1025,7 @@ mod backend {
     pub fn install(service: &str) -> Result<PathBuf> {
         hc_inbox_server::create_private_dir(&endpoint::state_dir()?)?;
         let path = definition_path()?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        std::fs::write(&path, service).with_context(|| format!("write {}", path.display()))?;
+        write_service(&path, service)?;
         bootout()?;
         launchctl(&["bootstrap", &domain(), &path.display().to_string()])?;
         Ok(path)
@@ -1039,6 +1105,10 @@ mod backend {
         definition(text)
     }
 
+    pub fn is_ours(text: &str) -> bool {
+        systemd::is_ours(text)
+    }
+
     pub fn render(definition: &Definition) -> Result<String> {
         unit(definition)
     }
@@ -1107,10 +1177,7 @@ mod backend {
 
     pub fn install(service: &str) -> Result<PathBuf> {
         let path = definition_path()?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        std::fs::write(&path, service).with_context(|| format!("write {}", path.display()))?;
+        write_service(&path, service)?;
         systemctl(&["daemon-reload"])?;
         systemctl(&["enable", UNIT])?;
         systemctl(&["restart", UNIT])?;
@@ -1365,6 +1432,84 @@ mod tests {
                 "{loaded}"
             );
         }
+    }
+
+    #[test]
+    fn the_service_path_holds_nothing_or_a_file_this_tool_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service");
+        let target = dir.path().join("target");
+        let older_plist = format!(
+            "<plist><dict><key>Label</key><string>{}</string><key>ProgramArguments</key>\
+             <array><string>/opt/bin/hc-inbox-server</string></array></dict></plist>",
+            launchd::LABEL
+        );
+        let older_unit = "[Unit]\nDocumentation=https://github.com/doitian/hc-inbox\n\n\
+            [Service]\nExecStart=\"/opt/bin/hc-inbox-server\"\n";
+        type IsOurs = fn(&str) -> bool;
+        let backends: [(String, &str, IsOurs); 2] = [
+            (
+                launchd::plist(&definition(), Path::new(LOG), Path::new(HOME)).unwrap(),
+                &older_plist,
+                launchd::is_ours,
+            ),
+            (
+                systemd::unit(&definition()).unwrap(),
+                older_unit,
+                systemd::is_ours,
+            ),
+        ];
+        for (ours, older, is_ours) in backends {
+            assert_eq!(read_service(&path, is_ours).unwrap(), None);
+
+            std::fs::write(&path, &ours).unwrap();
+            assert_eq!(read_service(&path, is_ours).unwrap().as_ref(), Some(&ours));
+            std::fs::write(&path, older).unwrap();
+            assert_eq!(
+                read_service(&path, is_ours).unwrap().as_deref(),
+                Some(older)
+            );
+            std::fs::write(&path, "[Service]\nExecStart=/usr/bin/other\n").unwrap();
+            let err = read_service(&path, is_ours).unwrap_err().to_string();
+            assert!(err.contains("not a service file"), "{err}");
+            std::fs::remove_file(&path).unwrap();
+
+            std::fs::write(&target, &ours).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let err = read_service(&path, is_ours).unwrap_err().to_string();
+            assert!(err.contains("is a link"), "{err}");
+            assert_eq!(std::fs::read_link(&path).unwrap(), target);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), ours);
+            std::fs::remove_file(&path).unwrap();
+
+            std::fs::create_dir(&path).unwrap();
+            let err = read_service(&path, is_ours).unwrap_err().to_string();
+            assert!(err.contains("is a folder"), "{err}");
+            std::fs::remove_dir(&path).unwrap();
+
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let err = read_service(&path, is_ours).unwrap_err().to_string();
+            assert!(err.contains("not a regular file"), "{err}");
+            drop(listener);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn writing_the_service_replaces_a_link_instead_of_writing_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents/service");
+        let target = dir.path().join("target");
+        std::fs::write(&target, "theirs").unwrap();
+        std::fs::create_dir(dir.path().join("agents")).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        write_service(&path, "ours").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs");
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ours");
     }
 
     #[test]
