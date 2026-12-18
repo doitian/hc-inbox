@@ -238,50 +238,53 @@ async fn patch_checks_the_version_and_applies_all_or_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn diff_reviews_without_a_terminal_are_rejected() {
+async fn diff_and_last_reviews_without_a_terminal_are_rejected() {
     let server = TestServer::start().await;
-    let client = server.unix();
-    let diff = |terminal: Option<&str>| ReviewRequest::Diff {
-        repo: Some("/work/app".into()),
-        base: Some("main".into()),
-        commit: None,
-        pr: None,
-        staged: false,
-        unstaged: false,
-        uncommitted: false,
-        terminal: terminal.map(str::to_string),
-    };
-    let refused = client
-        .publish(&PublishRequest {
-            review: Some(diff(None)),
-            ..titled("review")
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(refused.status(), Some(422));
-    assert!(
-        refused.to_string().contains("needs a terminal"),
-        "{refused}"
-    );
-
-    let message = client.publish(&titled("review")).await.unwrap();
-    let refused = client
-        .patch(
-            &message.id,
-            &PatchRequest {
-                if_version: message.version,
-                ops: vec![Op::SetReview(Some(diff(None)))],
-            },
+    let message = server.unix().publish(&titled("review")).await.unwrap();
+    let send = |method: &str, path: &str, body: String| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         )
-        .await
-        .unwrap_err();
-    assert_eq!(refused.status(), Some(422));
-    let accepted = client
+    };
+    for review in [
+        r#"{"kind":"diff","repo":"/work/app","base":"main"}"#,
+        r#"{"kind":"last"}"#,
+    ] {
+        let publish = send(
+            "POST",
+            "/v1/messages",
+            format!(r#"{{"title":"review","review":{review}}}"#),
+        );
+        let response = raw_unix(&server.socket, &publish).await;
+        assert!(response.starts_with("HTTP/1.1 422"), "{review}: {response}");
+        assert!(
+            response.contains("needs a terminal"),
+            "{review}: {response}"
+        );
+
+        let patch = send(
+            "PATCH",
+            &format!("/v1/messages/{}", message.id),
+            format!(r#"{{"if_version":1,"ops":[{{"set_review":{review}}}]}}"#),
+        );
+        let response = raw_unix(&server.socket, &patch).await;
+        assert!(response.starts_with("HTTP/1.1 422"), "{review}: {response}");
+        assert!(
+            response.contains("needs a terminal"),
+            "{review}: {response}"
+        );
+    }
+    let accepted = server
+        .unix()
         .patch(
             &message.id,
             &PatchRequest {
-                if_version: message.version,
-                ops: vec![Op::SetReview(Some(diff(Some("t12"))))],
+                if_version: 1,
+                ops: vec![Op::SetReview(Some(ReviewRequest::Last {
+                    terminal: "t12".into(),
+                    session: None,
+                }))],
             },
         )
         .await

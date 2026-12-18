@@ -256,6 +256,8 @@ pub enum ReviewRequest {
         terminal: Option<String>,
     },
     Last {
+        /// Left out, it reads as empty, so validation rather than parsing refuses it.
+        #[serde(default)]
         terminal: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
@@ -301,7 +303,7 @@ impl ReviewRequest {
                 Ok(())
             }
             ReviewRequest::Last { terminal, .. } if terminal.is_empty() => {
-                Err("a last review needs a terminal".into())
+                Err("a last review needs a terminal: the transcript reviewed is its agent's".into())
             }
             _ => Ok(()),
         }
@@ -506,6 +508,7 @@ mod tests {
             serde_json::json!({ "kind": "diff", "repo": "/r", "base": "main" }),
             serde_json::json!({ "kind": "diff", "repo": "/r", "base": "main", "terminal": "" }),
             serde_json::json!({ "kind": "last", "terminal": "" }),
+            serde_json::json!({ "kind": "last" }),
         ] {
             let review: ReviewRequest = serde_json::from_value(value).unwrap();
             assert!(review.validate().unwrap_err().contains("needs a terminal"));
