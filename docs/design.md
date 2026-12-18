@@ -230,6 +230,30 @@ Each channel has its own verification: a shared bearer token, or an HMAC-SHA256 
 `timestamp + "." + body` with configurable header names,
 with a 5-minute clock-skew limit.
 
+Channels are the `CHANNELS` variable: an object in `wrangler.toml`'s `[vars]`, or the same as JSON in
+a variable or secret. Each channel names the Worker secret that holds its token or key, never the
+value:
+
+```toml
+[vars.CHANNELS.ci]
+verify = "bearer"          # Authorization: Bearer <token>
+secret = "CI_TOKEN"
+# header = "X-Token"       # another header, holding the token alone
+
+[vars.CHANNELS.deploys]
+verify = "hmac"            # hex digest, optionally after "v1=" or "sha256="
+secret = "DEPLOY_KEY"
+signature_header = "X-Webhook-Signature"   # the defaults
+timestamp_header = "X-Webhook-Timestamp"   # Unix seconds
+```
+
+A hook answers 202 with the item's `id` once it is stored; 401 when verification fails, 404 for an
+unknown channel, 405 for a method other than POST, 413 over the limit, and 500 when the channel's
+secret is unset. All channels share one Durable Object, so one subscription and one sequence of
+acks cover them; the subscribe token is the `SUBSCRIBE_TOKEN` secret. The worker's tests run
+against `wrangler dev` (workerd, as Miniflare runs it), with an in-process server subscribed through
+its websocket feed.
+
 **Recommended protocol: WebSocket with acknowledgements.** Reasons:
 
 - **Hibernation.** A Durable Object with a hibernating WebSocket costs nothing between messages, and pings are
@@ -345,7 +369,7 @@ Each step is one PR to `main`, with tests and docs for what it adds.
 | 1 | Workspace, CI, `hc-inbox-proto` (model, ops, client), `hc-inbox-server` core: redb store, API on Unix socket and TCP, event stream | 0 |
 | 2 | `hc-inbox-cli`: publish, list, show, update, answer, reply, watch, `--skill` | 1 |
 | 3 | Server feeds: websocket, SSE, NDJSON, raw, with checkpoints and replay protection | 1 |
-| 4 | `hc-inbox-webhook`: the worker, its tests under Miniflare, deploy docs | 3 (protocol only) |
+| 4 | `hc-inbox-webhook`: the worker, its tests under `wrangler dev` (Miniflare's workerd), deploy docs | 3 (protocol only) |
 | 5 | `hc-bot`: new, list, show, rm, send, start, stop; an example triage SOUL.md | 1 |
 | 6 | Forward rules and reply delivery (hc, bot, http), retries, `hc-inbox-cli triage` | 2, 5 |
 | 7 | `hc-inbox-tui`, with plannotator-tui file, diff and last reviews | 2 |
