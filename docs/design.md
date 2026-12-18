@@ -469,8 +469,10 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
   the commands look at the new one. A `--config` other than the installed one is an error. `install` and `uninstall`
   replace or remove a service file they can't read. `stop` stops the service even when its config doesn't parse, and
   then only warns that it can't check that the API stopped answering.
-- `install` works out the whole service (paths, config, the service file's text) before it changes anything, so a bad
-  config, a relative path or an unwritable value fails first.
+- `service` first makes the path variables it reads (`HOME`, `HC_INBOX_SOCKET`, `HC_SOCKET`, `XDG_*`) absolute in the
+  current folder, so the config file, socket, log and copied variables all name the files the shell would. `install`
+  works out the whole service (paths, config, the service file's text) before it changes anything, so a bad config,
+  a relative path or an unwritable value fails first, as does a server it didn't start answering on the socket.
 - A service of the same name loaded from a file this tool didn't write (an admin's or a package's) is never stopped,
   replaced or removed: `install`, `start`, `stop` and `uninstall` fail first. On Linux, `install` still goes ahead when
   its user unit takes precedence over that file in the manager's `UnitPath`, which makes it an override. Each health

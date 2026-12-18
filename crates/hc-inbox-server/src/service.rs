@@ -49,6 +49,19 @@ const KEPT_ENV: &[&str] = &[
     "XDG_STATE_HOME",
 ];
 
+/// Variables that hold paths. The service runs in the home folder, so `service` makes them absolute
+/// before it resolves anything from them.
+const PATH_ENV: &[&str] = &[
+    "HOME",
+    "HC_INBOX_SOCKET",
+    "HC_SOCKET",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+];
+
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one health request may take, from connecting to its last byte.
@@ -96,17 +109,40 @@ fn socket_of(config: &Config, env: &[(String, String)]) -> Result<PathBuf> {
     Ok(endpoint::home()?.join(socket))
 }
 
+/// Runs `action`. Call it before this process starts any thread.
 pub fn run(action: Action, config: Option<&Path>) -> Result<()> {
-    let cwd = std::env::current_dir().context("find the current folder")?;
-    let config_path = config.map(|path| absolute_in(&cwd, path));
+    let relative: Vec<(&str, String)> = PATH_ENV
+        .iter()
+        .filter_map(|name| Some((*name, std::env::var(name).ok()?)))
+        .filter(|(_, value)| !value.is_empty() && Path::new(value).is_relative())
+        .collect();
+    if !relative.is_empty() {
+        let cwd = current_dir()?;
+        for (name, value) in relative {
+            // SAFETY: no other thread runs yet, as the caller ensures.
+            unsafe { std::env::set_var(name, absolute_in(&cwd, Path::new(&value))) };
+        }
+    }
+    let config_path = match config {
+        Some(path) if path.is_relative() => Some(absolute_in(&current_dir()?, path)),
+        path => path.map(Path::to_path_buf),
+    };
     match action {
-        Action::Install => install(Plan::new(config_path, Config::default_path()?, &cwd)?),
+        Action::Install => install(Plan::new(
+            config_path,
+            Config::default_path()?,
+            &current_dir()?,
+        )?),
         Action::Uninstall => uninstall(),
         Action::Start => start(config_path.as_deref()),
         Action::Stop => stop(config_path.as_deref()),
         Action::Status => status(config_path.as_deref()),
         Action::Log { follow, lines } => Err(backend::log(follow, lines)),
     }
+}
+
+fn current_dir() -> Result<PathBuf> {
+    std::env::current_dir().context("find the current folder")
 }
 
 /// `path` resolved in `cwd`, without `.` parts.
@@ -145,7 +181,7 @@ fn installed() -> Result<Option<Definition>> {
 /// Fails when `config` is not the config `definition` runs with.
 fn check_config(definition: &Definition, config: Option<&Path>) -> Result<()> {
     match config {
-        Some(config) if config != definition.config => bail!(
+        Some(config) if !same_file(config, &definition.config) => bail!(
             "the service runs with --config {}, not {}: install it again to change that",
             definition.config.display(),
             config.display()
@@ -222,9 +258,10 @@ fn install(plan: Plan) -> Result<()> {
         true => Some(installed().ok().flatten().and_then(|old| old.socket().ok())),
         false => None,
     };
-    let maybe_ours = old_socket
-        .as_ref()
-        .is_some_and(|old| old.as_ref().is_none_or(|old| *old == plan.socket));
+    let maybe_ours = backend::running()
+        && old_socket
+            .as_ref()
+            .is_some_and(|old| old.as_ref().is_none_or(|old| *old == plan.socket));
     if !maybe_ours && answers(&plan.socket, PROBE_TIMEOUT) {
         bail!(
             "another server answers on {}; stop it before installing the service",
@@ -875,6 +912,10 @@ mod backend {
         check_owned()
     }
 
+    pub fn running() -> bool {
+        loaded()
+    }
+
     /// Where the installed agent writes its log, else where an installed one would.
     fn log_path() -> Result<PathBuf> {
         let installed = std::fs::read_to_string(definition_path()?)
@@ -1090,6 +1131,13 @@ mod backend {
 
     pub fn stop() -> Result<()> {
         systemctl(&["stop", UNIT])
+    }
+
+    pub fn running() -> bool {
+        Command::new("systemctl")
+            .args(["--user", "--quiet", "is-active", UNIT])
+            .status()
+            .is_ok_and(|status| status.success())
     }
 
     pub fn state() -> String {
