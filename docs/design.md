@@ -40,7 +40,8 @@ Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `ev
 (publish key → message id), `feeds` (feed name → checkpoint), `feed_items` ((feed name, item id) → message id, for
 replay protection), `deliveries` (sequence number → a message or reply waiting to reach one address, for retries), `meta` (schema version). A change writes the
 message, its `by_status` entry and its event in one transaction; a feed item also writes its item id and the feed's
-checkpoint in that transaction.
+checkpoint in that transaction. The server refuses to open a database with a schema version other than its own; until
+the first release an older one is not migrated, and the error says to move it aside.
 
 ## API
 

@@ -19,7 +19,8 @@ use ulid::Ulid;
 
 use crate::forward::{self, Rule};
 
-const SCHEMA_VERSION: u64 = 1;
+/// 2 renamed a message's `recipients` to `subscribers`.
+const SCHEMA_VERSION: u64 = 2;
 
 const MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("messages");
 /// (status, updated in ns, id), so a status lists in update order without loading messages.
@@ -649,6 +650,12 @@ fn init(db: &Database) -> Result<u64> {
                 meta.insert(META_SCHEMA, SCHEMA_VERSION)?;
             }
             Some(SCHEMA_VERSION) => {}
+            Some(other) if other < SCHEMA_VERSION => {
+                return Err(StoreError::Invalid(format!(
+                    "the database has schema version {other}, older than this server's {SCHEMA_VERSION}, and \
+                     can't be migrated: move it aside to start an empty one"
+                )));
+            }
             Some(other) => {
                 return Err(StoreError::Invalid(format!(
                     "the database has schema version {other}; this server knows {SCHEMA_VERSION}"
@@ -772,6 +779,25 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&state), 0o700);
         assert_eq!(mode(&state.join("hc-inbox")), 0o700);
+    }
+
+    #[test]
+    fn an_older_schema_is_refused_with_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.redb");
+        drop(Store::open(&path).unwrap());
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(META)
+                .unwrap()
+                .insert(META_SCHEMA, 1)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let err = format!("{:#}", Store::open(&path).err().unwrap());
+        assert!(err.contains("schema version 1, older than"), "{err}");
+        assert!(err.contains("move it aside"), "{err}");
     }
 
     #[test]
