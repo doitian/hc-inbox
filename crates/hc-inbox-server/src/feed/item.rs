@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use hc_inbox_proto::{Payload, PublishRequest};
+use hc_inbox_proto::{Payload, PublishRequest, json};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -78,31 +78,8 @@ pub(super) fn pointer_text(text: &str, pointer: &str) -> Option<String> {
     let raw = raw.get().trim();
     match raw.as_bytes().first()? {
         b'"' => serde_json::from_str(raw).ok(),
-        _ => Some(compact(raw)),
+        _ => Some(json::compact(raw)),
     }
-}
-
-/// Valid JSON text without the whitespace between tokens, numbers kept as written.
-fn compact(json: &str) -> String {
-    let mut out = String::with_capacity(json.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for c in json.chars() {
-        if in_string {
-            match (escaped, c) {
-                (true, _) => escaped = false,
-                (false, '\\') => escaped = true,
-                (false, '"') => in_string = false,
-                _ => {}
-            }
-        } else if c == '"' {
-            in_string = true;
-        } else if c.is_ascii_whitespace() {
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// The title the `title` pointer picks, else the whole item; the source when that is blank,
