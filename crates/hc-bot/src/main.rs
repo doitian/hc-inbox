@@ -380,12 +380,16 @@ fn warn_if_blocked(hc: &Hc, bot: &Bot, address: &str) {
     }
 }
 
-/// A terminal left with only a shell loses the label, so the bot starts afresh.
+/// A terminal left with only a shell loses the label, so the bot starts afresh. One in the bots space is ended
+/// instead: removing its labels would leave its tab there, out of reach of `stop`.
 fn running(hc: &Hc, bot: &Bot) -> Result<Option<(String, Terminal)>> {
     for listed in hc.find(&bot.name)? {
         let terminal = hc.get(&listed.address)?;
         if terminal.is_bare_shell() {
-            hc.unlabel(&listed.address)?;
+            match terminal.in_bots_space() {
+                true => hc.kill(&listed.address)?,
+                false => hc.unlabel(&listed.address)?,
+            }
             continue;
         }
         return Ok(Some((listed.address, terminal)));

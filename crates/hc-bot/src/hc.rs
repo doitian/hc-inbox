@@ -140,6 +140,10 @@ impl Terminal {
         self.labels.contains_key(SPACE_KEY)
     }
 
+    pub fn in_bots_space(&self) -> bool {
+        self.labels.get(SPACE_KEY).map(String::as_str) == Some(BOTS_SPACE)
+    }
+
     /// Only a shell is left: the bot's program ended and the terminal was revived as a shell.
     pub fn is_bare_shell(&self) -> bool {
         let (Some(foreground), None) = (&self.foreground, &self.status) else {

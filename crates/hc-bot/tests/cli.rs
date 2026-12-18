@@ -471,6 +471,22 @@ fn a_bare_shell_loses_the_label_and_a_new_bot_starts() {
 }
 
 #[test]
+fn a_bare_shell_in_the_bots_space_is_ended_and_a_new_bot_starts() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    env.fixture(
+        "get.json",
+        r#"{"pid":4,"status":null,"foreground":{"name":"-zsh","pid":4,"argv":["-zsh"]},"labels":{"hc-bot":"triage","herdr.space":"hc-bots","herdr.tab":"hc-bot-triage-1"}}"#,
+    );
+    let out = env.ok(&["send", "triage", "hi"]);
+    assert_eq!(out, "started triage in t9 with the message\n");
+    let calls = env.calls();
+    assert_eq!(calls[2], strings(&["kill", "--json", "t5"]));
+    assert_eq!(calls[3][0], "run");
+}
+
+#[test]
 fn start_leaves_a_running_bot_alone() {
     let env = Env::new();
     env.new_bot("triage", "Triage.\n");
