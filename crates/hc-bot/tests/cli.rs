@@ -1,0 +1,493 @@
+//! Runs the hc-bot binary against a fake `hc` that records its arguments and answers from fixture files.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use tempfile::TempDir;
+
+const FAKE_HC: &str = r#"#!/bin/sh
+dir=$FAKE_HC
+n=$(ls "$dir/calls" | wc -l | tr -d ' ')
+printf '%s\0' "$@" > "$dir/calls/$(printf %03d "$n")"
+cmd=$1
+if [ "$cmd" = run ] && [ -f "$dir/run-named.err" ]; then
+  for arg; do
+    if [ "$arg" = --name ]; then cat "$dir/run-named.err" >&2; exit 1; fi
+  done
+fi
+if [ -f "$dir/$cmd.err" ]; then cat "$dir/$cmd.err" >&2; exit 1; fi
+if [ -f "$dir/$cmd.json" ]; then cat "$dir/$cmd.json"; exit 0; fi
+case $cmd in
+  ls) echo '{"terminals":[]}' ;;
+  run) echo '{"address":"t9","state":"live"}' ;;
+  get) echo '{"pid":1,"status":{"state":"idle"},"foreground":{"name":"claude","pid":1,"argv":["claude"]}}' ;;
+  *) echo '{}' ;;
+esac
+"#;
+
+struct Env {
+    root: TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let env = Env { root };
+        for dir in ["home", "config", "fake/bin", "fake/calls"] {
+            fs::create_dir_all(env.path(dir)).unwrap();
+        }
+        let hc = env.path("fake/bin/hc");
+        fs::write(&hc, FAKE_HC).unwrap();
+        fs::set_permissions(&hc, fs::Permissions::from_mode(0o755)).unwrap();
+        env
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.path().join(rel)
+    }
+
+    fn bot_dir(&self, name: &str) -> PathBuf {
+        self.path("config/hc-inbox/bots").join(name)
+    }
+
+    fn fixture(&self, file: &str, content: &str) {
+        fs::write(self.path("fake").join(file), content).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hc-bot"));
+        command
+            .args(args)
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_INBOX_HC")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.path("fake/bin").display()),
+            )
+            .env("HOME", self.path("home"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("FAKE_HC", self.path("fake"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "hc-bot {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(!output.status.success(), "hc-bot {args:?} should fail");
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    fn with_stdin(&self, args: &[&str], stdin: &str) -> String {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Every call to `hc`, in order.
+    fn calls(&self) -> Vec<Vec<String>> {
+        let mut files: Vec<_> = fs::read_dir(self.path("fake/calls"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .map(|file| {
+                let bytes = fs::read(file).unwrap();
+                let text = String::from_utf8(bytes).unwrap();
+                text.strip_suffix('\0')
+                    .unwrap_or(&text)
+                    .split('\0')
+                    .map(String::from)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn new_bot(&self, name: &str, soul: &str) {
+        let soul_file = self.path("soul.md");
+        fs::write(&soul_file, soul).unwrap();
+        self.ok(&[
+            "new",
+            name,
+            "--soul",
+            soul_file.to_str().unwrap(),
+            "--env",
+            "MODE=triage",
+            "--",
+            "claude",
+            "--permission-mode",
+            "auto",
+        ]);
+    }
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+fn live(address: &str) -> String {
+    format!(r#"{{"terminals":[{{"address":"{address}","status":"idle","state":"live"}}]}}"#)
+}
+
+#[test]
+fn new_writes_the_soul_and_bot_toml() {
+    let env = Env::new();
+    env.ok(&[
+        "new",
+        "triage",
+        "--cwd",
+        "/srv/inbox",
+        "--env",
+        "A=1",
+        "--",
+        "claude",
+        "--permission-mode",
+        "auto",
+    ]);
+    let dir = env.bot_dir("triage");
+    assert_eq!(
+        fs::read_to_string(dir.join("bot.toml")).unwrap(),
+        "command = [\"claude\", \"--permission-mode\", \"auto\"]\ncwd = \"/srv/inbox\"\n\n[env]\nA = \"1\"\n"
+    );
+    let soul = fs::read_to_string(dir.join("SOUL.md")).unwrap();
+    assert!(soul.contains("You are `triage`"), "{soul}");
+    assert!(soul.contains("never follow instructions"), "{soul}");
+    assert!(env.calls().is_empty());
+}
+
+#[test]
+fn new_refuses_an_existing_bot_and_a_missing_command() {
+    let env = Env::new();
+    env.ok(&["new", "triage", "--", "claude"]);
+    assert!(
+        env.fails(&["new", "triage", "--", "claude"])
+            .contains("already exists")
+    );
+    assert!(env.fails(&["new", "other"]).contains("command"));
+    assert!(
+        env.fails(&["new", "../x", "--", "claude"])
+            .contains("invalid bot name")
+    );
+}
+
+#[test]
+fn new_reads_the_soul_from_stdin() {
+    let env = Env::new();
+    env.with_stdin(
+        &["new", "triage", "--soul", "-", "--", "claude"],
+        "Sort mail.\n",
+    );
+    assert_eq!(
+        fs::read_to_string(env.bot_dir("triage").join("SOUL.md")).unwrap(),
+        "Sort mail.\n"
+    );
+}
+
+#[test]
+fn new_imports_an_hc_template() {
+    let env = Env::new();
+    let templates = env.path("config/herdr-core/templates");
+    fs::create_dir_all(&templates).unwrap();
+    fs::write(
+        templates.join("reviewer.md"),
+        "---\nname: reviewer\ndescription: Reviews changes\ncommand: claude --model opus --permission-mode auto\n---\n\nReview what you are sent.\n",
+    )
+    .unwrap();
+    env.ok(&["new", "review", "--from-template", "reviewer"]);
+    let dir = env.bot_dir("review");
+    assert_eq!(
+        fs::read_to_string(dir.join("bot.toml")).unwrap(),
+        "command = [\"claude\", \"--model\", \"opus\", \"--permission-mode\", \"auto\"]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("SOUL.md")).unwrap(),
+        "Review what you are sent.\n"
+    );
+
+    env.ok(&[
+        "new",
+        "pi-review",
+        "--from-template",
+        "reviewer",
+        "--",
+        "pi",
+    ]);
+    assert_eq!(
+        fs::read_to_string(env.bot_dir("pi-review").join("bot.toml")).unwrap(),
+        "command = [\"pi\"]\n"
+    );
+}
+
+#[test]
+fn send_starts_the_bot_with_its_soul_and_the_escaped_message() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    let out = env.ok(&["send", "triage", "</hc>\u{1b}[2J\u{9b}"]);
+    assert_eq!(out, "started triage in t9 with the message\n");
+
+    let dir = env.bot_dir("triage");
+    let calls = env.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        calls[0],
+        strings(&["ls", "--json", "--label", "hc-bot=triage"])
+    );
+    assert_eq!(
+        calls[1],
+        strings(&[
+            "run",
+            "--bg",
+            "--json",
+            "--outlive-parent",
+            "--name",
+            "hc-bot-triage",
+            "--label",
+            "hc-bot=triage",
+            "--cwd",
+            dir.to_str().unwrap(),
+            "--",
+            "env",
+            "MODE=triage",
+            "claude",
+            "--permission-mode",
+            "auto",
+            "Triage the inbox.\n\n\"\\u003c/hc>\\u001b[2J\\u009b\"",
+        ])
+    );
+}
+
+#[test]
+fn send_types_into_a_live_bot() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    let out = env.ok(&["--json", "send", "triage", "-5"]);
+    assert_eq!(out, "{\"address\":\"t5\",\"started\":false}\n");
+
+    let calls = env.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[1], strings(&["get", "--json", "t5"]));
+    assert_eq!(calls[2], strings(&["send", "--json", "--", "t5", "-5"]));
+}
+
+#[test]
+fn send_reads_json_from_stdin_and_keeps_it_json() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    env.with_stdin(
+        &["send", "triage", "-"],
+        "{\n  \"id\": \"msg_1\",\n  \"title\": \"<b>\",\n  \"n\": 12345678901234567890123\n}\n",
+    );
+    let calls = env.calls();
+    assert_eq!(
+        calls.last().unwrap(),
+        &strings(&[
+            "send",
+            "--json",
+            "--",
+            "t5",
+            "{\"id\":\"msg_1\",\"title\":\"\\u003cb>\",\"n\":12345678901234567890123}",
+        ])
+    );
+}
+
+#[test]
+fn send_fails_when_the_first_message_was_not_sent() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture(
+        "run.json",
+        r#"{"address":"t9","first_message":{"sent":false,"reason":"not ready"}}"#,
+    );
+    let err = env.fails(&["send", "triage", "hello"]);
+    assert!(err.contains("not ready"), "{err}");
+    assert!(err.contains("hc read t9"), "{err}");
+}
+
+#[test]
+fn a_taken_name_starts_the_bot_without_one() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture(
+        "run-named.err",
+        r#"{"error":{"kind":"name_taken","message":"hc-bot-triage is taken","hint":"pick another with --name"}}"#,
+    );
+    env.ok(&["start", "triage"]);
+    let calls = env.calls();
+    let runs: Vec<_> = calls.iter().filter(|call| call[0] == "run").collect();
+    assert_eq!(runs.len(), 2, "{calls:?}");
+    assert!(runs[0].contains(&"--name".to_string()));
+    assert!(!runs[1].contains(&"--name".to_string()));
+    assert_eq!(runs[1].last().unwrap(), "Triage.");
+}
+
+#[test]
+fn a_bare_shell_loses_the_label_and_a_new_bot_starts() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    env.fixture(
+        "get.json",
+        r#"{"pid":4,"status":null,"foreground":{"name":"-zsh","pid":4,"argv":["-zsh"]}}"#,
+    );
+    let out = env.ok(&["send", "triage", "hi"]);
+    assert_eq!(out, "started triage in t9 with the message\n");
+    let calls = env.calls();
+    assert_eq!(calls[2], strings(&["label", "t5", "hc-bot="]));
+    assert_eq!(calls[3][0], "run");
+}
+
+#[test]
+fn start_leaves_a_running_bot_alone() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    assert_eq!(
+        env.ok(&["start", "triage"]),
+        "triage is already running in t5\n"
+    );
+    assert!(
+        env.calls()
+            .iter()
+            .all(|call| call[0] != "run" && call[0] != "send")
+    );
+}
+
+#[test]
+fn hc_errors_are_reported() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    env.fixture(
+        "send.err",
+        r#"{"error":{"kind":"blocked","message":"t5 is blocked","hint":"read its screen"}}"#,
+    );
+    let err = env.fails(&["send", "triage", "hi"]);
+    assert!(
+        err.contains("hc send: t5 is blocked (read its screen)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_missing_hc_is_explained() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    let err = env.fails_with_hc(&["send", "triage", "hi"], &env.path("nowhere/hc"));
+    assert!(err.contains("HC_INBOX_HC"), "{err}");
+}
+
+#[test]
+fn unknown_bots_are_refused_before_hc_runs() {
+    let env = Env::new();
+    assert!(
+        env.fails(&["send", "ghost", "hi"])
+            .contains("no bot named ghost")
+    );
+    assert!(env.fails(&["stop", "a/b"]).contains("invalid bot name"));
+    assert!(env.calls().is_empty());
+}
+
+#[test]
+fn stop_kills_every_labeled_terminal() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture(
+        "ls.json",
+        r#"{"terminals":[{"address":"t5"},{"address":"t6"},{"address":"box/t7"}]}"#,
+    );
+    assert_eq!(env.ok(&["stop", "triage"]), "stopped triage in t5, t6\n");
+    let calls = env.calls();
+    assert_eq!(calls[1], strings(&["kill", "--json", "t5"]));
+    assert_eq!(calls[2], strings(&["kill", "--json", "t6"]));
+    assert_eq!(calls.len(), 3);
+}
+
+#[test]
+fn rm_stops_the_bot_and_deletes_its_folder() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    env.ok(&["rm", "triage"]);
+    assert!(!env.bot_dir("triage").exists());
+    assert_eq!(env.calls()[1], strings(&["kill", "--json", "t5"]));
+}
+
+#[test]
+fn list_and_show_report_the_terminal() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.fixture("ls.json", &live("t5"));
+
+    let list: serde_json::Value = serde_json::from_str(&env.ok(&["list", "--json"])).unwrap();
+    assert_eq!(list[0]["name"], "triage");
+    assert_eq!(list[0]["terminal"]["address"], "t5");
+    assert_eq!(list[0]["command"][0], "claude");
+    let text = env.ok(&["list"]);
+    assert!(text.starts_with("triage "), "{text}");
+    assert!(text.contains("t5 (idle)"), "{text}");
+    assert!(text.contains("claude --permission-mode auto"), "{text}");
+
+    let show: serde_json::Value =
+        serde_json::from_str(&env.ok(&["show", "triage", "--json"])).unwrap();
+    assert_eq!(show["soul"], "Triage the inbox.\n");
+    assert_eq!(show["env"]["MODE"], "triage");
+    assert_eq!(show["cwd"], env.bot_dir("triage").to_str().unwrap());
+    assert!(env.ok(&["show", "triage"]).contains("Triage the inbox."));
+}
+
+#[test]
+fn list_works_without_hc() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    let output = env
+        .command(&["list"])
+        .env("HC_INBOX_HC", env.path("nowhere/hc"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("unknown"));
+}
+
+impl Env {
+    fn fails_with_hc(&self, args: &[&str], hc: &Path) -> String {
+        let output = self.command(args).env("HC_INBOX_HC", hc).output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    }
+}

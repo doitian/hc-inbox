@@ -25,6 +25,7 @@ redb = "4.3.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_urlencoded = "0.7"
+shell-words = "1"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"

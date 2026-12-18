@@ -1,0 +1,254 @@
+//! The herdr-core CLI, `hc`.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+/// A path to `hc`, for a caller such as a service whose `PATH` lacks it.
+pub const HC_ENV: &str = "HC_INBOX_HC";
+
+pub const LABEL_KEY: &str = "hc-bot";
+
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "nu", "dash", "ksh"];
+
+pub struct Hc {
+    program: OsString,
+}
+
+#[derive(Debug)]
+pub struct HcError {
+    pub kind: Option<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for HcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HcError {}
+
+#[derive(Debug, Deserialize)]
+struct ErrorBody {
+    error: ErrorDetail,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorDetail {
+    #[serde(default)]
+    kind: Option<String>,
+    message: String,
+    #[serde(default)]
+    hint: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LsResult {
+    terminals: Vec<Listed>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Listed {
+    pub address: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Terminal {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
+    #[serde(default)]
+    pub foreground: Option<Foreground>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Foreground {
+    pub name: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub argv: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Started {
+    pub address: String,
+    /// Only template runs report it; the prompt of a plain run is part of its arguments.
+    #[serde(default)]
+    pub first_message: Option<FirstMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FirstMessage {
+    pub sent: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+pub struct Launch<'a> {
+    pub bot: &'a str,
+    pub cwd: &'a Path,
+    pub argv: Vec<String>,
+}
+
+impl Terminal {
+    /// Only a shell is left: the bot's program ended and the terminal was revived as a shell.
+    pub fn is_bare_shell(&self) -> bool {
+        let (Some(foreground), None) = (&self.foreground, &self.status) else {
+            return false;
+        };
+        // A shell running a script or a command has it among its arguments.
+        let interactive = foreground
+            .argv
+            .iter()
+            .skip(1)
+            .all(|arg| arg.starts_with('-') && arg != "-c");
+        Some(foreground.pid) == self.pid
+            && interactive
+            && SHELLS.contains(&foreground.name.trim_start_matches('-'))
+    }
+}
+
+impl Hc {
+    pub fn from_env() -> Self {
+        let program = std::env::var_os(HC_ENV)
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| "hc".into());
+        Hc { program }
+    }
+
+    /// Live terminals on this machine that carry the bot's label.
+    pub fn find(&self, bot: &str) -> Result<Vec<Listed>> {
+        let label = format!("{LABEL_KEY}={bot}");
+        let result: LsResult = self.json(&["ls", "--json", "--label", &label])?;
+        Ok(result
+            .terminals
+            .into_iter()
+            .filter(|terminal| !terminal.address.contains('/'))
+            .collect())
+    }
+
+    pub fn get(&self, address: &str) -> Result<Terminal> {
+        self.json(&["get", "--json", address])
+    }
+
+    pub fn unlabel(&self, address: &str) -> Result<()> {
+        self.run(&["label", address, &format!("{LABEL_KEY}=")])
+            .map(drop)
+    }
+
+    pub fn start(&self, launch: &Launch) -> Result<Started> {
+        let name = format!("hc-bot-{}", launch.bot);
+        match self.start_named(launch, Some(&name)) {
+            Err(err) if is_kind(&err, "name_taken") => self.start_named(launch, None),
+            result => result,
+        }
+    }
+
+    fn start_named(&self, launch: &Launch, name: Option<&str>) -> Result<Started> {
+        let label = format!("{LABEL_KEY}={}", launch.bot);
+        let cwd = launch
+            .cwd
+            .to_str()
+            .context("the bot's folder is not UTF-8")?;
+        let mut args = vec!["run", "--bg", "--json", "--outlive-parent"];
+        if let Some(name) = name {
+            args.extend(["--name", name]);
+        }
+        args.extend(["--label", &label, "--cwd", cwd, "--"]);
+        args.extend(launch.argv.iter().map(String::as_str));
+        self.json(&args)
+    }
+
+    pub fn send(&self, address: &str, text: &str) -> Result<()> {
+        self.run(&["send", "--json", "--", address, text]).map(drop)
+    }
+
+    pub fn kill(&self, address: &str) -> Result<()> {
+        self.run(&["kill", "--json", address]).map(drop)
+    }
+
+    fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T> {
+        let stdout = self.run(args)?;
+        serde_json::from_str(&stdout)
+            .with_context(|| format!("hc {}: unexpected output: {}", args[0], stdout.trim()))
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String> {
+        let output = Command::new(&self.program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| {
+                anyhow!(
+                    "cannot run {}: {err}; install herdr-core or set {HC_ENV} to its path",
+                    Path::new(&self.program).display()
+                )
+            })?;
+        if output.status.success() {
+            return String::from_utf8(output.stdout).context("hc printed invalid UTF-8");
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let error = match serde_json::from_str::<ErrorBody>(stderr.trim()) {
+            Ok(ErrorBody { error }) => HcError {
+                kind: error.kind,
+                message: match error.hint {
+                    Some(hint) => format!("hc {}: {} ({hint})", args[0], error.message),
+                    None => format!("hc {}: {}", args[0], error.message),
+                },
+            },
+            Err(_) if stderr.trim().is_empty() => HcError {
+                kind: None,
+                message: format!("hc {} failed: {}", args[0], output.status),
+            },
+            Err(_) => HcError {
+                kind: None,
+                message: format!("hc {}: {}", args[0], stderr.trim()),
+            },
+        };
+        bail!(error)
+    }
+}
+
+fn is_kind(err: &anyhow::Error, kind: &str) -> bool {
+    err.downcast_ref::<HcError>()
+        .is_some_and(|err| err.kind.as_deref() == Some(kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terminal(json: &str) -> Terminal {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_login_shell_alone_is_bare() {
+        let t = terminal(
+            r#"{"pid":7,"status":null,"foreground":{"name":"-zsh","pid":7,"argv":["-zsh"]}}"#,
+        );
+        assert!(t.is_bare_shell());
+    }
+
+    #[test]
+    fn an_agent_is_not_a_bare_shell() {
+        let agent = terminal(
+            r#"{"pid":7,"status":{"state":"idle"},"foreground":{"name":"claude","pid":7,"argv":["claude"]}}"#,
+        );
+        assert!(!agent.is_bare_shell());
+        let script = terminal(
+            r#"{"pid":7,"foreground":{"name":"sh","pid":7,"argv":["sh","-c","run-bot"]}}"#,
+        );
+        assert!(!script.is_bare_shell());
+        let child = terminal(r#"{"pid":7,"foreground":{"name":"vim","pid":9,"argv":["vim"]}}"#);
+        assert!(!child.is_bare_shell());
+    }
+}
