@@ -6,8 +6,8 @@ use crate::model::{Address, Message, Question, Resolution, ReviewRequest, Status
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
-    AddRecipient(Address),
-    RemoveRecipient(Address),
+    AddSubscriber(Address),
+    RemoveSubscriber(Address),
     /// Gets the next free `qN` id when its id is empty.
     AddQuestion(Question),
     RemoveQuestion(String),
@@ -36,15 +36,15 @@ impl Message {
 
     fn apply_one(&mut self, op: &Op) -> Result<(), String> {
         match op {
-            Op::AddRecipient(address) => {
+            Op::AddSubscriber(address) => {
                 address.validate()?;
-                if !self.has_recipient(address) {
-                    self.recipients.push(address.clone());
+                if !self.has_subscriber(address) {
+                    self.subscribers.push(address.clone());
                 }
             }
-            Op::RemoveRecipient(address) => {
-                self.recipients
-                    .retain(|recipient| !recipient.same_target(address));
+            Op::RemoveSubscriber(address) => {
+                self.subscribers
+                    .retain(|subscriber| !subscriber.same_target(address));
             }
             Op::AddQuestion(question) => self.add_question(question.clone())?,
             Op::RemoveQuestion(id) => {
@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn design_patch_sample_deserializes() {
         let ops: Vec<Op> = serde_json::from_value(json!([
-            { "add_recipient": { "kind": "bot", "address": "triage" } },
+            { "add_subscriber": { "kind": "bot", "address": "triage" } },
             { "add_question": { "prompt": "Reply now?", "choices": ["Yes", "Draft only"] } },
             { "set_status": "pending" },
             { "set_title": "…" }, { "set_body": "…" }, { "add_label": "ci" }
@@ -132,28 +132,36 @@ mod tests {
         assert_eq!(ops[2], Op::SetStatus(Status::Pending));
         assert_eq!(
             serde_json::to_value(&ops[0]).unwrap(),
-            json!({ "add_recipient": { "kind": "bot", "address": "triage" } })
+            json!({ "add_subscriber": { "kind": "bot", "address": "triage" } })
         );
 
         let mut message = message();
         message.apply(&ops).unwrap();
         assert_eq!(message.status, Status::Pending);
         assert_eq!(message.questions[0].id, "q1");
-        assert!(message.has_recipient(&Address::new(AddressKind::Bot, "triage")));
+        assert!(message.has_subscriber(&Address::new(AddressKind::Bot, "triage")));
         assert_eq!(message.labels, ["ci"]);
+    }
+
+    #[test]
+    fn the_old_recipient_ops_are_unknown() {
+        for op in ["add_recipient", "remove_recipient"] {
+            let parsed = serde_json::from_value::<Op>(json!({ op: { "kind": "user" } }));
+            assert!(parsed.is_err(), "{op} parsed");
+        }
     }
 
     #[test]
     fn repeated_adds_are_idempotent() {
         let mut message = message();
         let ops = [
-            Op::AddRecipient(Address::user()),
-            Op::AddRecipient(Address::user()),
+            Op::AddSubscriber(Address::user()),
+            Op::AddSubscriber(Address::user()),
             Op::AddLabel("ci".into()),
             Op::AddLabel("ci".into()),
         ];
         message.apply(&ops).unwrap();
-        assert_eq!(message.recipients.len(), 1);
+        assert_eq!(message.subscribers.len(), 1);
         assert_eq!(message.labels.len(), 1);
     }
 
@@ -211,6 +219,6 @@ mod tests {
             address: None,
             name: None,
         };
-        assert!(message.apply(&[Op::AddRecipient(address)]).is_err());
+        assert!(message.apply(&[Op::AddSubscriber(address)]).is_err());
     }
 }

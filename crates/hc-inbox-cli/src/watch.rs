@@ -12,7 +12,7 @@ const LAST_RETRY: Duration = Duration::from_secs(10);
 #[derive(Debug, Default)]
 pub struct Filter {
     pub status: Option<Status>,
-    pub recipient: Option<Address>,
+    pub subscriber: Option<Address>,
     pub source: Option<String>,
     pub message: Option<String>,
 }
@@ -22,9 +22,9 @@ impl Filter {
         let message = &event.message;
         self.status.is_none_or(|status| message.status == status)
             && self
-                .recipient
+                .subscriber
                 .as_ref()
-                .is_none_or(|recipient| message.has_recipient(recipient))
+                .is_none_or(|subscriber| message.has_subscriber(subscriber))
             && self
                 .source
                 .as_ref()

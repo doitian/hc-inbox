@@ -63,16 +63,16 @@ fn ask(input: &mut impl BufRead, log: &mut impl Write, prompt: &str) -> Result<O
 /// The most messages one list returns: triage works through the most recently updated ones, oldest first.
 const WINDOW: usize = 1000;
 
-/// Whether `message` still waits in triage for `recipient`: a bot may have taken it since it was listed.
-fn waiting(message: &Message, recipient: Option<&Address>) -> bool {
+/// Whether `message` still waits in triage for `subscriber`: a bot may have taken it since it was listed.
+fn waiting(message: &Message, subscriber: Option<&Address>) -> bool {
     message.status == Status::Triage
-        && recipient.is_none_or(|recipient| message.has_recipient(recipient))
+        && subscriber.is_none_or(|subscriber| message.has_subscriber(subscriber))
 }
 
 /// Messages and results go to `out`; prompts and notes to `log`, so `--json` output stays parseable.
 pub fn run(
     client: &Client,
-    recipient: Option<&Address>,
+    subscriber: Option<&Address>,
     input: &mut impl BufRead,
     out: &mut impl Write,
     log: &mut impl Write,
@@ -83,7 +83,7 @@ pub fn run(
     loop {
         let listed = client.list(&ListQuery {
             status: Some(Status::Triage),
-            recipient: recipient.map(ToString::to_string),
+            subscriber: subscriber.map(ToString::to_string),
             limit: Some(WINDOW),
             ..Default::default()
         })?;
@@ -112,7 +112,7 @@ pub fn run(
             return Ok(());
         };
         let message = client.get(&next.id)?;
-        if !waiting(&message, recipient) {
+        if !waiting(&message, subscriber) {
             continue;
         }
         if json {
@@ -186,7 +186,7 @@ fn ops(action: Action, input: &mut impl BufRead, log: &mut impl Write) -> Result
         ],
         Action::Pending => vec![Op::SetStatus(Status::Pending)],
         Action::Forward(to) => vec![
-            Op::AddRecipient(to),
+            Op::AddSubscriber(to),
             Op::SetStatus(Status::Done),
             Op::SetResolution(Resolution::Forwarded),
         ],
@@ -253,7 +253,7 @@ mod tests {
     fn a_message_taken_since_it_was_listed_no_longer_waits() {
         let mut message: Message = serde_json::from_value(serde_json::json!({
             "id": "msg_x", "version": 2, "status": "triage", "source": "api", "title": "t",
-            "recipients": [{ "kind": "bot", "address": "triage" }],
+            "subscribers": [{ "kind": "bot", "address": "triage" }],
             "created": "2026-01-02T03:04:05Z", "updated": "2026-01-02T03:04:05Z"
         }))
         .unwrap();

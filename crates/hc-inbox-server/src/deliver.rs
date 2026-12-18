@@ -1,4 +1,4 @@
-//! Delivers queued messages and replies to their `hc`, `bot` and `http` recipients, retrying failures with backoff.
+//! Delivers queued messages and replies to their `hc`, `bot` and `http` addresses, retrying failures with backoff.
 //!
 //! The queue is the `deliveries` table, so nothing is lost across a restart. Deliveries to one address go one at a
 //! time and in order, so a bot hears of a message before the user's reply to it.
@@ -36,7 +36,7 @@ pub const MESSAGE_HEADER: &str = "x-hc-inbox-message";
 const MAX_ERROR: usize = 500;
 
 /// An inbox line typed into a terminal is kept to this many bytes: a program argument is limited (128 KiB on Linux),
-/// and the recipient reads the whole message with `hc-inbox-cli show`.
+/// and the receiver reads the whole message with `hc-inbox-cli show`.
 const MAX_TYPED: usize = 16 * 1024;
 /// The keys a delivery too long to type still carries: enough to fetch the rest.
 const ENVELOPE_KEYS: &[&str] = &["id", "version", "status", "in_reply_to", "reply_to"];
@@ -301,7 +301,7 @@ fn fits(json: &str) -> bool {
 
 /// The JSON to type into a terminal, so its inbox line fits in [`MAX_TYPED`]. `body` itself when it fits; else marked
 /// `"truncated": true`, first without its `payload` and with `body` and `text` cut, and if that is still too long
-/// (a long title, question or answer), only the keys that identify it: the recipient fetches the rest. The keys are
+/// (a long title, question or answer), only the keys that identify it: the receiver fetches the rest. The keys are
 /// read as raw JSON, so a payload that only decodes as raw JSON (a number beyond `f64`) can't lose them, and the
 /// message's id (`in_reply_to` for a reply) is always kept.
 fn typed(body: &str, message: &str, reply: bool) -> String {

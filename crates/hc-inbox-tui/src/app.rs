@@ -675,7 +675,7 @@ impl App {
                     request: Request::Patch(PatchRequest {
                         if_version: forward.version,
                         ops: vec![
-                            Op::AddRecipient(target),
+                            Op::AddSubscriber(target),
                             Op::SetStatus(Status::Done),
                             Op::SetResolution(Resolution::Forwarded),
                         ],

@@ -63,7 +63,7 @@ pub fn describe_changes(before: &Message, after: &Message) -> String {
         ("resolution", before.resolution != after.resolution),
         ("title", before.title != after.title),
         ("body", before.body != after.body),
-        ("recipients", before.recipients != after.recipients),
+        ("subscribers", before.subscribers != after.subscribers),
         ("labels", before.labels != after.labels),
         ("questions", before.questions != after.questions),
         ("answers", before.answers != after.answers),

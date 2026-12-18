@@ -118,10 +118,10 @@ pub fn show(out: &mut impl Write, message: &Message) -> io::Result<()> {
     if let Some(sender) = &message.sender {
         put(out, format_args!("From:       {}", address(sender)))?;
     }
-    if !message.recipients.is_empty() {
+    if !message.subscribers.is_empty() {
         put(
             out,
-            format_args!("To:         {}", addresses(&message.recipients)),
+            format_args!("To:         {}", addresses(&message.subscribers)),
         )?;
     }
     if !message.labels.is_empty() {
@@ -300,7 +300,7 @@ mod tests {
         let message: Message = serde_json::from_value(json!({
             "id": "msg_x", "version": 2, "status": "pending", "source": "cli",
             "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
-            "recipients": [{ "kind": "user" }],
+            "subscribers": [{ "kind": "user" }],
             "title": "Deploy failed", "body": "It broke.\n",
             "questions": [{ "id": "q1", "prompt": "Roll back?", "choices": ["Roll back", "Wait"],
                             "recommended": "Roll back" }],

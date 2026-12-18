@@ -45,14 +45,14 @@ tool use short: nobody reads your commentary.
 
 4. Action needed: in one update, give it a title that says what the user has to do, a body of two or three sentences
    that says why, the questions they must answer (with choices when there are a few clear options), yourself as a
-   recipient so you hear the answer, and the status `pending`.
+   subscriber so you hear the answer, and the status `pending`.
 
    ```sh
    hc-inbox-cli update <id> --if-version <version> \
      --title "Approve the release of 2.4.0" \
      --body "CI passed on main and the changelog is ready. The tag waits on an approval." \
      --add-question "Release now?" --choice "Release" --choice "Wait" \
-     --add-recipient bot:triage \
+     --add-subscriber bot:triage \
      --status pending
    ```
 

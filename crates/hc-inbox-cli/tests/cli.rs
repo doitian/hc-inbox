@@ -207,7 +207,7 @@ async fn publish_update_answer_and_reply() {
         .message(&[
             "update",
             &id,
-            "--add-recipient",
+            "--add-subscriber",
             "user",
             "--add-question",
             "Tell the team?",
@@ -227,7 +227,8 @@ async fn publish_update_answer_and_reply() {
         "{list}"
     );
     let listed: Vec<Message> =
-        serde_json::from_str(&server.ok(&["list", "--recipient", "user", "--json"]).await).unwrap();
+        serde_json::from_str(&server.ok(&["list", "--subscriber", "user", "--json"]).await)
+            .unwrap();
     assert_eq!(listed.len(), 1);
 
     let line = server
@@ -456,7 +457,7 @@ async fn triage_works_through_the_waiting_messages() {
     let newest = server.client().get(&ids[2]).await.unwrap();
     assert_eq!(newest.status, Status::Done);
     assert_eq!(newest.resolution, Some(Resolution::Forwarded));
-    assert!(newest.recipients.iter().any(|r| r.to_string() == "hc:t7"));
+    assert!(newest.subscribers.iter().any(|r| r.to_string() == "hc:t7"));
 
     let output = server.run_with_input(&["triage", "--json"], "d\n").await;
     assert!(output.status.success());
@@ -468,7 +469,7 @@ async fn triage_works_through_the_waiting_messages() {
 }
 
 /// Stands in for hc-bot running a triage agent: it logs each line it is sent, and acts on it with the real CLI. A
-/// message gets a question for the user, with the bot as a recipient; a reply gets a reply of its own, which the
+/// message gets a question for the user, with the bot as a subscriber; a reply gets a reply of its own, which the
 /// server takes back to the message's original sender.
 const FAKE_BOT: &str = r#"#!/bin/sh
 export HC_INBOX_SOCKET='@SOCKET@'
@@ -484,7 +485,7 @@ case $input in
   *)
     id=$(printf '%s' "$input" | sed -n 's/^{"id":"\([^"]*\)","version":\([0-9]*\).*/\1/p')
     version=$(printf '%s' "$input" | sed -n 's/^{"id":"\([^"]*\)","version":\([0-9]*\).*/\2/p')
-    exec "$cli" update "$id" --if-version "$version" --add-recipient bot:triage \
+    exec "$cli" update "$id" --if-version "$version" --add-subscriber bot:triage \
       --add-question "Roll back?" --choice "Roll back" --choice "Wait" --status pending
     ;;
 esac
@@ -535,7 +536,7 @@ async fn a_bot_triages_a_forwarded_message_and_the_answer_comes_back() {
     assert_eq!(triaged.questions[0].prompt, "Roll back?");
     assert!(
         triaged
-            .recipients
+            .subscribers
             .iter()
             .any(|r| r.to_string() == "bot:triage")
     );

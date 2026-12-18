@@ -19,7 +19,7 @@ hc-bot new slack-triage --from examples/bots/slack-triage
 ```
 
 Or copy the folder to `~/.config/hc-inbox/bots/slack-triage/`. A folder there is a bot only when it has both
-`SOUL.md` and `bot.toml`. `SOUL.md` names the bot `slack-triage` (it adds `bot:slack-triage` as a recipient to hear
+`SOUL.md` and `bot.toml`. `SOUL.md` names the bot `slack-triage` (it adds `bot:slack-triage` as a subscriber to hear
 your answers): under another name, replace it there too.
 
 ## Connect Slack
