@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hc_inbox_proto::{
     Address, AddressKind, Answer, AnswerRequest, Message, Op, PatchRequest, Question, ReplyRequest,
-    Resolution, Status,
+    Resolution, ReviewRequest, Status,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -663,6 +663,10 @@ impl App {
         if let Some(cancel) = self.reviews.remove(&message.id) {
             cancel.store(true, Ordering::Relaxed);
             self.say("Stopped waiting for the review");
+            return None;
+        }
+        if let Some(Err(err)) = message.review.as_ref().map(ReviewRequest::validate) {
+            self.warn(format!("Cannot open the review: {err}"));
             return None;
         }
         if message.review.is_none() && message.body.trim().is_empty() {

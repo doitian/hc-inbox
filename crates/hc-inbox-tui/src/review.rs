@@ -67,7 +67,7 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
                 args.push("--unstaged".into());
             }
             args.push("--gate".into());
-            (Some(PathBuf::from(repo)), None, terminal)
+            (repo.as_ref().map(PathBuf::from), None, terminal)
         }
         ReviewRequest::Last { terminal, session } => {
             args.extend(["last".into(), "--terminal".into(), terminal.clone()]);

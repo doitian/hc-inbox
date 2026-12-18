@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use hc_inbox_proto::client::{EventStream, blocking};
 use hc_inbox_proto::{
     Address, AddressKind, Answer, AnswerRequest, Client, Endpoint, Event, ListQuery, Op,
-    PatchRequest, PublishRequest, Question, ReplyRequest, Resolution, Status,
+    PatchRequest, PublishRequest, Question, ReplyRequest, Resolution, ReviewRequest, Status,
 };
 use hc_inbox_server::{Config, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -232,6 +232,60 @@ async fn patch_checks_the_version_and_applies_all_or_nothing() {
         .await
         .unwrap();
     assert_eq!(dismissed.resolution, Some(Resolution::Dismissed));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_reviews_without_a_terminal_are_rejected() {
+    let server = TestServer::start().await;
+    let client = server.unix();
+    let diff = |terminal: Option<&str>| ReviewRequest::Diff {
+        repo: Some("/work/app".into()),
+        base: Some("main".into()),
+        commit: None,
+        pr: None,
+        staged: false,
+        unstaged: false,
+        uncommitted: false,
+        terminal: terminal.map(str::to_string),
+    };
+    let refused = client
+        .publish(&PublishRequest {
+            review: Some(diff(None)),
+            ..titled("review")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status(), Some(422));
+    assert!(
+        refused.to_string().contains("needs a terminal"),
+        "{refused}"
+    );
+
+    let message = client.publish(&titled("review")).await.unwrap();
+    let refused = client
+        .patch(
+            &message.id,
+            &PatchRequest {
+                if_version: message.version,
+                ops: vec![Op::SetReview(Some(diff(None)))],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status(), Some(422));
+    let accepted = client
+        .patch(
+            &message.id,
+            &PatchRequest {
+                if_version: message.version,
+                ops: vec![Op::SetReview(Some(diff(Some("t12"))))],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(accepted.review.is_some());
 
     server.stop().await;
 }

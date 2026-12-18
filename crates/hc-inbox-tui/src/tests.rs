@@ -376,6 +376,20 @@ fn r_starts_a_review_and_again_stops_waiting() {
 }
 
 #[test]
+fn r_refuses_a_diff_request_without_a_terminal() {
+    let mut app = app_with(vec![message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({ "review": { "kind": "diff", "repo": "/work/app", "base": "main" } }),
+    )]);
+    assert!(press(&mut app, "r").is_none());
+    let notice = app.notice.clone().unwrap();
+    assert!(notice.error);
+    assert!(notice.text.contains("needs a terminal"), "{}", notice.text);
+    assert!(!app.is_reviewing("m"));
+}
+
+#[test]
 fn r_needs_a_request_or_a_body() {
     let mut app = app_with(vec![message("m", "2026-01-02T03:04:00Z", json!({}))]);
     assert!(press(&mut app, "r").is_none());

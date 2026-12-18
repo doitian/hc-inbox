@@ -230,7 +230,7 @@ async fn a_diff_review_is_done_when_its_launcher_succeeds_and_failures_say_why()
     let message = server
         .publish(PublishRequest {
             review: Some(ReviewRequest::Diff {
-                repo: repo.display().to_string(),
+                repo: Some(repo.display().to_string()),
                 base: Some("main".into()),
                 commit: None,
                 pr: None,

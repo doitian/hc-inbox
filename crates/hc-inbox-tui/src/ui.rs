@@ -257,7 +257,11 @@ fn describe_review(review: &ReviewRequest) -> String {
             } else {
                 "uncommitted".into()
             };
-            format!("diff of {} ({scope}){}", clean(repo), to(terminal))
+            let of = repo
+                .as_ref()
+                .map(|repo| format!(" of {}", clean(repo)))
+                .unwrap_or_default();
+            format!("diff{of} ({scope}){}", to(terminal))
         }
         ReviewRequest::Last { terminal, .. } => {
             format!("last turn of {}", clean(terminal))
