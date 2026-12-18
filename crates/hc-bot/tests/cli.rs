@@ -290,6 +290,8 @@ fn send_starts_the_bot_with_its_soul_and_the_escaped_message() {
         calls[0],
         strings(&["ls", "--json", "--label", "hc-bot=triage"])
     );
+    let tab = calls[1][11].clone();
+    assert!(tab.starts_with("herdr.tab=hc-bot-triage-"), "{tab}");
     assert_eq!(
         calls[1],
         strings(&[
@@ -301,6 +303,10 @@ fn send_starts_the_bot_with_its_soul_and_the_escaped_message() {
             "hc-bot-triage",
             "--label",
             "hc-bot=triage",
+            "--label",
+            "herdr.space=hc-bots",
+            "--label",
+            &tab,
             "--cwd",
             dir.to_str().unwrap(),
             "--",
@@ -417,6 +423,35 @@ fn a_taken_name_starts_the_bot_without_one() {
     assert!(runs[0].contains(&"--name".to_string()));
     assert!(!runs[1].contains(&"--name".to_string()));
     assert_eq!(runs[1].last().unwrap(), "Triage.");
+    for run in runs {
+        assert!(run.contains(&"herdr.space=hc-bots".to_string()), "{run:?}");
+        assert!(
+            run.iter()
+                .any(|arg| arg.starts_with("herdr.tab=hc-bot-triage-")),
+            "{run:?}"
+        );
+    }
+}
+
+#[test]
+fn each_start_gets_a_tab_of_its_own() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.ok(&["start", "triage"]);
+    thread::sleep(Duration::from_millis(5));
+    env.ok(&["start", "triage"]);
+    let tabs: Vec<_> = env
+        .calls()
+        .into_iter()
+        .filter(|call| call[0] == "run")
+        .map(|run| {
+            run.into_iter()
+                .find(|arg| arg.starts_with("herdr.tab="))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(tabs.len(), 2);
+    assert_ne!(tabs[0], tabs[1]);
 }
 
 #[test]
@@ -440,6 +475,10 @@ fn start_leaves_a_running_bot_alone() {
     let env = Env::new();
     env.new_bot("triage", "Triage.\n");
     env.fixture("ls.json", &live("t5"));
+    env.fixture(
+        "get.json",
+        r#"{"pid":1,"status":{"state":"idle"},"labels":{"hc-bot":"triage","herdr.space":"sp1"}}"#,
+    );
     assert_eq!(
         env.ok(&["start", "triage"]),
         "triage is already running in t5\n"
@@ -447,8 +486,33 @@ fn start_leaves_a_running_bot_alone() {
     assert!(
         env.calls()
             .iter()
-            .all(|call| call[0] != "run" && call[0] != "send")
+            .all(|call| !["run", "send", "label"].contains(&call[0].as_str()))
     );
+}
+
+#[test]
+fn start_shows_a_running_bot_that_is_not_in_herdr() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    env.ok(&["start", "triage"]);
+    let calls = env.calls();
+    let label = calls.iter().find(|call| call[0] == "label").unwrap();
+    assert_eq!(label[..3], strings(&["label", "t5", "herdr.space=hc-bots"]));
+    assert!(
+        label[3].starts_with("herdr.tab=hc-bot-triage-"),
+        "{label:?}"
+    );
+    assert_eq!(label.len(), 4);
+}
+
+#[test]
+fn send_leaves_a_running_bot_where_it_is() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    env.ok(&["send", "triage", "hi"]);
+    assert!(env.calls().iter().all(|call| call[0] != "label"));
 }
 
 #[test]

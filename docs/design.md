@@ -314,11 +314,20 @@ a name refuse such a folder with an error that names the missing file.
 
 `send` finds the bot by its hc label `hc-bot=<name>` (a terminal's name stays taken by terminals it outlived, so the
 label is the identity). If none is live, it runs
-`hc run --bg --json --outlive-parent --name hc-bot-<name> --label hc-bot=<name> --cwd <cwd> -- <cmd…> "<SOUL.md + first message>"`.
+`hc run --bg --json --outlive-parent --name hc-bot-<name> --label hc-bot=<name> --label herdr.space=hc-bots --label herdr.tab=hc-bot-<name>-<ms> --cwd <cwd> -- <cmd…> "<SOUL.md + first message>"`.
 The prompt is the program's own argument, so it arrives with the program: `send` fails only if `hc run` fails (hc
 reports `first_message` only for template runs). It then checks the bot's hc status and warns, without failing, if the
 bot is blocked, such as at a prompt to trust its folder. A live but busy bot gets the message through `hc send`, which
 waits for its turn.
+
+The `herdr.*` labels show each bot as a tab of one space in Herdr, the herdr-core window: it takes in any terminal
+labeled with a space and a tab, and makes the space or tab when it has no such id. That needs no open window and does
+not move the user's focus. It also turns on hc's keep, so a bot lost to a crash comes back as a shell, which `send`
+already passes over. The tab id is new for each start, so a restarted bot never shares a tab with the shell an earlier
+run left behind. Herdr keeps no name for a space it closed, so the space is called after the first bot's folder and the
+tabs are unnamed, as Herdr calls any space or tab nobody named. `start` labels a running bot that has no `herdr.space`
+label the same way, such as one started before hc-bot showed bots; `send` leaves a running bot where it is. Closing a
+bot's tab in Herdr ends the bot, and the next message starts it again.
 
 Each message is typed as one line, `\[hc-inbox] ` followed by the message as JSON, escaped as the Security section
 says. The prefix tells a bot that the line is inbox input, not something a person typed.
