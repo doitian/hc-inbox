@@ -446,6 +446,61 @@ updates it with `--if-version` gets no conflict from the record of that delivery
 Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at install time (as the config's `hc` and
 `hc_bot`), because a service's `PATH` has neither.
 
+| Platform | Service                                                                | Log                                    |
+| -------- | ---------------------------------------------------------------------- | -------------------------------------- |
+| macOS    | `~/Library/LaunchAgents/com.hc-inbox.server.plist`, label `com.hc-inbox.server` | `<state>/server.log`, through `StandardErrorPath` |
+| Linux    | `hc-inbox-server.service` in the user manager's `systemd/user` folder | the user journal                       |
+
+- `install` writes `hc` and `hc_bot` as top-level keys at the head of the config file (created if missing) unless it
+  sets them, leaving the rest of the file as it was. `hc` is `$HC_INBOX_HC` or `hc` on `PATH`; `hc_bot` is `hc-bot` on
+  `PATH`, else next to the server. One it can't find is left out with a warning. It then writes the service, replacing
+  an installed one, starts it, and waits up to 15 seconds for the API to answer. It refuses to start while a server it
+  didn't start answers on the socket.
+- `install` refuses a config with relative paths (`socket`, `db`, the token and secret files, and `hc` or `hc_bot`
+  with a folder), before it writes or stops anything: the service runs in the home folder, so they would point
+  elsewhere than they do in the installing shell.
+- The service runs `hc-inbox-server --config <file>` with the given config or the default one (created empty if
+  missing), as an absolute path resolved where `install` runs, in the home folder, with `HC_INBOX_SOCKET` set to the socket the server uses when the config sets none,
+  and with the variables that decide where the database and hc's own files are (`HC_SESSION`, `HC_SOCKET`, `XDG_*`)
+  copied from the installing shell when set (made absolute, except `HC_SESSION`), so it listens where clients look.
+  Secrets are never copied: a service reads them from `token_file` and `http_secret_file`.
+- `start`, `stop` and `status` read the installed service's config each time, as the server does when it starts, so
+  an edit to `socket` applies at the next `start`: `stop` before the edit, or the server keeps the old socket while
+  the commands look at the new one. A `--config` other than the installed one is an error. `install` and `uninstall`
+  replace or remove a service file an older version wrote. `stop` stops the service even when its config doesn't parse, and
+  then only warns that it can't check that the API stopped answering.
+- `service` first makes the path variables it reads (`HOME`, `HC_INBOX_SOCKET`, `HC_SOCKET`, `XDG_*`) absolute in the
+  current folder, so the config file, socket, log and copied variables all name the files the shell would. `install`
+  works out the whole service (paths, config, the service file's text) before it changes anything, so a bad config,
+  a relative path or an unwritable value fails first, as does a server it didn't start answering on the socket.
+- The service file's path holds nothing or a regular file this tool wrote (in this version or an older one). A link,
+  a folder, another kind of file or someone else's file there makes every command fail before it changes the config
+  or the service. `install` writes a new file and renames it into place, so it never writes through a link.
+- A service of the same name loaded from a file this tool didn't write (an admin's or a package's) is never stopped,
+  replaced or removed: `install`, `start`, `stop` and `uninstall` fail first. On Linux, `install` still goes ahead when
+  its user unit takes precedence over that file in the manager's `UnitPath`, which makes it an override. Each health
+  request gives up after 2 seconds, so a server that accepts connections but never answers doesn't hang them.
+- On Linux the unit goes in the user manager's search path: the `systemd/user` folder under the home in its
+  `UnitPath` (usually `~/.config/systemd/user`), not one from the installing shell's `XDG_CONFIG_HOME`. Every command
+  uses that file, and checks the manager's `FragmentPath` only to see whether the manager loads another one.
+- It starts at login and restarts after a failure (launchd `KeepAlive` on an unsuccessful exit, systemd
+  `Restart=on-failure`, both after 5 seconds). `stop` unloads the launchd agent or stops the unit, so it stays stopped
+  until `start` or the next login; `start` and `stop` wait until the API answers or stops answering. `uninstall` stops
+  and removes the service and leaves the config and the database.
+- `status` says whether the service is installed and loaded (or its systemd state), and the server's version and
+  counts, failing when the API doesn't answer. `log [-f] [-n N]` runs `tail` on the log file or `journalctl --user`.
+- The server writes its log without colours when stderr is not a terminal.
+
+## Releases
+
+A `v<version>` tag that matches the crates' version (they share one) runs the tests, builds the binaries and publishes
+them in a GitHub release, one archive per binary and target with its SHA-256, and release notes from git-cliff. Each
+archive holds the binary, `LICENSE` and `SOURCE.txt`, and is `<bin>-<target>-v<version>.tgz` (`.zip` on Windows), the
+name each binary crate's `[package.metadata.binstall]` points at. The targets are `x86_64` and `aarch64` Linux (gnu)
+and macOS; the server and the clients use Unix sockets, so only `hc-bot` builds for Windows. The crates are not
+published to crates.io, so cargo-binstall installs with `--git`. A pull request that changes the release workflow or
+its scripts builds and packages the binaries without releasing them.
+
 ## Security
 
 - The Unix socket is 0600; TCP requires a token and binds to loopback unless told otherwise.

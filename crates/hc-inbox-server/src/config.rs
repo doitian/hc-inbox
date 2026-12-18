@@ -114,10 +114,15 @@ impl Config {
     }
 
     pub fn socket_path(&self) -> Result<PathBuf> {
-        match &self.socket {
-            Some(path) => expand_home(path),
+        match self.configured_socket()? {
+            Some(path) => Ok(path),
             None => Ok(endpoint::socket_path()?),
         }
+    }
+
+    /// `socket` with `~` expanded, when the file sets it.
+    pub fn configured_socket(&self) -> Result<Option<PathBuf>> {
+        self.socket.as_deref().map(expand_home).transpose()
     }
 
     pub fn db_path(&self) -> Result<PathBuf> {

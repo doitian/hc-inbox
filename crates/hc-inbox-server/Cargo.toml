@@ -10,8 +10,13 @@ repository.workspace = true
 name = "hc-inbox-server"
 path = "src/main.rs"
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
 [dependencies]
-hc-inbox-proto = { workspace = true, default-features = false }
+hc-inbox-proto.workspace = true
 anyhow.workspace = true
 async-stream.workspace = true
 axum = { workspace = true, features = ["macros"] }
@@ -40,6 +45,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 ulid.workspace = true
 url.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["ws"] }

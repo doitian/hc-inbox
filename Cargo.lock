@@ -731,12 +731,17 @@ name = "hc-bot"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "hc-inbox-proto",
+ "hc-inbox-server",
+ "hc-inbox-tui",
+ "ratatui",
  "serde",
  "serde_json",
  "shell-words",
  "tempfile",
+ "tokio",
  "toml",
 ]
 
@@ -787,6 +792,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "libc",
  "redb",
  "regex",
  "reqwest",

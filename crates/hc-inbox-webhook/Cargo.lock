@@ -653,6 +653,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "libc",
  "redb",
  "regex",
  "reqwest",
