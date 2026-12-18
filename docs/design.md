@@ -234,7 +234,8 @@ and its text as its body. Connecting times out after 30 seconds. Websocket feeds
 ## hc-inbox-webhook and its protocol
 
 The worker accepts `POST /hook/{channel}` and keeps each body in a SQLite-backed Durable Object until the server
-acknowledges it, then deletes it. Unacknowledged items expire after 14 days. Bodies over 512 KiB are refused.
+acknowledges it, then deletes it. Unacknowledged items expire after 14 days. Bodies over 512 KiB are refused,
+and bodies must be UTF-8 text: any other is refused, never stored or altered.
 
 Each channel has its own verification: a shared bearer token, or an HMAC-SHA256 signature over
 `timestamp + "." + body` with configurable header names,
@@ -259,9 +260,10 @@ timestamp_header = "X-Webhook-Timestamp"   # Unix seconds
 
 A hook answers 202 with the item's `id` once it is stored; 401 when verification fails, 404 for an
 unknown channel, 405 for a method other than POST, 413 over the limit (counted while reading, also
-without a `Content-Length`), and 500 when `CHANNELS` or the channel's secret is unset or invalid.
-All channels share one Durable Object, so one subscription and one sequence of acks cover them; the
-subscribe token is the `SUBSCRIBE_TOKEN` secret. A subscriber has at most 64 items, and 2 MiB of
+without a `Content-Length`), 415 for a verified body that isn't UTF-8, and 500 when `CHANNELS` or
+the channel's secret is unset or invalid. All channels share one Durable Object, so one
+subscription and one sequence of acks cover them; the subscribe token is the `SUBSCRIBE_TOKEN`
+secret. A subscriber has at most 64 items, and 2 MiB of
 bodies, sent and not yet acknowledged: the rest of a backlog follows in order as acks arrive, and
 new items wait behind it. An ack covers only what that subscriber was sent. The worker's tests run
 against `wrangler dev` (workerd, as Miniflare runs it), with an in-process server subscribed through

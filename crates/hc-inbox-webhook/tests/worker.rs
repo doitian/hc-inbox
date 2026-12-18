@@ -318,7 +318,7 @@ async fn hmac_channels_check_signature_and_clock_skew() {
 }
 
 #[tokio::test]
-async fn bodies_up_to_512_kib_are_kept_whole() {
+async fn utf8_bodies_up_to_512_kib_are_kept_whole() {
     let Some((url, _turn)) = worker().await else {
         return;
     };
@@ -343,13 +343,22 @@ async fn bodies_up_to_512_kib_are_kept_whole() {
     let escaped = vec![1u8; MAX_BODY];
     let (status, text) = post(&url, "ci", &headers, &escaped).await;
     assert_eq!(status, 202, "{text}");
-    let invalid = vec![0xffu8; MAX_BODY];
+    let invalid = [b"valid then ".as_slice(), &[0xff; 16]].concat();
     let (status, text) = post(&url, "ci", &headers, &invalid).await;
+    assert_eq!(status, 415, "{text}");
+    let (status, _) = post(&url, "ci", &[("Authorization", "Bearer wrong")], &invalid).await;
+    assert_eq!(status, 401);
+    let time = now();
+    let signature = sign(DEPLOY_KEY, &time.to_string(), &invalid);
+    assert_eq!(post_signed(&url, time, &signature, &invalid).await.0, 415);
+    assert_eq!(post_signed(&url, time, "bad", &invalid).await.0, 401);
+    let multibyte = "é✓🦀".repeat(1000);
+    let (status, text) = post(&url, "ci", &headers, multibyte.as_bytes()).await;
     assert_eq!(status, 202, "{text}");
 
     let frames = replayed(&url, 2).await;
     assert_eq!(frames[0]["message"], "\u{1}".repeat(MAX_BODY));
-    assert_eq!(frames[1]["message"], "\u{fffd}".repeat(MAX_BODY));
+    assert_eq!(frames[1]["message"], multibyte.as_str());
 }
 
 #[tokio::test]

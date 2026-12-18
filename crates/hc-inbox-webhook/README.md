@@ -5,7 +5,8 @@ receives webhooks for hc-inbox-server. It keeps each body in a SQLite-backed Dur
 server, subscribed over a hibernating WebSocket, acknowledges it. The server needs no public address.
 
 - `POST /hook/<channel>`: verified with the channel's bearer token or HMAC-SHA256 signature,
-  at most 512 KiB. Answers `202 {"id": "…"}` once stored.
+  at most 512 KiB, and UTF-8 text: any other body is refused, never stored or altered. Answers
+  `202 {"id": "…"}` once stored.
 - `GET /subscribe` with `Authorization: Bearer <SUBSCRIBE_TOKEN>`: the WebSocket the server's
   `websocket` feed connects to. It replays everything unacknowledged, in order, then sends new
   items as they arrive, with at most 64 items (and 2 MiB of bodies) awaiting acknowledgement at a
@@ -74,7 +75,7 @@ title = "/title"          # a JSON pointer into the body, if the senders have on
 ```
 
 Each webhook becomes a message with source `feed:webhooks`, its channel as a label and its body as
-the payload. Bodies are kept as text: bytes that aren't valid UTF-8 become U+FFFD.
+the payload.
 
 ## Sending a signed webhook
 
@@ -93,6 +94,7 @@ curl -X POST https://hc-inbox-webhook.<account>.workers.dev/hook/deploys \
 | 404    | No such channel                                              |
 | 405    | Not a POST                                                   |
 | 413    | Body over 512 KiB, with or without `Content-Length`          |
+| 415    | Body isn't UTF-8 text                                        |
 | 500    | The channel's secret or `CHANNELS` is unset or invalid; see `wrangler tail` |
 
 ## Developing

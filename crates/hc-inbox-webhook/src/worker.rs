@@ -81,6 +81,9 @@ async fn hook(mut req: Request, env: &Env, name: &str) -> Result<Response> {
     if !early && let Err(refusal) = verify(&body) {
         return Response::error(refusal.as_str(), 401);
     }
+    if std::str::from_utf8(&body).is_err() {
+        return Response::error("the body must be UTF-8 text", 415);
+    }
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_body(Some(Uint8Array::from(body.as_slice()).into()));
@@ -200,8 +203,8 @@ impl DurableObject for Inbox {
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         let path = req.path();
         if let Some(channel) = path.strip_prefix("/push/") {
-            let body = req.bytes().await?;
-            let id = self.push(channel, &body).await?;
+            let body = req.text().await?;
+            let id = self.push(channel, body).await?;
             return Ok(Response::from_json(&serde_json::json!({ "id": id }))?.with_status(202));
         }
         if path == "/subscribe" {
@@ -270,7 +273,7 @@ impl DurableObject for Inbox {
 }
 
 impl Inbox {
-    async fn push(&self, channel: &str, body: &[u8]) -> Result<String> {
+    async fn push(&self, channel: &str, body: String) -> Result<String> {
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|err| Error::RustError(err.to_string()))?;
         #[derive(Deserialize)]
@@ -282,7 +285,7 @@ impl Inbox {
             id: item_id(random),
             time: now_seconds(),
             channel: channel.to_string(),
-            body: String::from_utf8_lossy(body).into_owned(),
+            body,
         };
         let inserted: Inserted = self
             .state
