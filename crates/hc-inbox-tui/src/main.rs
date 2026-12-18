@@ -1,0 +1,53 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use hc_inbox_proto::Endpoint;
+use hc_inbox_tui::Options;
+
+const ENVIRONMENT: &str = "\
+Environment:
+  HC_INBOX_SOCKET  the server's Unix socket (default: $XDG_RUNTIME_DIR/hc-inbox/server.sock,
+                   or ~/Library/Caches/hc-inbox/server.sock on macOS)
+  HC_INBOX_URL     use the server's TCP listener instead, as http://host:port
+  HC_INBOX_TOKEN   the bearer token for HC_INBOX_URL
+  HC_TERMINAL_ID   this terminal in hc, left out of the forward list";
+
+/// Work through pending hc-inbox messages: answer, review, forward, finish.
+#[derive(Debug, Parser)]
+#[command(name = "hc-inbox-tui", version, about, after_help = ENVIRONMENT)]
+struct Cli {
+    /// Start with triage and done messages shown too
+    #[arg(long)]
+    all: bool,
+    /// The plannotator-tui that opens review requests
+    #[arg(long, value_name = "PATH", default_value = "plannotator-tui")]
+    plannotator: PathBuf,
+    /// The hc that lists terminals to forward to
+    #[arg(long, value_name = "PATH", default_value = "hc")]
+    hc: PathBuf,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let endpoint = match Endpoint::from_env() {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            eprintln!("hc-inbox-tui: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let options = Options {
+        endpoint,
+        plannotator: cli.plannotator,
+        hc: cli.hc,
+        show_all: cli.all,
+    };
+    match hc_inbox_tui::run(options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("hc-inbox-tui: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

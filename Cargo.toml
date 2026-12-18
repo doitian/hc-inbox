@@ -21,6 +21,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = { version = "1", features = ["serde"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 redb = "4.3.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

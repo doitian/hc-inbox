@@ -1,0 +1,423 @@
+use hc_inbox_proto::{Address, Message, ReviewRequest, Status};
+use jiff::tz::TimeZone;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+
+use crate::app::{App, Connection, Mode, Typing, current_question};
+
+const HELP: &[(&str, &str)] = &[
+    ("j/k ctrl-j/ctrl-k", "move"),
+    ("enter", "answer the current question"),
+    (
+        "r",
+        "open the review in plannotator-tui (again: stop waiting)",
+    ),
+    ("f", "forward to an hc agent or bot"),
+    ("d", "mark done"),
+    ("x", "dismiss"),
+    ("a", "show triage and done too"),
+    ("space/b", "scroll the message"),
+    ("q", "quit"),
+];
+
+/// Message text with its control characters escaped, so a payload can't move the cursor or
+/// recolor the terminal. Tabs become spaces.
+fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn lines(text: &str) -> impl Iterator<Item = Line<'static>> + '_ {
+    text.trim_end()
+        .split('\n')
+        .map(|line| Line::raw(clean(line.strip_suffix('\r').unwrap_or(line))))
+}
+
+fn address(address: &Address) -> String {
+    match &address.name {
+        Some(name) => clean(&format!("{address} ({name})")),
+        None => clean(&address.to_string()),
+    }
+}
+
+fn status_style(status: Status) -> Style {
+    match status {
+        Status::New => Style::new().fg(Color::Blue),
+        Status::Triage => Style::new().fg(Color::Magenta),
+        Status::Pending => Style::new().fg(Color::Yellow),
+        Status::Done => Style::new().fg(Color::DarkGray),
+    }
+}
+
+pub fn render(frame: &mut Frame, app: &App) {
+    let [main, footer] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+    let [list, detail] =
+        Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)]).areas(main);
+    render_list(frame, app, list);
+    render_detail(frame, app, detail);
+    render_footer(frame, app, footer);
+    match &app.mode {
+        Mode::Normal => {}
+        Mode::Help => render_help(frame),
+        mode => render_prompt(frame, mode),
+    }
+}
+
+fn render_list(frame: &mut Frame, app: &App, area: Rect) {
+    let visible = app.visible();
+    let title = if app.show_all {
+        format!(" All ({}) ", visible.len())
+    } else {
+        format!(" Pending ({}) ", visible.len())
+    };
+    let items: Vec<ListItem> = visible
+        .iter()
+        .map(|message| {
+            let mut spans = Vec::new();
+            if app.show_all {
+                spans.push(Span::styled(
+                    format!("{:<8}", message.status.as_str()),
+                    status_style(message.status),
+                ));
+            }
+            let open = message
+                .questions
+                .iter()
+                .filter(|q| !message.answers.iter().any(|a| a.question == q.id))
+                .count();
+            let mut marks = String::new();
+            if open > 0 {
+                marks.push_str(&format!("?{open} "));
+            }
+            if message.review.is_some() {
+                marks.push_str("R ");
+            }
+            if app.is_reviewing(&message.id) {
+                marks.push_str("… ");
+            }
+            spans.push(Span::styled(marks, Style::new().fg(Color::Cyan)));
+            spans.push(Span::raw(clean(&message.title)));
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let mut state = ListState::default().with_selected(app.selected_position());
+    let empty = items.is_empty();
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(list, area, &mut state);
+    if empty {
+        let inner = area.inner(ratatui::layout::Margin::new(2, 1));
+        let text = match &app.connection {
+            Connection::Connecting => "Connecting…",
+            Connection::Lost(_) => "Not connected",
+            Connection::Live => "Nothing pending",
+        };
+        frame.render_widget(
+            Paragraph::new(text).style(Style::new().fg(Color::DarkGray)),
+            inner,
+        );
+    }
+}
+
+fn detail_lines(message: &Message) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut out = vec![Line::styled(
+        clean(&message.title),
+        Style::new().add_modifier(Modifier::BOLD),
+    )];
+    let mut state = vec![Span::styled(
+        message.status.as_str(),
+        status_style(message.status),
+    )];
+    if let Some(resolution) = message.resolution {
+        let name = serde_json::to_value(resolution)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        state.push(Span::styled(format!(" ({name})"), dim));
+    }
+    let updated = message
+        .updated
+        .to_zoned_datetime(TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string();
+    state.push(Span::styled(
+        format!("  v{}  {updated}  {}", message.version, clean(&message.id)),
+        dim,
+    ));
+    out.push(Line::from(state));
+    let from = message
+        .sender
+        .as_ref()
+        .map(address)
+        .unwrap_or_else(|| "unknown".into());
+    out.push(Line::styled(
+        format!("from {from} via {}", clean(&message.source)),
+        dim,
+    ));
+    if !message.recipients.is_empty() {
+        let to: Vec<String> = message.recipients.iter().map(address).collect();
+        out.push(Line::styled(format!("to {}", to.join(", ")), dim));
+    }
+    if !message.labels.is_empty() {
+        let labels: Vec<String> = message.labels.iter().map(|l| clean(l)).collect();
+        out.push(Line::styled(format!("labels {}", labels.join(", ")), dim));
+    }
+    if let Some(review) = &message.review {
+        out.push(Line::styled(
+            format!("review: {}  (r opens it)", describe_review(review)),
+            Style::new().fg(Color::Cyan),
+        ));
+    }
+    if !message.body.trim().is_empty() {
+        out.push(Line::raw(""));
+        out.extend(lines(&message.body));
+    }
+    let current = current_question(message).map(|q| q.id.clone());
+    for question in &message.questions {
+        out.push(Line::raw(""));
+        let marker = if current.as_ref() == Some(&question.id) {
+            "▶ "
+        } else {
+            "  "
+        };
+        out.push(Line::styled(
+            format!(
+                "{marker}{}: {}",
+                clean(&question.id),
+                clean(&question.prompt)
+            ),
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+        if let Some(context) = &question.context {
+            out.extend(lines(context).map(|line| line.style(dim)));
+        }
+        for choice in &question.choices {
+            let recommended = question.recommended.as_ref() == Some(choice);
+            out.push(Line::raw(format!(
+                "    • {}{}",
+                clean(choice),
+                if recommended { "  (recommended)" } else { "" }
+            )));
+        }
+        if let Some(answer) = message.answers.iter().find(|a| a.question == question.id) {
+            let mut parts: Vec<String> = answer.selected.iter().map(|s| clean(s)).collect();
+            if let Some(other) = &answer.other {
+                parts.push(clean(other));
+            }
+            let mut text = format!("    answered: {}", parts.join(", "));
+            if let Some(note) = &answer.note {
+                text.push_str(&format!("  (note: {})", clean(note)));
+            }
+            out.push(Line::styled(text, Style::new().fg(Color::Green)));
+        }
+    }
+    out
+}
+
+fn describe_review(review: &ReviewRequest) -> String {
+    let to = |terminal: &Option<String>| match terminal {
+        Some(terminal) => format!(", feedback to {}", clean(terminal)),
+        None => String::new(),
+    };
+    match review {
+        ReviewRequest::File { path, terminal } => format!("file {}{}", clean(path), to(terminal)),
+        ReviewRequest::Diff {
+            repo,
+            base,
+            commit,
+            pr,
+            staged,
+            unstaged,
+            terminal,
+            ..
+        } => {
+            let scope = if let Some(base) = base {
+                format!("since {}", clean(base))
+            } else if let Some(commit) = commit {
+                format!("commit {}", clean(commit))
+            } else if let Some(pr) = pr {
+                format!("PR {pr}")
+            } else if *staged {
+                "staged".into()
+            } else if *unstaged {
+                "unstaged".into()
+            } else {
+                "uncommitted".into()
+            };
+            format!("diff of {} ({scope}){}", clean(repo), to(terminal))
+        }
+        ReviewRequest::Last { terminal, .. } => {
+            format!("last turn of {}", clean(terminal))
+        }
+    }
+}
+
+fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default().borders(Borders::ALL);
+    let Some(message) = app.selected() else {
+        frame.render_widget(block, area);
+        return;
+    };
+    let paragraph = Paragraph::new(detail_lines(message))
+        .block(block)
+        .wrap(Wrap { trim: false })
+        .scroll((app.detail_scroll, 0));
+    frame.render_widget(paragraph, area);
+}
+
+fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let (text, style) = match (&app.notice, &app.connection) {
+        (Some(notice), _) => (
+            clean(&notice.text),
+            if notice.error {
+                Style::new().fg(Color::Red)
+            } else {
+                Style::new().fg(Color::Green)
+            },
+        ),
+        (None, Connection::Lost(reason)) => (
+            format!("Not connected: {}; retrying", clean(reason)),
+            Style::new().fg(Color::Red),
+        ),
+        (None, _) => (
+            "enter answer  r review  f forward  d done  x dismiss  a all  ? help  q quit".into(),
+            Style::new().fg(Color::DarkGray),
+        ),
+    };
+    frame.render_widget(Paragraph::new(text).style(style), area);
+}
+
+fn popup(area: Rect, height: u16) -> Rect {
+    let width = area.width.saturating_sub(8).clamp(20, 90).min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + area.height.saturating_sub(height + 2),
+        width,
+        height,
+    }
+}
+
+fn render_help(frame: &mut Frame) {
+    let lines: Vec<Line> = HELP
+        .iter()
+        .map(|(key, what)| {
+            Line::from(vec![
+                Span::styled(format!("{key:>18}  "), Style::new().fg(Color::Cyan)),
+                Span::raw(*what),
+            ])
+        })
+        .collect();
+    let area = popup(frame.area(), lines.len() as u16 + 2);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Keys ")),
+        area,
+    );
+}
+
+fn render_prompt(frame: &mut Frame, mode: &Mode) {
+    let (title, lines, hint) = match mode {
+        Mode::Choose(choose) => {
+            let mut lines = Vec::new();
+            for (index, choice) in choose
+                .question
+                .choices
+                .iter()
+                .map(|c| clean(c))
+                .chain(["Other…".to_string()])
+                .enumerate()
+            {
+                let box_ = if !choose.question.multi || index == choose.other_index() {
+                    ""
+                } else if choose.picked[index] {
+                    "[x] "
+                } else {
+                    "[ ] "
+                };
+                let line = Line::raw(format!("{box_}{choice}"));
+                lines.push(if index == choose.cursor {
+                    line.style(Style::new().add_modifier(Modifier::REVERSED))
+                } else {
+                    line
+                });
+            }
+            let hint = if choose.question.multi {
+                "space pick  enter confirm  esc cancel"
+            } else {
+                "enter pick  esc cancel"
+            };
+            (clean(&choose.question.prompt), lines, hint)
+        }
+        Mode::Text { typing, text } => {
+            let (title, hint) = match typing {
+                Typing::Other(draft) => (clean(&draft.question.prompt), "enter send  esc cancel"),
+                Typing::Note(draft) => (
+                    format!("Note on {} (optional)", clean(&draft.selected.join(", "))),
+                    "enter send  esc cancel",
+                ),
+            };
+            (title, vec![Line::raw(format!("{}▏", clean(text)))], hint)
+        }
+        Mode::Forward(forward) => {
+            let mut lines = vec![Line::raw(format!("to: {}▏", clean(&forward.query)))];
+            match &forward.agents {
+                None => lines.push(Line::styled(
+                    "listing hc terminals…",
+                    Style::new().fg(Color::DarkGray),
+                )),
+                Some(Err(err)) => lines.push(Line::styled(clean(err), Style::new().fg(Color::Red))),
+                Some(Ok(_)) => {
+                    for (index, agent) in forward.matches().into_iter().take(8).enumerate() {
+                        let mut text = clean(&agent.address);
+                        for part in [&agent.name, &agent.agent, &agent.place]
+                            .into_iter()
+                            .flatten()
+                        {
+                            text.push_str("  ");
+                            text.push_str(&clean(part));
+                        }
+                        let line = Line::raw(text);
+                        lines.push(if index == forward.cursor {
+                            line.style(Style::new().add_modifier(Modifier::REVERSED))
+                        } else {
+                            line
+                        });
+                    }
+                }
+            }
+            (
+                "Forward".to_string(),
+                lines,
+                "type to filter or bot:name, hc:t12  ctrl-j/ctrl-k move  enter forward  esc cancel",
+            )
+        }
+        Mode::Normal | Mode::Help => return,
+    };
+    let height = lines.len() as u16 + 3;
+    let area = popup(frame.area(), height);
+    frame.render_widget(Clear, area);
+    let mut body = lines;
+    body.push(Line::styled(hint, Style::new().fg(Color::DarkGray)));
+    frame.render_widget(
+        Paragraph::new(body).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" {title} ")),
+        ),
+        area,
+    );
+}
