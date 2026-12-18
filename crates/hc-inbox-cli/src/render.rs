@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::io::{self, Write};
 
 use hc_inbox_proto::{Address, HistoryEntry, HistoryEvent, Message, ReviewRequest};
@@ -21,6 +22,36 @@ fn address(address: &Address) -> String {
     }
 }
 
+/// Escapes the control characters in `text`, line breaks included, so text from a message
+/// can't move the cursor, recolor or rewrite the terminal. Tabs stay.
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && c != '\t' {
+            escaped.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+/// Writes one line of output, escaped: every line goes through here.
+fn put(out: &mut impl Write, line: impl Display) -> io::Result<()> {
+    writeln!(out, "{}", escape(&line.to_string()))
+}
+
+/// Writes text that may span lines, one escaped output line per line of it.
+fn put_lines(out: &mut impl Write, indent: &str, text: &str) -> io::Result<()> {
+    for line in text.trim_end().split('\n') {
+        put(
+            out,
+            format_args!("{indent}{}", line.strip_suffix('\r').unwrap_or(line)),
+        )?;
+    }
+    Ok(())
+}
+
 fn json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("API types always serialize")
 }
@@ -28,19 +59,31 @@ fn json<T: serde::Serialize>(value: &T) -> String {
 /// One line per message: id, status, last update, source and title.
 pub fn list(out: &mut impl Write, messages: &[Message]) -> io::Result<()> {
     if messages.is_empty() {
-        return writeln!(out, "No messages.");
+        return put(out, "No messages.");
     }
-    let id_width = messages.iter().map(|m| m.id.len()).max().unwrap_or(0);
-    let source_width = messages.iter().map(|m| m.source.len()).max().unwrap_or(0);
-    for message in messages {
-        writeln!(
+    let rows: Vec<_> = messages
+        .iter()
+        .map(|message| (escape(&message.id), escape(&message.source), message))
+        .collect();
+    let id_width = rows
+        .iter()
+        .map(|row| row.0.chars().count())
+        .max()
+        .unwrap_or(0);
+    let source_width = rows
+        .iter()
+        .map(|row| row.1.chars().count())
+        .max()
+        .unwrap_or(0);
+    for (id, source, message) in rows {
+        put(
             out,
-            "{:id_width$}  {:7}  {}  {:source_width$}  {}",
-            message.id,
-            message.status.as_str(),
-            when(message.updated),
-            message.source,
-            message.title,
+            format_args!(
+                "{id:id_width$}  {:7}  {}  {source:source_width$}  {}",
+                message.status.as_str(),
+                when(message.updated),
+                message.title,
+            ),
         )?;
     }
     Ok(())
@@ -48,12 +91,9 @@ pub fn list(out: &mut impl Write, messages: &[Message]) -> io::Result<()> {
 
 /// A short line for a message a command just changed.
 pub fn changed(out: &mut impl Write, message: &Message) -> io::Result<()> {
-    writeln!(
+    put(
         out,
-        "{} v{} {}",
-        message.id,
-        message.version,
-        status(message)
+        format_args!("{} v{} {}", message.id, message.version, status(message)),
     )
 }
 
@@ -69,50 +109,56 @@ fn status(message: &Message) -> String {
 }
 
 pub fn show(out: &mut impl Write, message: &Message) -> io::Result<()> {
-    writeln!(
+    put(
         out,
-        "{}  v{}  {}",
-        message.id,
-        message.version,
-        status(message)
+        format_args!("{}  v{}  {}", message.id, message.version, status(message)),
     )?;
-    writeln!(out, "Title:      {}", message.title)?;
-    writeln!(out, "Source:     {}", message.source)?;
+    put(out, format_args!("Title:      {}", message.title))?;
+    put(out, format_args!("Source:     {}", message.source))?;
     if let Some(sender) = &message.sender {
-        writeln!(out, "From:       {}", address(sender))?;
+        put(out, format_args!("From:       {}", address(sender)))?;
     }
     if !message.recipients.is_empty() {
-        writeln!(out, "To:         {}", addresses(&message.recipients))?;
+        put(
+            out,
+            format_args!("To:         {}", addresses(&message.recipients)),
+        )?;
     }
     if !message.labels.is_empty() {
-        writeln!(out, "Labels:     {}", message.labels.join(", "))?;
+        put(
+            out,
+            format_args!("Labels:     {}", message.labels.join(", ")),
+        )?;
     }
     if let Some(review) = &message.review {
-        writeln!(out, "Review:     {}", review_line(review))?;
+        put(out, format_args!("Review:     {}", review_line(review)))?;
     }
-    writeln!(
+    put(
         out,
-        "Created:    {}   Updated: {}",
-        when(message.created),
-        when(message.updated)
+        format_args!(
+            "Created:    {}   Updated: {}",
+            when(message.created),
+            when(message.updated)
+        ),
     )?;
 
     if !message.body.is_empty() {
-        writeln!(out)?;
-        writeln!(out, "{}", message.body.trim_end())?;
+        put(out, "")?;
+        put_lines(out, "", &message.body)?;
     }
 
     if !message.questions.is_empty() {
-        writeln!(out)?;
-        writeln!(out, "Questions:")?;
+        put(out, "")?;
+        put(out, "Questions:")?;
     }
     for question in &message.questions {
         let multi = if question.multi { " (several)" } else { "" };
-        writeln!(out, "  {}: {}{multi}", question.id, question.prompt)?;
+        put(
+            out,
+            format_args!("  {}: {}{multi}", question.id, question.prompt),
+        )?;
         if let Some(context) = &question.context {
-            for line in context.lines() {
-                writeln!(out, "      {line}")?;
-            }
+            put_lines(out, "      ", context)?;
         }
         for choice in &question.choices {
             let mark = if question.recommended.as_ref() == Some(choice) {
@@ -120,7 +166,7 @@ pub fn show(out: &mut impl Write, message: &Message) -> io::Result<()> {
             } else {
                 ""
             };
-            writeln!(out, "    - {choice}{mark}")?;
+            put(out, format_args!("    - {choice}{mark}"))?;
         }
         let answer = message
             .answers
@@ -130,29 +176,22 @@ pub fn show(out: &mut impl Write, message: &Message) -> io::Result<()> {
             let mut parts = answer.selected.clone();
             parts.extend(answer.other.iter().map(|other| format!("other: {other}")));
             parts.extend(answer.note.iter().map(|note| format!("note: {note}")));
-            writeln!(out, "    answered: {}", parts.join("; "))?;
+            put(out, format_args!("    answered: {}", parts.join("; ")))?;
         }
     }
 
     if let Some(payload) = &message.payload {
-        writeln!(out)?;
-        writeln!(out, "Payload:")?;
-        let pretty = payload
-            .to_value()
-            .ok()
-            .and_then(|value| serde_json::to_string_pretty(&value).ok())
-            .unwrap_or_else(|| payload.get().to_string());
-        for line in pretty.lines() {
-            writeln!(out, "  {line}")?;
-        }
+        put(out, "")?;
+        put(out, "Payload:")?;
+        put_lines(out, "  ", payload.get())?;
     }
 
     if !message.history.is_empty() {
-        writeln!(out)?;
-        writeln!(out, "History:")?;
+        put(out, "")?;
+        put(out, "History:")?;
     }
     for entry in &message.history {
-        writeln!(out, "  {}", history_line(entry))?;
+        put(out, format_args!("  {}", history_line(entry)))?;
     }
     Ok(())
 }
@@ -271,6 +310,67 @@ mod tests {
         );
         assert!(
             text.contains("updated   {\"set_status\":\"pending\"}\n"),
+            "{text}"
+        );
+    }
+
+    const HOSTILE: &str = "a\u{1b}[2J\rb\u{9b}c\u{7f}";
+    const ESCAPED: &str = "a\\u{1b}[2J\\u{d}b\\u{9b}c\\u{7f}";
+
+    fn hostile() -> Message {
+        serde_json::from_value(json!({
+            "id": "msg_x", "version": 1, "status": "pending", "source": HOSTILE,
+            "title": format!("{HOSTILE}\nInjected: line"),
+            "body": format!("one {HOSTILE}\r\ntwo\n"),
+            "labels": [HOSTILE],
+            "questions": [{ "id": "q1", "prompt": HOSTILE, "context": HOSTILE, "choices": [HOSTILE] }],
+            "answers": [{ "question": "q1", "selected": [HOSTILE], "note": HOSTILE }],
+            "payload": { "s": HOSTILE },
+            "history": [{ "at": "2026-01-02T03:04:05Z", "version": 1, "event": "replied",
+                          "reply": { "in_reply_to": "msg_x", "from": { "kind": "user" },
+                                     "text": HOSTILE, "reply_to": "x" } }],
+            "created": "2026-01-02T03:04:05Z", "updated": "2026-01-02T03:04:05Z"
+        }))
+        .unwrap()
+    }
+
+    fn assert_inert(text: &str) {
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert!(text.contains(ESCAPED), "{text}");
+    }
+
+    #[test]
+    fn list_and_show_escape_control_characters() {
+        let message = hostile();
+        let mut out = Vec::new();
+        list(&mut out, std::slice::from_ref(&message)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_inert(&text);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("\\u{a}Injected: line"), "{text}");
+
+        let mut out = Vec::new();
+        show(&mut out, &message).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_inert(&text);
+        assert!(text.contains(&format!("\none {ESCAPED}\ntwo\n")), "{text}");
+        assert!(!text.contains("\nInjected"), "{text}");
+    }
+
+    #[test]
+    fn show_keeps_every_digit_of_the_payload() {
+        let mut message = hostile();
+        message.payload = Some(
+            hc_inbox_proto::Payload::from_json("{\n  \"n\": 18446744073709551617.50\n}").unwrap(),
+        );
+        let mut out = Vec::new();
+        show(&mut out, &message).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("Payload:\n  {\n    \"n\": 18446744073709551617.50\n  }\n"),
             "{text}"
         );
     }

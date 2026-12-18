@@ -337,3 +337,25 @@ fn skill_works_without_a_server() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("cannot connect"), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_output_escapes_control_characters_and_json_keeps_them() {
+    let server = TestServer::start().await;
+    let title = "Deploy\u{1b}[2J failed";
+    let id = server
+        .ok(&["publish", "--title", title, "--body", "a\u{9b}b\nc"])
+        .await
+        .trim()
+        .to_string();
+
+    for args in [vec!["list"], vec!["show", id.as_str()]] {
+        let text = server.ok(&args).await;
+        assert!(!text.contains(['\u{1b}', '\u{9b}']), "{args:?}: {text:?}");
+        assert!(text.contains("Deploy\\u{1b}[2J failed"), "{args:?}: {text}");
+    }
+    assert!(server.ok(&["show", &id]).await.contains("a\\u{9b}b\nc\n"));
+
+    let raw = server.message(&["show", &id, "--json"]).await;
+    assert_eq!(raw.title, title);
+    assert_eq!(raw.body, "a\u{9b}b\nc");
+}
