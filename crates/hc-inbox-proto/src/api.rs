@@ -1,8 +1,8 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::model::{Address, Answer, HistoryEntry, Message, Question, ReviewRequest, Status};
+use crate::model::{
+    Address, Answer, HistoryEntry, Message, Payload, Question, ReviewRequest, Status,
+};
 use crate::ops::Op;
+use serde::{Deserialize, Serialize};
 
 /// `POST /v1/messages`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -18,7 +18,7 @@ pub struct PublishRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipients: Vec<Address>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<Value>,
+    pub payload: Option<Payload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

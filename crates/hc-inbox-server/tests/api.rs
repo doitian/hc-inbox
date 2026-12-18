@@ -1,6 +1,6 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hc_inbox_proto::client::{EventStream, blocking};
 use hc_inbox_proto::{
@@ -31,7 +31,8 @@ impl TestServer {
 
     async fn start_in(dir: tempfile::TempDir) -> Self {
         let config = config(&dir);
-        let server = Server::bind(&config).await.unwrap();
+        let mut server = Server::bind(&config).await.unwrap();
+        server.set_shutdown_grace(Duration::from_millis(300));
         let socket = server.socket_path().to_path_buf();
         let tcp = server.tcp_addr().unwrap().to_string();
         let (stop, stopped) = oneshot::channel();
@@ -435,6 +436,105 @@ async fn tcp_without_a_token_does_not_start() {
     let err = Server::bind(&config).await.err().unwrap();
     assert!(err.to_string().contains("no token"), "{err}");
     assert!(!dir.path().join("s.sock").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn payload_numbers_are_kept_exactly() {
+    let server = TestServer::start().await;
+    let body = r#"{"title":"big","payload":{"n":18446744073709551617}}"#;
+    let response = raw_unix(
+        &server.socket,
+        &format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+    assert!(
+        response.contains(r#""payload":{"n":18446744073709551617}"#),
+        "{response}"
+    );
+
+    let id = server.unix().list(&ListQuery::default()).await.unwrap()[0]
+        .id
+        .clone();
+    let response = raw_unix(
+        &server.socket,
+        &format!("GET /v1/messages/{id} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(
+        response.contains(r#""payload":{"n":18446744073709551617}"#),
+        "{response}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_server_on_the_same_socket_with_another_database_fails() {
+    let server = TestServer::start().await;
+    let other = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
+    let config = Config {
+        socket: Some(server.socket.clone()),
+        ..config(&other)
+    };
+    let err = Server::bind(&config).await.err().unwrap();
+    assert!(err.to_string().contains("another server owns"), "{err:#}");
+
+    let id = server
+        .unix()
+        .publish(&titled("still here"))
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(server.unix().get(&id).await.unwrap().title, "still here");
+    let socket = server.socket.clone();
+    server.stop().await;
+    assert!(!socket.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscriber_that_stops_reading_does_not_block_shutdown() {
+    let server = TestServer::start().await;
+    let client = server.unix();
+    let body = "x".repeat(64 * 1024);
+    for n in 0..64 {
+        client
+            .publish(&PublishRequest {
+                body: body.clone(),
+                ..titled(&format!("m{n}"))
+            })
+            .await
+            .unwrap();
+    }
+    let mut stalled = tokio::net::UnixStream::connect(&server.socket)
+        .await
+        .unwrap();
+    stalled
+        .write_all(b"GET /v1/events?after=0 HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let mut first = [0u8; 1024];
+    let n = timeout(Duration::from_secs(5), stalled.read(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first[..n]).starts_with("HTTP/1.1 200"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let started = Instant::now();
+    let dir = server.stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+    drop(stalled);
+
+    let server = TestServer::start_in(dir).await;
+    assert_eq!(server.unix().health().await.unwrap().last_seq, 64);
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

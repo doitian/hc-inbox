@@ -4,6 +4,7 @@ use std::str::FromStr;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::ops::Op;
 
@@ -91,6 +92,37 @@ impl FromStr for AddressKind {
                 "unknown address kind {s:?}, expected hc, bot, http or user"
             )),
         }
+    }
+}
+
+/// Raw JSON kept as its exact text, so the payload stays untouched: numbers too large for
+/// `u64` or `f64` keep every digit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Payload(Box<RawValue>);
+
+impl Payload {
+    pub fn from_json(text: impl Into<String>) -> Result<Self, serde_json::Error> {
+        RawValue::from_string(text.into()).map(Self)
+    }
+
+    /// Only as exact as `value`, which may already have rounded large numbers.
+    pub fn from_value(value: &Value) -> Self {
+        Self(serde_json::value::to_raw_value(value).expect("a JSON value always serializes"))
+    }
+
+    pub fn get(&self) -> &str {
+        self.0.get()
+    }
+
+    pub fn to_value(&self) -> Result<Value, serde_json::Error> {
+        serde_json::from_str(self.get())
+    }
+}
+
+impl PartialEq for Payload {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
     }
 }
 
@@ -347,7 +379,7 @@ pub struct Message {
     pub body: String,
     /// The raw feed event, untouched.
     #[serde(default)]
-    pub payload: Option<Value>,
+    pub payload: Option<Payload>,
     #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default)]

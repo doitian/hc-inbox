@@ -348,6 +348,8 @@ dependencies = [
  "clap",
  "futures-util",
  "hc-inbox-proto",
+ "hyper",
+ "hyper-util",
  "jiff",
  "redb",
  "serde",

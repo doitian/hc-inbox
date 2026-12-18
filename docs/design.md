@@ -70,7 +70,9 @@ Lists (most recently updated first, `limit` 100 by default) and events carry mes
 
 Each event is `{"seq": n, "change": <history entry>, "message": …}`; the SSE `id` is `seq` and the SSE `event` is the
 change's name (`created`, `updated`, …). `after=0` replays everything, a missing `after` (and no `Last-Event-ID`)
-sends only new events; `Last-Event-ID` takes precedence over `after`, since a reconnecting client resends both. The stream reads from the `events` table, so a reconnect with the last `seq` misses nothing.
+sends only new events; `Last-Event-ID` takes precedence over `after`, since a reconnecting client resends both. On
+shutdown the streams end, and connections still open after a few seconds (a client that stopped reading) are closed.
+`payload` is kept as the exact JSON text it arrived as, so large numbers keep every digit. The stream reads from the `events` table, so a reconnect with the last `seq` misses nothing.
 
 ## Message model
 
@@ -293,6 +295,11 @@ has neither.
 ## Security
 
 - The Unix socket is 0600; TCP requires a token and binds to loopback unless told otherwise.
+- The database file is 0600 and the folders the server creates for it and the socket are 0700: the file holds every
+  message in the clear, and redb's lock stops a second database open, not a read of the bytes.
+- A server holds an exclusive lock on `<socket>.lock` from startup until it has removed its socket, so two servers
+  can't share a socket path even with different databases. A leftover socket is replaced only when connecting to it is
+  refused.
 - Feed and webhook payloads are untrusted. Bots get them as data in a fenced block, and SOUL.md templates say so.
 - Text typed into a terminal with `hc send` is escaped (as JSON, plus DEL, C1 controls and `<`), so payloads can't inject
   control sequences or close an hc tag.

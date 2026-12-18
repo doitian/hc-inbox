@@ -5,31 +5,43 @@ pub mod config;
 mod http;
 pub mod store;
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use axum::Router;
+use axum::serve::Listener;
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 pub use config::Config;
 pub use store::Store;
 
-/// A server with its database open and its listeners bound.
+/// How long shutdown waits for open connections before closing them.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// A server with its database open, its socket path locked and its listeners bound.
 pub struct Server {
     store: Arc<Store>,
     socket_path: PathBuf,
+    socket_lock: File,
     unix: UnixListener,
     tcp: Option<(TcpListener, Arc<str>)>,
+    shutdown_grace: Duration,
 }
 
 impl Server {
-    /// Opens the database before touching the socket: the database's lock proves no other
-    /// server uses it, so a socket file left behind can be replaced.
     pub async fn bind(config: &Config) -> Result<Self> {
         let token = match config.listen {
             Some(_) => Some(config.token()?.ok_or_else(|| {
@@ -42,7 +54,7 @@ impl Server {
         let store = tokio::task::spawn_blocking(move || Store::open(&db_path)).await??;
 
         let socket_path = config.socket_path()?;
-        let unix = bind_unix(&socket_path).await?;
+        let (unix, socket_lock) = bind_unix(&socket_path).await?;
 
         let tcp = match (config.listen, token) {
             (Some(addr), Some(token)) => {
@@ -57,8 +69,10 @@ impl Server {
         Ok(Self {
             store: Arc::new(store),
             socket_path,
+            socket_lock,
             unix,
             tcp,
+            shutdown_grace: SHUTDOWN_GRACE,
         })
     }
 
@@ -72,8 +86,13 @@ impl Server {
             .and_then(|(listener, _)| listener.local_addr().ok())
     }
 
-    /// Serves until `shutdown` completes, then ends the event streams, lets requests finish
-    /// and removes the socket.
+    pub fn set_shutdown_grace(&mut self, grace: Duration) {
+        self.shutdown_grace = grace;
+    }
+
+    /// Serves until `shutdown` completes. Then it stops accepting, ends the event streams,
+    /// gives open connections the shutdown grace to finish, closes the rest, and removes the
+    /// socket before releasing its lock.
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
         let (stop, stopped) = watch::channel(false);
         let app = http::router(http::AppState {
@@ -85,38 +104,145 @@ impl Server {
             stop.send_replace(true);
         });
 
-        let unix =
-            axum::serve(self.unix, app.clone()).with_graceful_shutdown(stopping(stopped.clone()));
+        let grace = self.shutdown_grace;
         let tcp = async {
-            match self.tcp {
-                Some((listener, token)) => {
-                    axum::serve(listener, http::require_token(app, token))
-                        .with_graceful_shutdown(stopping(stopped))
-                        .await
-                }
-                None => Ok(()),
+            if let Some((listener, token)) = self.tcp {
+                serve(
+                    listener,
+                    http::require_token(app.clone(), token),
+                    stopped.clone(),
+                    grace,
+                )
+                .await;
             }
         };
-        let served = tokio::try_join!(async { unix.await }, tcp);
+        tokio::join!(serve(self.unix, app.clone(), stopped.clone(), grace), tcp);
+
         let _ = std::fs::remove_file(&self.socket_path);
-        served.context("serve")?;
+        drop(self.socket_lock);
         Ok(())
     }
+}
+
+/// Serves connections until `stopped` turns true, then drains them for at most `grace` and
+/// aborts whatever is left, so a client that stops reading can't hold up shutdown.
+async fn serve<L: Listener>(
+    mut listener: L,
+    app: Router,
+    stopped: watch::Receiver<bool>,
+    grace: Duration,
+) {
+    let graceful = GracefulShutdown::new();
+    let mut connections = JoinSet::new();
+    let stop = stopping(stopped);
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            (io, _) = listener.accept() => {
+                let connection = http1::Builder::new()
+                    .serve_connection(TokioIo::new(io), TowerToHyperService::new(app.clone()));
+                let connection = graceful.watch(connection);
+                connections.spawn(async move {
+                    if let Err(err) = connection.await {
+                        tracing::debug!("connection: {err}");
+                    }
+                });
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            _ = &mut stop => break,
+        }
+    }
+    drop(listener);
+    if tokio::time::timeout(grace, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("closing connections still open after {grace:?}");
+    }
+    connections.shutdown().await;
 }
 
 async fn stopping(mut stopped: watch::Receiver<bool>) {
     let _ = stopped.wait_for(|stop| *stop).await;
 }
 
-/// Binds the socket in a private scratch folder, makes it 0600 and only then moves it to
-/// `path`, so it is never reachable with wider permissions. Creates a missing parent as 0700.
-async fn bind_unix(path: &Path) -> Result<UnixListener> {
-    static SCRATCH: AtomicU64 = AtomicU64::new(0);
-
+/// Locks `<socket>.lock` for the server's lifetime, so only one server owns the socket path
+/// whatever database it uses. With the lock held, a socket file that refuses connections is
+/// stale and is replaced. The new socket is bound in a fresh private folder, made 0600 and
+/// only then moved into place, so it is never reachable with wider permissions.
+async fn bind_unix(path: &Path) -> Result<(UnixListener, File)> {
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
+    create_private_dir(dir)?;
+
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            bail!("another server owns {}", path.display())
+        }
+        Err(TryLockError::Error(err)) => {
+            return Err(err).with_context(|| format!("lock {}", lock_path.display()));
+        }
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_socket() => {
+            bail!("{} exists and is not a socket", path.display());
+        }
+        Ok(_) => match UnixStream::connect(path).await {
+            Ok(_) => bail!("another server is listening on {}", path.display()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                ) =>
+            {
+                match std::fs::remove_file(path) {
+                    Err(err) if err.kind() != ErrorKind::NotFound => {
+                        return Err(err)
+                            .with_context(|| format!("remove stale {}", path.display()));
+                    }
+                    _ => {}
+                }
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("cannot tell whether {} is in use", path.display()));
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
+    }
+
+    let scratch = tempfile::Builder::new()
+        .prefix(".s")
+        .rand_bytes(6)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(dir)
+        .with_context(|| format!("create a scratch folder in {}", dir.display()))?;
+    let temporary = scratch.path().join("s");
+    let listener = UnixListener::bind(&temporary)
+        .and_then(|listener| {
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::rename(&temporary, path)?;
+            Ok(listener)
+        })
+        .with_context(|| format!("listen on {}", path.display()))?;
+    Ok((listener, lock))
+}
+
+/// Creates the missing folders of `dir` as 0700; existing ones keep their mode.
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -124,33 +250,5 @@ async fn bind_unix(path: &Path) -> Result<UnixListener> {
             .create(dir)
             .with_context(|| format!("create {}", dir.display()))?;
     }
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        if !metadata.file_type().is_socket() {
-            bail!("{} exists and is not a socket", path.display());
-        }
-        if UnixStream::connect(path).await.is_ok() {
-            bail!("another server is listening on {}", path.display());
-        }
-        std::fs::remove_file(path).with_context(|| format!("remove stale {}", path.display()))?;
-    }
-
-    let scratch = dir.join(format!(
-        ".s{}-{}",
-        std::process::id(),
-        SCRATCH.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&scratch)
-        .with_context(|| format!("create {}", scratch.display()))?;
-    let bound = (|| -> Result<UnixListener> {
-        let temporary = scratch.join("s");
-        let listener = UnixListener::bind(&temporary)?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&temporary, path)?;
-        Ok(listener)
-    })();
-    let _ = std::fs::remove_dir_all(&scratch);
-    bound.with_context(|| format!("listen on {}", path.display()))
+    Ok(())
 }

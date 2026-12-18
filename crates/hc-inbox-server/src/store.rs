@@ -1,4 +1,6 @@
+use std::fs::{OpenOptions, Permissions};
 use std::ops::Bound;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::Context as _;
@@ -7,15 +9,18 @@ use hc_inbox_proto::{
     PublishRequest, Reply, ReplyRequest, Resolution, Status,
 };
 use jiff::Timestamp;
-use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
+use redb::backends::FileBackend;
+use redb::{
+    Builder, Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction,
+};
 use tokio::sync::watch;
 use ulid::Ulid;
 
 const SCHEMA_VERSION: u64 = 1;
 
 const MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("messages");
-/// (status, updated in ms, id), so a status lists in update order without loading messages.
-const BY_STATUS: TableDefinition<(&str, u64, &str), ()> = TableDefinition::new("by_status");
+/// (status, updated in ns, id), so a status lists in update order without loading messages.
+const BY_STATUS: TableDefinition<(&str, i128, &str), ()> = TableDefinition::new("by_status");
 const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("events");
 /// Publish idempotency key → message id.
 const IDEMPOTENCY: TableDefinition<&str, &str> = TableDefinition::new("idempotency");
@@ -68,19 +73,36 @@ pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 pub struct Store {
     db: Database,
     last_seq: watch::Sender<u64>,
+    now: fn() -> Timestamp,
 }
 
 impl Store {
-    /// Fails while another process holds the database.
+    /// Fails while another process holds the database. The file is owner-only (0600) and
+    /// missing folders are created 0700, since it holds every message in the clear.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            crate::create_private_dir(dir)?;
         }
-        let db = Database::create(path).with_context(|| format!("open {}", path.display()))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("open {}", path.display()))?;
+        file.set_permissions(Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod {}", path.display()))?;
+        let db = FileBackend::new(file)
+            .and_then(|backend| Builder::new().create_with_backend(backend))
+            .with_context(|| format!("open {}", path.display()))?;
         let last_seq = init(&db).with_context(|| format!("initialize {}", path.display()))?;
         Ok(Self {
             db,
             last_seq: watch::Sender::new(last_seq),
+            now: Timestamp::now,
         })
     }
 
@@ -106,7 +128,7 @@ impl Store {
             return Err(StoreError::Invalid("the idempotency key is empty".into()));
         }
 
-        let now = Timestamp::now();
+        let now = (self.now)();
         let mut message = Message {
             id: format!("msg_{}", Ulid::generate()),
             version: 1,
@@ -231,10 +253,10 @@ impl Store {
 
         let txn = self.db.begin_read()?;
         let index = txn.open_table(BY_STATUS)?;
-        let mut keys: Vec<(u64, String)> = Vec::new();
+        let mut keys: Vec<(i128, String)> = Vec::new();
         match query.status {
             Some(status) => {
-                let range = (status.as_str(), 0, "")..(status.as_str(), u64::MAX, "");
+                let range = (status.as_str(), i128::MIN, "")..(status.as_str(), i128::MAX, "");
                 for entry in index.range(range)? {
                     let (key, _) = entry?;
                     let (_, updated, id) = key.value();
@@ -331,7 +353,7 @@ impl Store {
             return Ok(current);
         };
         next.version += 1;
-        next.updated = Timestamp::now().max(current.updated);
+        next.updated = (self.now)().max(current.updated);
         let entry = HistoryEntry {
             at: next.updated,
             version: next.version,
@@ -411,10 +433,10 @@ fn last_key(events: &Table<u64, &[u8]>) -> Result<u64> {
     Ok(events.last()?.map(|(key, _)| key.value()).unwrap_or(0))
 }
 
-fn index_key(message: &Message) -> (&str, u64, &str) {
+fn index_key(message: &Message) -> (&str, i128, &str) {
     (
         message.status.as_str(),
-        message.updated.as_millisecond().max(0) as u64,
+        message.updated.as_nanosecond(),
         message.id.as_str(),
     )
 }
@@ -431,6 +453,8 @@ fn read_message(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
+
     use super::*;
     use hc_inbox_proto::{AddressKind, Answer, Question};
 
@@ -448,6 +472,73 @@ mod tests {
             })
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn a_fresh_database_and_its_folders_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let path = state.join("hc-inbox/inbox.redb");
+        let _store = Store::open(&path).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&state), 0o700);
+        assert_eq!(mode(&state.join("hc-inbox")), 0o700);
+    }
+
+    #[test]
+    fn payload_numbers_survive_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.redb");
+        let raw = r#"{"big":18446744073709551617,"exact":0.10000000000000000000001}"#;
+        let request: PublishRequest =
+            serde_json::from_str(&format!(r#"{{"title":"t","payload":{raw}}}"#)).unwrap();
+        let id = {
+            let store = Store::open(&path).unwrap();
+            store.publish(request).unwrap().0.id
+        };
+        let store = Store::open(&path).unwrap();
+        let message = store.get(&id).unwrap();
+        assert_eq!(message.payload.unwrap().get(), raw);
+    }
+
+    #[test]
+    fn list_orders_by_full_update_time_within_a_millisecond() {
+        static NOW: AtomicI64 = AtomicI64::new(0);
+        fn clock() -> Timestamp {
+            Timestamp::from_nanosecond(NOW.load(AtomicOrdering::SeqCst).into()).unwrap()
+        }
+        let (_dir, mut store) = store();
+        store.now = clock;
+        let base: i64 = 1_800_000_000_000_000_000;
+        NOW.store(base, AtomicOrdering::SeqCst);
+        let mut ids = [publish(&store, "a").id, publish(&store, "b").id];
+        ids.sort();
+        let [lower, higher] = ids;
+
+        NOW.store(base + 200_000, AtomicOrdering::SeqCst);
+        store
+            .patch(&higher, 1, vec![Op::AddLabel("x".into())])
+            .unwrap();
+        NOW.store(base + 400_000, AtomicOrdering::SeqCst);
+        store
+            .patch(&lower, 1, vec![Op::AddLabel("x".into())])
+            .unwrap();
+
+        let first = store
+            .list(&ListQuery {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(first[0].id, lower);
+        let pending = store
+            .list(&ListQuery {
+                status: Some(Status::New),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pending[0].id, lower);
     }
 
     #[test]

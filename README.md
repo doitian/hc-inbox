@@ -32,7 +32,8 @@ The Unix socket is `$XDG_RUNTIME_DIR/hc-inbox/server.sock`, or `~/Library/Caches
 `XDG_RUNTIME_DIR` is unset, with mode 0600 and no token. TCP is off unless `listen` is set, and then every request needs
 `Authorization: Bearer <token>`. The token comes from a file or the environment, never from the config itself.
 
-Only one server can open a database: redb locks the file, so clients always go through the API.
+Only one server can open a database: redb locks the file, so clients always go through the API. The database is
+0600, and a server also locks `<socket>.lock`, so two servers can't share a socket path.
 
 ## API
 

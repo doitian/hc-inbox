@@ -241,7 +241,10 @@ async fn events(
     let store = state.store.clone();
 
     let stream = async_stream::stream! {
-        loop {
+        'stream: loop {
+            if *shutdown.borrow() {
+                break;
+            }
             let reader = store.clone();
             let after = last;
             let batch = match tokio::task::spawn_blocking(move || reader.events_after(after, EVENT_BATCH)).await {
@@ -257,6 +260,9 @@ async fn events(
             };
             let caught_up = batch.len() < EVENT_BATCH;
             for event in batch {
+                if *shutdown.borrow() {
+                    break 'stream;
+                }
                 last = event.seq;
                 yield Ok(to_sse(&event));
             }
