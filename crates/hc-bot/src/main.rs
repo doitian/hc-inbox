@@ -64,7 +64,7 @@ enum Cmd {
     /// Deliver a message, starting the bot first if it isn't running.
     Send {
         name: String,
-        /// The message, or `-` to read it from stdin. It is typed as `[hc-inbox] ` and one line of JSON: JSON stays
+        /// The message, or `-` to read it from stdin. It is typed as `\[hc-inbox] ` and one line of JSON: JSON stays
         /// JSON, other text becomes a JSON string.
         #[arg(allow_hyphen_values = true)]
         text: String,

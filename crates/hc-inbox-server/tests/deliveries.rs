@@ -12,6 +12,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
+use hc_inbox_proto::terminal::INBOX_PREFIX;
 use hc_inbox_proto::{
     Address, AddressKind, AnswerRequest, Client, Endpoint, HistoryEvent, Message, PublishRequest,
     Reply, ReplyRequest, Status,
@@ -274,7 +275,7 @@ async fn a_forwarded_message_and_the_replies_reach_the_bot_and_the_sender() {
     let calls = inbox.wait_for_calls("hc", 1).await;
     assert_eq!(calls[0].args[..4], ["send", "--json", "--", "t12"]);
     let line = calls[0].args[4]
-        .strip_prefix("[hc-inbox] ")
+        .strip_prefix(INBOX_PREFIX)
         .expect("the inbox prefix");
     let reply: Reply = serde_json::from_str(line).unwrap();
     assert_eq!(reply.text.as_deref(), Some("Rolled back"));
@@ -321,7 +322,7 @@ async fn failures_are_retried_with_backoff_then_given_up() {
         .calls("hc")
         .iter()
         .map(|call| {
-            let line = call.args[4].strip_prefix("[hc-inbox] ").unwrap();
+            let line = call.args[4].strip_prefix(INBOX_PREFIX).unwrap();
             serde_json::from_str::<Message>(line).unwrap().title
         })
         .collect();
@@ -491,7 +492,7 @@ async fn a_forwarding_patch_delivers_to_the_added_recipient() {
         .unwrap();
     let calls = inbox.wait_for_calls("hc", 1).await;
     assert_eq!(calls[0].args[..4], ["send", "--json", "--", "t7"]);
-    let line = calls[0].args[4].strip_prefix("[hc-inbox] ").unwrap();
+    let line = calls[0].args[4].strip_prefix(INBOX_PREFIX).unwrap();
     let sent: Message = serde_json::from_str(line).unwrap();
     assert_eq!(sent.id, message.id);
     assert_eq!(sent.version, forwarded.version);
@@ -537,7 +538,7 @@ async fn a_long_message_is_typed_without_its_payload() {
         .await
         .unwrap();
     let calls = inbox.wait_for_calls("hc", 1).await;
-    let line = calls[0].args[4].strip_prefix("[hc-inbox] ").unwrap();
+    let line = calls[0].args[4].strip_prefix(INBOX_PREFIX).unwrap();
     assert!(line.len() < 20 * 1024, "{} bytes typed", line.len());
     let typed: serde_json::Value = serde_json::from_str(line).unwrap();
     assert_eq!(typed["id"], message.id.as_str());

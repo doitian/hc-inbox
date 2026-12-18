@@ -586,7 +586,10 @@ async fn a_bot_triages_a_forwarded_message_and_the_answer_comes_back() {
     );
 
     let hc_log = std::fs::read_to_string(dir.join("hc.log")).unwrap();
-    let line = hc_log.trim().strip_prefix("[hc-inbox] ").unwrap();
+    let line = hc_log
+        .trim()
+        .strip_prefix(hc_inbox_proto::terminal::INBOX_PREFIX)
+        .unwrap();
     let reply: Value = serde_json::from_str(line).unwrap();
     assert_eq!(reply["from"]["address"], "triage");
     assert_eq!(reply["text"], "Rolled back.");

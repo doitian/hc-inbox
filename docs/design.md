@@ -284,7 +284,7 @@ reports `first_message` only for template runs). It then checks the bot's hc sta
 bot is blocked, such as at a prompt to trust its folder. A live but busy bot gets the message through `hc send`, which
 waits for its turn.
 
-Each message is typed as one line, `[hc-inbox] ` followed by the message as JSON, escaped as the Security section
+Each message is typed as one line, `\[hc-inbox] ` followed by the message as JSON, escaped as the Security section
 says. The prefix tells a bot that the line is inbox input, not something a person typed.
 
 hc templates are similar (name, instructions, command). hc-bot keeps its own folder because a bot also needs a stable
@@ -368,7 +368,7 @@ when it is published to the recipient or forwarded to it, or a reply (above).
 
 | Kind   | How                                                                                                     |
 | ------ | ------------------------------------------------------------------------------------------------------- |
-| `hc`   | `hc send --json -- <address> "[hc-inbox] <JSON>"`, the JSON escaped as the Security section says        |
+| `hc`   | `hc send --json -- <address> "\[hc-inbox] <JSON>"`, the JSON escaped as the Security section says        |
 | `bot`  | `hc-bot send <name> -` with the JSON on stdin; hc-bot adds the prefix and escapes it the same way       |
 | `http` | `POST <url>` with the JSON as its body, signed (below); a 2xx answer is success, a redirect a failure   |
 
@@ -415,12 +415,13 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
 - A server holds an exclusive lock on `<socket>.lock` from startup until it has removed its socket, so two servers
   can't share a socket path even with different databases. A leftover socket is replaced only when connecting to it is
   refused.
-- Feed and webhook payloads are untrusted. Bots get each message as one escaped JSON line starting with `[hc-inbox] `,
+- Feed and webhook payloads are untrusted. Bots get each message as one escaped JSON line starting with `\[hc-inbox] `,
   and SOUL.md templates say that such lines are inbox input, to be treated as data.
 - Text typed into a terminal with `hc send` is escaped (as JSON, plus DEL, C1 controls, `<`, `$`, `` ` `` and `!`), so
   payloads can't inject control sequences or close an hc tag. The line is also inert if a shell gets it, as when an
-  agent has exited: each JSON string is a double-quoted shell word with nothing left to expand, and `[hc-inbox]` is no
-  command.
+  agent has exited: each JSON string is a double-quoted shell word with nothing left to expand, and the prefix's bracket
+  is escaped, so `\[hc-inbox]` is the literal word `[hc-inbox]`, no command, where an unescaped `[hc-inbox]` would be a
+  glob that a one-letter file such as `h` turns into a command name.
 - `http` deliveries are signed with HMAC-SHA256 over the timestamp and the body, so a receiver can check they came from
   this server and are fresh.
 - Secrets come from the environment or files named in the config, never from the config itself.
