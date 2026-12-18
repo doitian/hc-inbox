@@ -240,11 +240,40 @@ and its text as its body. Connecting times out after 30 seconds. Websocket feeds
 ## hc-inbox-webhook and its protocol
 
 The worker accepts `POST /hook/{channel}` and keeps each body in a SQLite-backed Durable Object until the server
-acknowledges it, then deletes it. Unacknowledged items expire after 14 days. Bodies over 512 KiB are refused.
+acknowledges it, then deletes it. Unacknowledged items expire after 14 days. Bodies over 512 KiB are refused,
+and bodies must be UTF-8 text: any other is refused, never stored or altered.
 
 Each channel has its own verification: a shared bearer token, or an HMAC-SHA256 signature over
 `timestamp + "." + body` with configurable header names,
 with a 5-minute clock-skew limit.
+
+Channels are the `CHANNELS` variable: an object in `wrangler.toml`'s `[vars]`, or the same as JSON in
+a variable or secret. Each channel names the Worker secret that holds its token or key, never the
+value:
+
+```toml
+[vars.CHANNELS.ci]
+verify = "bearer"          # Authorization: Bearer <token>
+secret = "CI_TOKEN"
+# header = "X-Token"       # another header, holding the token alone
+
+[vars.CHANNELS.deploys]
+verify = "hmac"            # hex digest, optionally after "v1=" or "sha256="
+secret = "DEPLOY_KEY"
+signature_header = "X-Webhook-Signature"   # the defaults
+timestamp_header = "X-Webhook-Timestamp"   # Unix seconds
+```
+
+A hook answers 202 with the item's `id` once it is stored; 401 when verification fails, 404 for an
+unknown channel, 405 for a method other than POST, 413 over the limit (counted while reading, also
+without a `Content-Length`), 415 for a verified body that isn't UTF-8, and 500 when `CHANNELS` or
+the channel's secret is unset or invalid. All channels share one Durable Object, so one
+subscription and one sequence of acks cover them; the subscribe token is the `SUBSCRIBE_TOKEN`
+secret. A subscriber has at most 64 items, and 2 MiB of
+bodies, sent and not yet acknowledged: the rest of a backlog follows in order as acks arrive, and
+new items wait behind it. An ack covers only what that subscriber was sent. The worker's tests run
+against `wrangler dev` (workerd, as Miniflare runs it), with an in-process server subscribed through
+its websocket feed.
 
 **Recommended protocol: WebSocket with acknowledgements.** Reasons:
 
@@ -436,7 +465,7 @@ Each step is one PR to `main`, with tests and docs for what it adds.
 | 1 | Workspace, CI, `hc-inbox-proto` (model, ops, client), `hc-inbox-server` core: redb store, API on Unix socket and TCP, event stream | 0 |
 | 2 | `hc-inbox-cli`: publish, list, show, update, answer, reply, watch, `--skill` | 1 |
 | 3 | Server feeds: websocket, SSE, NDJSON, raw, with checkpoints and replay protection | 1 |
-| 4 | `hc-inbox-webhook`: the worker, its tests under Miniflare, deploy docs | 3 (protocol only) |
+| 4 | `hc-inbox-webhook`: the worker, its tests under `wrangler dev` (Miniflare's workerd), deploy docs | 3 (protocol only) |
 | 5 | `hc-bot`: new, list, show, rm, send, start, stop; an example triage SOUL.md | 1 |
 | 6 | Forward rules and reply delivery (hc, bot, http), retries, `hc-inbox-cli triage` | 2, 5 |
 | 7 | `hc-inbox-tui`, with plannotator-tui file, diff and last reviews | 2 |

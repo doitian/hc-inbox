@@ -7,13 +7,14 @@ wait in a terminal inbox until they are answered. Each answer goes back to whoev
 
 Work in progress: see [the design overview](docs/design.md) and its steps. What exists so far:
 
-| Crate             | What it is                                                                                                    |
-| ----------------- | ------------------------------------------------------------------------------------------------------------- |
-| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking)                            |
-| `hc-inbox-server` | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, feeds, forward rules and deliveries |
-| `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill                                       |
-| `hc-bot`          | Creates bots and sends them messages, starting them in hc                                                     |
-| `hc-inbox-tui`    | The terminal inbox: answer, review, forward and finish pending messages                                       |
+| Crate              | What it is                                                                                                    |
+| ------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `hc-inbox-proto`   | The message model, `PATCH` operations, API types and a client (async and blocking)                            |
+| `hc-inbox-server`  | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, feeds, forward rules and deliveries |
+| `hc-inbox-cli`     | A scriptable client for people and agents, with an embedded agent skill                                       |
+| `hc-bot`           | Creates bots and sends them messages, starting them in hc                                                     |
+| `hc-inbox-tui`     | The terminal inbox: answer, review, forward and finish pending messages                                       |
+| `hc-inbox-webhook` | A Cloudflare Worker that queues webhooks until the server's feed acknowledges them                            |
 
 ## Running the server
 
@@ -58,6 +59,10 @@ cursor_field = "seq"              # resumes with ?after=<seq>
 
 Feeds resume from a checkpoint after a reconnect or a restart, drop items they have already saved, and reconnect with
 exponential backoff up to a minute. See [Feeds](docs/design.md#feeds) for every key.
+
+To receive webhooks without exposing the server, deploy
+[hc-inbox-webhook](crates/hc-inbox-webhook/README.md) to Cloudflare and subscribe to it with a
+`websocket` feed.
 
 ### Forward rules and deliveries
 
@@ -204,7 +209,9 @@ when they aren't on `PATH`.
 ## Development
 
 ```sh
-mise run check    # cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo test
+mise run check          # cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo test
+mise run webhook:check  # the worker's clippy for wasm32
+mise run webhook:e2e    # the worker's tests under wrangler dev, with the server's feed
 ```
 
 Commit and PR conventions are in [AGENTS.md](AGENTS.md).
