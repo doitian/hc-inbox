@@ -169,7 +169,10 @@ fn calls(log: &Path) -> Vec<Call> {
     let Ok(text) = std::fs::read_to_string(log) else {
         return Vec::new();
     };
-    text.lines()
+    // A fake program writes its line in several pieces, so a line without its newline is still being written.
+    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+    complete
+        .lines()
         .map(|line| {
             let mut parts: Vec<String> = line.split('\u{1f}').map(str::to_owned).collect();
             let stdin = parts.pop().unwrap_or_default();

@@ -261,6 +261,10 @@ Without `--soul` or `--from-template`, `new` writes a starting `SOUL.md` to edit
 `SOUL.md` and the message as its first prompt, and warns if the new bot stops at a prompt of its own, such as whether
 to trust its folder. Otherwise it types the message with `hc send`.
 
+Bots show up in Herdr as tabs of one space, through the labels `herdr.space=hc-bots` and `herdr.tab=…` on their
+terminals, without taking the focus. `hc-bot start` brings an already running bot into that space. Closing a bot's tab
+ends the bot; the next message starts it again.
+
 Every message is typed as one line, `\[hc-inbox] ` and then JSON: JSON input stays JSON, other text becomes a JSON
 string, and `<`, `$`, `` ` ``, `!`, DEL and C1 controls are escaped too, so a message can't send control sequences,
 forge an hc tag, or run anything if a shell gets the line instead of the agent.

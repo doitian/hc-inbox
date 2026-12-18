@@ -25,7 +25,8 @@ const BLOCKED_CHECK_SECS: u64 = 10;
     about = "Create hc-inbox bots and send them messages, starting them in herdr-core (hc)",
     after_help = "Bots live in ~/.config/hc-inbox/bots/<name>/: SOUL.md, sent as the bot's first prompt, and bot.toml.\n\
                   A folder there that lacks either file is not a bot.\n\
-                  A bot runs in an hc terminal labeled hc-bot=<name>. Set HC_INBOX_HC when hc is not on PATH."
+                  A bot runs in an hc terminal labeled hc-bot=<name>, shown in Herdr's hc-bots space.\n\
+                  Set HC_INBOX_HC when hc is not on PATH."
 )]
 struct Args {
     /// Print JSON.
@@ -317,11 +318,17 @@ fn describe(terminal: &Listed) -> String {
 fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     let config = bot.config()?;
     if let Some((address, terminal)) = running(hc, bot)? {
-        if let Some(typed) = typed {
-            if let Some(left) = terminal.booting(BOOT_SECS, now_ms()) {
-                hc.wait(&address, left);
+        match typed {
+            Some(typed) => {
+                if let Some(left) = terminal.booting(BOOT_SECS, now_ms()) {
+                    hc.wait(&address, left);
+                }
+                hc.send(&address, typed)?;
             }
-            hc.send(&address, typed)?;
+            // A send leaves a running bot where it is. A start shows one that isn't in Herdr, such as a bot started
+            // before hc-bot showed bots there.
+            None if !terminal.in_herdr() => hc.show(&address, &hc::tab_id(&bot.name, now_ms()))?,
+            None => {}
         }
         return Ok((address, false));
     }
@@ -347,6 +354,7 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
         bot: &bot.name,
         cwd: &cwd,
         argv,
+        tab: hc::tab_id(&bot.name, now_ms()),
     })?;
     warn_if_blocked(hc, bot, &started.address);
     Ok((started.address, true))
@@ -372,12 +380,16 @@ fn warn_if_blocked(hc: &Hc, bot: &Bot, address: &str) {
     }
 }
 
-/// A terminal left with only a shell loses the label, so the bot starts afresh.
+/// A terminal left with only a shell loses the label, so the bot starts afresh in a new tab. The shell keeps running,
+/// since someone may be using it. One in the bots space is marked stale, so `stop` and `rm` can still close its tab.
 fn running(hc: &Hc, bot: &Bot) -> Result<Option<(String, Terminal)>> {
     for listed in hc.find(&bot.name)? {
         let terminal = hc.get(&listed.address)?;
         if terminal.is_bare_shell() {
-            hc.unlabel(&listed.address)?;
+            match terminal.in_bots_space() {
+                true => hc.mark_stale(&listed.address, &bot.name)?,
+                false => hc.unlabel(&listed.address)?,
+            }
             continue;
         }
         return Ok(Some((listed.address, terminal)));
@@ -393,7 +405,11 @@ fn now_ms() -> u64 {
 
 fn stop(hc: &Hc, bot: &Bot) -> Result<Vec<String>> {
     let mut stopped = Vec::new();
-    for terminal in hc.find(&bot.name)? {
+    for terminal in hc
+        .find(&bot.name)?
+        .into_iter()
+        .chain(hc.find_stale(&bot.name)?)
+    {
         hc.kill(&terminal.address)?;
         stopped.push(terminal.address);
     }
