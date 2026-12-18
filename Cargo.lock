@@ -552,6 +552,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "hc-inbox-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hc-inbox-proto",
+ "hc-inbox-server",
+ "jiff",
+ "serde",
+ "serde_json",
+ "shell-words",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "hc-inbox-proto"
 version = "0.1.0"
 dependencies = [
@@ -1579,6 +1595,12 @@ checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
 ]
+
+[[package]]
+name = "shell-words"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shlex"

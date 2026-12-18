@@ -11,6 +11,7 @@ Work in progress: see [the design overview](docs/design.md) and its steps. What 
 | ----------------- | ----------------------------------------------------------------------------------- |
 | `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking)  |
 | `hc-inbox-server` | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, and feeds |
+| `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill             |
 
 ## Running the server
 
@@ -81,6 +82,32 @@ field.
 `hc_inbox_proto::Client` (async, tokio) and `hc_inbox_proto::client::blocking::Client` talk to the server.
 `Client::from_env()` connects to `$HC_INBOX_URL` (`http://host:port`, with `$HC_INBOX_TOKEN`) when it is set, else to
 `$HC_INBOX_SOCKET`, else to the default socket.
+
+## Command line
+
+```sh
+cargo install --path crates/hc-inbox-cli
+id=$(hc-inbox-cli publish --to user --status pending --title "Roll back?" \
+  --question "Roll back the deploy?" --choice "Roll back" --choice "Wait")
+hc-inbox-cli list --status pending
+hc-inbox-cli show $id
+hc-inbox-cli update $id --add-label ci --status triage
+hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done
+hc-inbox-cli reply $id --text "Rolling back at 5pm."
+hc-inbox-cli watch --status pending        # one JSON event per line
+```
+
+Every command takes `--json`, and `hc-inbox-cli <command> --help` lists its flags. Flags that describe a question
+(`--choice`, `--recommended`, `--multi`, `--context`) or an answer (`--choice`, `--other`, `--note`) apply to the
+`--question` before them. `update` turns each flag into one `PATCH` operation, in the order given, and sends the
+message's current version; if the message changes in between, it says what changed and retries once.
+
+Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from` overrides it. `--review-file`,
+`--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
+attach a plannotator-tui review request.
+
+`hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
+triage and reply. Install it as a skill, or point an agent at the command.
 
 ## Development
 

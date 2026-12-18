@@ -233,7 +233,7 @@ pub enum ReviewRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal: Option<String>,
     },
-    /// Takes exactly one of `base`, `commit`, `pr`, `staged` and `unstaged`.
+    /// Takes exactly one of `base`, `commit`, `pr`, `staged`, `unstaged` and `uncommitted`.
     Diff {
         repo: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,6 +246,9 @@ pub enum ReviewRequest {
         staged: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unstaged: bool,
+        /// Every change not yet committed: what plannotator-tui reviews when given no scope.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        uncommitted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal: Option<String>,
     },
@@ -269,6 +272,7 @@ impl ReviewRequest {
                 pr,
                 staged,
                 unstaged,
+                uncommitted,
                 ..
             } => {
                 if repo.is_empty() {
@@ -280,10 +284,11 @@ impl ReviewRequest {
                     pr.is_some(),
                     *staged,
                     *unstaged,
+                    *uncommitted,
                 ];
                 if scopes.into_iter().filter(|set| *set).count() != 1 {
                     return Err(
-                        "a diff review takes exactly one of base, commit, pr, staged and unstaged"
+                        "a diff review takes exactly one of base, commit, pr, staged, unstaged and uncommitted"
                             .into(),
                     );
                 }
@@ -504,6 +509,18 @@ mod tests {
         let none: ReviewRequest =
             serde_json::from_value(serde_json::json!({ "kind": "diff", "repo": "/r" })).unwrap();
         assert!(none.validate().is_err());
+        let uncommitted: ReviewRequest = serde_json::from_value(serde_json::json!({
+            "kind": "diff", "repo": "/r", "uncommitted": true
+        }))
+        .unwrap();
+        uncommitted.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&review).unwrap(),
+            serde_json::json!({
+                "kind": "diff", "repo": "/path/to/repo", "base": "main", "terminal": "t12"
+            }),
+            "a request without uncommitted is stored as before"
+        );
     }
 
     #[test]
