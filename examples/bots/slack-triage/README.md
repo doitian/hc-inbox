@@ -3,7 +3,8 @@
 An example hc-bot that triages Slack messages sent to you. For each one it either dismisses it (status `done`,
 resolution `dismissed`) or escalates it to your inbox with two or three drafted replies and `Ignore`. When you answer in
 the inbox (pick a draft, optionally with a note, or type your own reply), it posts that reply in the Slack thread, as
-you, and marks the message done.
+you, and marks the message done. When it can't post, it leaves a pending notice in your inbox with the reply to post
+by hand. Messages you forward to it from the inbox (`f`) are triaged the same way.
 
 | File        | What it is                                                                   |
 | ----------- | ---------------------------------------------------------------------------- |
