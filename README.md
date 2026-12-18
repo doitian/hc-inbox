@@ -13,6 +13,7 @@ Work in progress: see [the design overview](docs/design.md) and its steps. What 
 | `hc-inbox-server` | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, and feeds |
 | `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill             |
 | `hc-bot`          | Creates bots and sends them messages, starting them in hc                           |
+| `hc-inbox-tui`    | The terminal inbox: answer, review, forward and finish pending messages             |
 
 ## Running the server
 
@@ -105,7 +106,7 @@ message's current version; if the message changes in between, it says what chang
 
 Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from` overrides it. `--review-file`,
 `--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
-attach a plannotator-tui review request.
+attach a plannotator-tui review request; the last two need `$HC_TERMINAL_ID`, whose agent gets the feedback.
 
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
 triage and reply. Install it as a skill, or point an agent at the command.
@@ -145,6 +146,32 @@ command read them from a file instead. Commands take `--json`. Set `HC_INBOX_HC`
 `PATH`.
 
 [`crates/hc-bot/examples/triage/SOUL.md`](crates/hc-bot/examples/triage/SOUL.md) is an example triage bot.
+
+## Terminal inbox
+
+```sh
+cargo install --path crates/hc-inbox-tui
+hc-inbox-tui [--all]
+```
+
+The list on the left shows the pending messages (`a` adds triage and done); the right shows the selected one. It
+follows the server's event stream, so changes made elsewhere appear at once.
+
+| Key                         | Does                                                                     |
+| --------------------------- | ------------------------------------------------------------------------ |
+| `j`/`k`, `ctrl-j`/`ctrl-k`  | Move (`ctrl-j`/`ctrl-k` also move in prompts, where `j`/`k` are typed)   |
+| `enter`                     | Answer the first open question: a choice and an optional note, or text   |
+| `r`                         | Open the review request in plannotator-tui (again: stop waiting for it)  |
+| `f`                         | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
+| `d` / `x`                   | Mark done / dismiss                                                      |
+| `space` / `b`               | Scroll the message                                                       |
+| `?` / `q`                   | Keys / quit                                                              |
+
+Answering the last open question finishes the message. Reviews run `plannotator-tui hc open|review|last`; see
+[Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for what happens to the message after
+each kind. A review of a message body, or of a file request without a `terminal`, opens on the inbox's own hc
+terminal, so run `hc-inbox-tui` inside hc for those. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries
+when they aren't on `PATH`.
 
 ## Development
 

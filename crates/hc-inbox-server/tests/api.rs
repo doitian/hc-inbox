@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use hc_inbox_proto::client::{EventStream, blocking};
 use hc_inbox_proto::{
     Address, AddressKind, Answer, AnswerRequest, Client, Endpoint, Event, ListQuery, Op,
-    PatchRequest, PublishRequest, Question, ReplyRequest, Resolution, Status,
+    PatchRequest, PublishRequest, Question, ReplyRequest, Resolution, ReviewRequest, Status,
 };
 use hc_inbox_server::{Config, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -233,6 +233,63 @@ async fn patch_checks_the_version_and_applies_all_or_nothing() {
         .await
         .unwrap();
     assert_eq!(dismissed.resolution, Some(Resolution::Dismissed));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_and_last_reviews_without_a_terminal_are_rejected() {
+    let server = TestServer::start().await;
+    let message = server.unix().publish(&titled("review")).await.unwrap();
+    let send = |method: &str, path: &str, body: String| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    for review in [
+        r#"{"kind":"diff","repo":"/work/app","base":"main"}"#,
+        r#"{"kind":"last"}"#,
+    ] {
+        let publish = send(
+            "POST",
+            "/v1/messages",
+            format!(r#"{{"title":"review","review":{review}}}"#),
+        );
+        let response = raw_unix(&server.socket, &publish).await;
+        assert!(response.starts_with("HTTP/1.1 422"), "{review}: {response}");
+        assert!(
+            response.contains("needs a terminal"),
+            "{review}: {response}"
+        );
+
+        let patch = send(
+            "PATCH",
+            &format!("/v1/messages/{}", message.id),
+            format!(r#"{{"if_version":1,"ops":[{{"set_review":{review}}}]}}"#),
+        );
+        let response = raw_unix(&server.socket, &patch).await;
+        assert!(response.starts_with("HTTP/1.1 422"), "{review}: {response}");
+        assert!(
+            response.contains("needs a terminal"),
+            "{review}: {response}"
+        );
+    }
+    let accepted = server
+        .unix()
+        .patch(
+            &message.id,
+            &PatchRequest {
+                if_version: 1,
+                ops: vec![Op::SetReview(Some(ReviewRequest::Last {
+                    terminal: "t12".into(),
+                    session: None,
+                }))],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(accepted.review.is_some());
 
     server.stop().await;
 }
