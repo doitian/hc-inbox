@@ -225,8 +225,8 @@ pub struct ReviewFlags {
     /// Ask for a review of this file or folder in plannotator-tui
     #[arg(long, value_name = "PATH", conflicts_with_all = ["review_diff", "review_last"])]
     pub review_file: Option<PathBuf>,
-    /// Ask for a review of a diff of the repository in the current folder, delivered to
-    /// $HC_TERMINAL_ID: the uncommitted changes, or the scope given after it
+    /// Ask for a review of a diff of the repository $HC_TERMINAL_ID works in, delivered to
+    /// it: the uncommitted changes, or the scope given after it
     #[arg(long, conflicts_with = "review_last")]
     pub review_diff: bool,
     /// The diff since this ref

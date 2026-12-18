@@ -299,6 +299,9 @@ impl App {
     fn review_event(&mut self, event: ReviewEvent) -> Option<Effect> {
         match event {
             ReviewEvent::Opened { id, waits, notice } => {
+                if !self.reviews.contains_key(&id) {
+                    return None;
+                }
                 let notice = notice.map(|n| format!(" ({n})")).unwrap_or_default();
                 if waits {
                     self.say(format!(

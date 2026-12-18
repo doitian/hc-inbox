@@ -106,7 +106,7 @@ message's current version; if the message changes in between, it says what chang
 
 Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from` overrides it. `--review-file`,
 `--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
-attach a plannotator-tui review request.
+attach a plannotator-tui review request; the last two need `$HC_TERMINAL_ID`, whose agent gets the feedback.
 
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
 triage and reply. Install it as a skill, or point an agent at the command.
@@ -169,7 +169,7 @@ follows the server's event stream, so changes made elsewhere appear at once.
 
 Answering the last open question finishes the message. Reviews run `plannotator-tui hc open|review|last`; see
 [Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for what happens to the message after
-each kind. `--plannotator` and `--hc` name the binaries when they aren't on `PATH`.
+each kind. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries when they aren't on `PATH`.
 
 ## Development
 

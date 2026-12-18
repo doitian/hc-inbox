@@ -173,7 +173,7 @@ program in that terminal, so without one there is nothing to review. `diff`'s `r
 may leave `terminal` out. The TUI passes it as
 `--terminal`, so plannotator-tui delivers the feedback straight to that agent, and the server only records that the
 review happened and marks the message done. Without a `terminal`, the result (approval and annotations) becomes the
-answer: approved → done with the annotations as a note; changes requested → a reply to the recipients with the
+answer: approved → done, with the annotations sent first as a reply; changes requested → a reply to the recipients with the
 annotations, and the message stays pending until they publish a new version.
 
 An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md`,

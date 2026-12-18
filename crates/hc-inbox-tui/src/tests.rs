@@ -465,6 +465,22 @@ fn a_file_review_decision_becomes_the_answer() {
 }
 
 #[test]
+fn a_launch_the_user_stopped_waiting_for_changes_nothing() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "rr");
+    let effect = app.update(Update::Review(ReviewEvent::Opened {
+        id: "m1".into(),
+        waits: false,
+        notice: None,
+    }));
+    assert!(effect.is_none());
+    assert_eq!(
+        app.notice.as_ref().unwrap().text,
+        "Stopped waiting for the review"
+    );
+}
+
+#[test]
 fn a_decision_after_the_user_stopped_waiting_is_ignored() {
     let mut app = app_with(vec![rollback()]);
     press(&mut app, "rr");
