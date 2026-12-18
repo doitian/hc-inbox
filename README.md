@@ -12,6 +12,7 @@ Work in progress: see [the design overview](docs/design.md) and its steps. What 
 | `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking) |
 | `hc-inbox-server` | The daemon: a redb store and the HTTP API on a Unix socket and optional TCP        |
 | `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill            |
+| `hc-inbox-tui`    | The terminal inbox: answer, review, forward and finish pending messages            |
 
 ## Running the server
 
@@ -84,6 +85,30 @@ attach a plannotator-tui review request.
 
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
 triage and reply. Install it as a skill, or point an agent at the command.
+
+## Terminal inbox
+
+```sh
+cargo install --path crates/hc-inbox-tui
+hc-inbox-tui [--all]
+```
+
+The list on the left shows the pending messages (`a` adds triage and done); the right shows the selected one. It
+follows the server's event stream, so changes made elsewhere appear at once.
+
+| Key                         | Does                                                                     |
+| --------------------------- | ------------------------------------------------------------------------ |
+| `j`/`k`, `ctrl-j`/`ctrl-k`  | Move (`ctrl-j`/`ctrl-k` also move in prompts, where `j`/`k` are typed)   |
+| `enter`                     | Answer the first open question: a choice and an optional note, or text   |
+| `r`                         | Open the review request in plannotator-tui (again: stop waiting for it)  |
+| `f`                         | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
+| `d` / `x`                   | Mark done / dismiss                                                      |
+| `space` / `b`               | Scroll the message                                                       |
+| `?` / `q`                   | Keys / quit                                                              |
+
+Answering the last open question finishes the message. Reviews run `plannotator-tui hc open|review|last`; see
+[Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for what happens to the message after
+each kind. `--plannotator` and `--hc` name the binaries when they aren't on `PATH`.
 
 ## Development
 

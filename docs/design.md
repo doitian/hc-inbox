@@ -176,9 +176,14 @@ An agent attaches a request when it publishes: `hc-inbox-cli publish --review-fi
 `repo` and `terminal` from the agent's own folder and `$HC_TERMINAL_ID`. A bare `--review-diff` asks for the
 `uncommitted` scope, what plannotator-tui reviews when given none. A long body with no request opens as a `file` review of the body.
 
-Still to confirm in step 7: what `hc review --gate` and `hc last` return to the program that started them (the usage
-text shows `--result-file` only for `open`). If they return nothing, the TUI marks the message done when
-plannotator-tui exits and relies on the direct delivery.
+What the launchers return (checked on plannotator-tui 0.24): `hc open`, `hc review` and `hc last` start the review in
+a terminal of its own (`hc run --bg --rm`), show it, and exit 0 with nothing on stdout as soon as it is on screen,
+before the review ends. Only `hc open --gate --result-file` reports a decision: the review writes
+`{"decision": "approved" | "annotated" | "dismissed", "feedback": …}` to the file when it ends, and nothing when it
+fails. So the TUI waits for that file after a file review (`r` again stops waiting), and marks a diff or last review
+done as soon as its launcher succeeds, relying on the direct delivery. `hc review` takes no folder: it reviews the
+repository the `terminal`'s foreground program is in, so the request's `repo` only matters as the launcher's working
+folder.
 
 ## Feeds
 
