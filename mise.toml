@@ -4,6 +4,16 @@ git-cliff = "2.14.2"
 [tasks.default]
 run = "cargo build"
 
+[tasks.install]
+description = "Install the workspace binaries into ~/.cargo/bin and restart the service when it is running"
+run = [
+  "cargo install --locked --force --path crates/hc-inbox-server",
+  "cargo install --locked --force --path crates/hc-inbox-cli",
+  "cargo install --locked --force --path crates/hc-inbox-tui",
+  "cargo install --locked --force --path crates/hc-bot",
+  "if hc-inbox-server service status >/dev/null 2>&1; then hc-inbox-server service stop && hc-inbox-server service start; fi",
+]
+
 [tasks.test]
 run = "cargo test --no-fail-fast --{% for f in usage.filters | default(value=[]) %} {{ f }}{% endfor %}"
 usage = 'arg "[filters]" var=#true'

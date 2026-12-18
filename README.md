@@ -305,6 +305,7 @@ when they aren't on `PATH`.
 ## Development
 
 ```sh
+mise run install        # install the binaries from this checkout into ~/.cargo/bin, restarting the running service
 mise run check          # cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo test
 mise run server         # the server in the foreground
 mise run webhook:check  # the worker's clippy for wasm32
