@@ -5,24 +5,79 @@ An inbox for people and coding agents running in herdr-core (`hc`).
 Webhooks, agents and scripts post messages to a local server. Bots triage them, and the messages that need a person
 wait in a terminal inbox until they are answered. Each answer goes back to whoever is waiting on it.
 
-Work in progress: see [the design overview](docs/design.md) and its steps. What exists so far:
-
 | Crate              | What it is                                                                                                    |
 | ------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `hc-inbox-proto`   | The message model, `PATCH` operations, API types and a client (async and blocking)                            |
 | `hc-inbox-server`  | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, feeds, forward rules and deliveries |
 | `hc-inbox-cli`     | A scriptable client for people and agents, with an embedded agent skill                                       |
-| `hc-bot`           | Creates bots and sends them messages, starting them in hc                                                     |
 | `hc-inbox-tui`     | The terminal inbox: answer, review, forward and finish pending messages                                       |
+| `hc-bot`           | Creates bots and sends them messages, starting them in hc                                                     |
+| `hc-inbox-proto`   | The message model, `PATCH` operations, API types and a client (async and blocking)                            |
 | `hc-inbox-webhook` | A Cloudflare Worker that queues webhooks until the server's feed acknowledges them                            |
 
-## Running the server
+[The design overview](docs/design.md) describes how they fit together.
+
+## Install
+
+hc-inbox runs on Linux and macOS. It delivers to agents through herdr-core (`hc`), and the terminal inbox opens
+reviews in plannotator-tui when it is installed.
+
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which downloads the release binaries:
 
 ```sh
-cargo run -p hc-inbox-server -- [--config FILE]
+cargo binstall --git https://github.com/doitian/hc-inbox hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
 ```
 
-It reads `~/.config/hc-inbox/server.toml` when that exists. Every setting is optional:
+The archives are also on the [releases page](https://github.com/doitian/hc-inbox/releases), one per binary and
+target: Linux and macOS on x86_64 and aarch64, and `hc-bot` for Windows, the only one that builds there. To build from
+source instead:
+
+```sh
+cargo install --git https://github.com/doitian/hc-inbox hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
+```
+
+## Quick start
+
+Start the server as a service, which also records where `hc` and `hc-bot` are (see [Service](#service)):
+
+```sh
+hc-inbox-server service install
+```
+
+Ask yourself a question, as an agent or a script would, and answer it in the terminal inbox:
+
+```sh
+hc-inbox-cli publish --to user --status pending --title "Roll back?" \
+  --question "Roll back the deploy?" --choice "Roll back" --choice "Wait"
+hc-inbox-tui
+```
+
+Add a bot that triages new messages, and a rule that sends them to it, in `~/.config/hc-inbox/server.toml`:
+
+```sh
+hc-bot new triage -- claude --permission-mode auto   # then edit ~/.config/hc-inbox/bots/triage/SOUL.md,
+                                                     # or start from crates/hc-bot/examples/triage/SOUL.md
+```
+
+```toml
+[[forward]]
+name = "triage"
+match = { status = "new" }
+to = "bot:triage"
+```
+
+```sh
+hc-inbox-server service stop && hc-inbox-server service start   # read the config again
+hc-inbox-cli publish --title "Deploy failed on main" --body "The deploy of a1b2c3 failed."
+```
+
+The bot gets the message in its hc terminal, and either closes it or makes it pending with questions for you. When you
+answer in `hc-inbox-tui`, the answer goes back to the bot. To receive webhooks, deploy
+[hc-inbox-webhook](crates/hc-inbox-webhook/README.md) and subscribe to it with a [feed](#feeds).
+
+## Configuration
+
+The server reads `~/.config/hc-inbox/server.toml` (`$XDG_CONFIG_HOME/hc-inbox/server.toml`) when that exists, or the
+file given with `--config`. Every setting is optional:
 
 ```toml
 socket = "/path/to/server.sock"   # default below, or $HC_INBOX_SOCKET
@@ -36,6 +91,10 @@ The Unix socket is `$XDG_RUNTIME_DIR/hc-inbox/server.sock`, or `~/Library/Caches
 `XDG_RUNTIME_DIR` is unset, with mode 0600 and no token. TCP is off unless `listen` is set, and then every request needs
 `Authorization: Bearer <token>`. The token comes from a file or the environment, never from the config itself.
 
+Only one server can open a database: redb locks the file, so clients always go through the API. The database is
+0600, and a server also locks `<socket>.lock`, so two servers can't share a socket path. The server reads its config
+when it starts; restart it after a change.
+
 ### Feeds
 
 Each `[[feed]]` is a stream the server subscribes to; every item becomes a message with source `feed:<name>`:
@@ -45,7 +104,7 @@ Each `[[feed]]` is a stream the server subscribes to; every item becomes a messa
 name = "github"
 url = "https://hc-inbox-webhook.example.workers.dev/subscribe"
 transport = "websocket"           # websocket, sse, ndjson or raw
-token_env = "HC_INBOX_GITHUB_TOKEN"
+token_file = "~/.config/hc-inbox/github-token"
 title = "/title"                  # JSON pointers into the item
 body = "/body"
 
@@ -53,7 +112,7 @@ body = "/body"
 name = "builds"
 url = "https://ci.example.com/builds.ndjson"
 transport = "ndjson"
-token_file = "~/.config/hc-inbox/ci-token"
+token_env = "HC_INBOX_BUILDS_TOKEN"
 cursor_field = "seq"              # resumes with ?after=<seq>
 ```
 
@@ -88,8 +147,38 @@ a reply with their answers goes to the same subscribers, and a bot's reply goes 
 Failed deliveries are retried with backoff, and every attempt is in the message's history. See
 [Forward rules](docs/design.md#forward-rules) and [Deliveries](docs/design.md#deliveries).
 
-Only one server can open a database: redb locks the file, so clients always go through the API. The database is
-0600, and a server also locks `<socket>.lock`, so two servers can't share a socket path.
+### Service
+
+`hc-inbox-server service` runs the server in the background: a launchd agent on macOS, a systemd user unit on Linux.
+
+```sh
+hc-inbox-server service install     # write it, record hc and hc-bot, start it; again after moving the binaries
+hc-inbox-server service status      # installed? answering? with the message counts
+hc-inbox-server service stop
+hc-inbox-server service start
+hc-inbox-server service log [-f] [-n 50]
+hc-inbox-server service uninstall   # the config and the database stay
+```
+
+A service doesn't get your shell's `PATH` or environment. So `install` writes where `hc` and `hc-bot` are into the
+config as `hc` and `hc_bot` (unless it sets them already; it looks for `hc-bot` on `PATH`, then next to the server),
+keeps the variables that decide where files and sockets are (`HC_INBOX_SOCKET`, `HC_SESSION`, `HC_SOCKET` and the
+`XDG_*` folders) when they are set, and passes `--config` when you give one. Tokens and secrets are not kept: under the
+service, use `token_file` and `http_secret_file` rather than the `*_env` settings.
+
+| Platform | Service                                                   | Log                                   |
+| -------- | --------------------------------------------------------- | ------------------------------------- |
+| macOS    | `~/Library/LaunchAgents/com.hc-inbox.server.plist`        | `~/.local/state/hc-inbox/server.log`  |
+| Linux    | `~/.config/systemd/user/hc-inbox-server.service`          | the journal: `journalctl --user -u hc-inbox-server` |
+
+It starts at login and restarts after a crash. `stop` keeps it stopped until `start` or the next login. After
+upgrading the binaries in place, `stop` and `start` run the new server.
+
+To run it in the foreground instead:
+
+```sh
+hc-inbox-server [--config FILE]
+```
 
 ## API
 
@@ -117,7 +206,6 @@ field.
 ## Command line
 
 ```sh
-cargo install --path crates/hc-inbox-cli
 id=$(hc-inbox-cli publish --to user --status pending --title "Roll back?" \
   --question "Roll back the deploy?" --choice "Roll back" --choice "Wait")
 hc-inbox-cli list --status pending
@@ -189,7 +277,6 @@ drafts replies for you to pick from in the inbox, and posts your choice in the S
 ## Terminal inbox
 
 ```sh
-cargo install --path crates/hc-inbox-tui
 hc-inbox-tui [--all]
 ```
 
@@ -216,6 +303,7 @@ when they aren't on `PATH`.
 
 ```sh
 mise run check          # cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo test
+mise run server         # the server in the foreground
 mise run webhook:check  # the worker's clippy for wasm32
 mise run webhook:e2e    # the worker's tests under wrangler dev, with the server's feed
 ```
