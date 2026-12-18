@@ -162,15 +162,17 @@ hc-inbox-server service uninstall   # the config and the database stay
 
 A service doesn't get your shell's `PATH` or environment. So `install` writes where `hc` and `hc-bot` are into the
 config as `hc` and `hc_bot` (unless it sets them already; it looks for `hc-bot` on `PATH`, then next to the server),
-sets `HC_INBOX_SOCKET` to the socket it uses, keeps the variables that decide where files are (`HC_SESSION`,
-`HC_SOCKET` and the `XDG_*` folders) when they are set, and passes `--config` when you give one; the other `service`
-commands find the socket in the installed service. Tokens and secrets are not kept: under the
-service, use `token_file` and `http_secret_file` rather than the `*_env` settings.
+runs the server with `--config` set to that file, sets `HC_INBOX_SOCKET` to the socket it uses when the config sets
+none, and keeps the variables that decide where files are (`HC_SESSION`, `HC_SOCKET` and the `XDG_*` folders) when
+they are set. Tokens and secrets are not kept: under the service, use `token_file` and `http_secret_file` rather than
+the `*_env` settings. The service runs in your home folder, so `install` refuses relative paths in the config: use
+absolute ones or `~/…`. The other `service` commands read the installed config each time, so after changing `socket`,
+`stop` and `start` find the server on the new one.
 
 | Platform | Service                                                   | Log                                   |
 | -------- | --------------------------------------------------------- | ------------------------------------- |
 | macOS    | `~/Library/LaunchAgents/com.hc-inbox.server.plist`        | `~/.local/state/hc-inbox/server.log`  |
-| Linux    | `~/.config/systemd/user/hc-inbox-server.service`          | the journal: `journalctl --user -u hc-inbox-server` |
+| Linux    | `~/.config/systemd/user/hc-inbox-server.service`, or the `systemd/user` folder the user manager searches | the journal: `journalctl --user -u hc-inbox-server` |
 
 It starts at login and restarts after a crash. `stop` keeps it stopped until `start` or the next login. After
 upgrading the binaries in place, `stop` and `start` run the new server.

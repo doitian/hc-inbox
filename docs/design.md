@@ -449,18 +449,27 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
 | Platform | Service                                                                | Log                                    |
 | -------- | ---------------------------------------------------------------------- | -------------------------------------- |
 | macOS    | `~/Library/LaunchAgents/com.hc-inbox.server.plist`, label `com.hc-inbox.server` | `<state>/server.log`, through `StandardErrorPath` |
-| Linux    | `$XDG_CONFIG_HOME/systemd/user/hc-inbox-server.service`               | the user journal                       |
+| Linux    | `hc-inbox-server.service` in the user manager's `systemd/user` folder | the user journal                       |
 
 - `install` writes `hc` and `hc_bot` as top-level keys at the head of the config file (created if missing) unless it
   sets them, leaving the rest of the file as it was. `hc` is `$HC_INBOX_HC` or `hc` on `PATH`; `hc_bot` is `hc-bot` on
   `PATH`, else next to the server. One it can't find is left out with a warning. It then writes the service, replacing
   an installed one, starts it, and waits up to 15 seconds for the API to answer. It refuses to start while a server it
   didn't start answers on the socket.
-- The service runs `hc-inbox-server`, with `--config` when one was given to `install`, with `HC_INBOX_SOCKET` set to
-  the socket `install` resolved, and with the variables that decide where the config, the database and hc's own files
-  are (`HC_SESSION`, `HC_SOCKET`, `XDG_*`) copied from the installing shell when set, so it listens where clients look.
-  Secrets are never copied: a service reads them from `token_file` and `http_secret_file`. `start`, `stop` and
-  `status` find the socket (and on macOS the log) in the installed service unless given `--config`.
+- `install` refuses a config with relative paths (`socket`, `db`, the token and secret files, and `hc` or `hc_bot`
+  with a folder), before it writes or stops anything: the service runs in the home folder, so they would point
+  elsewhere than they do in the installing shell.
+- The service runs `hc-inbox-server --config <file>` with the given config or the default one (created empty if
+  missing), in the home folder, with `HC_INBOX_SOCKET` set to the socket the server uses when the config sets none,
+  and with the variables that decide where the database and hc's own files are (`HC_SESSION`, `HC_SOCKET`, `XDG_*`)
+  copied from the installing shell when set, so it listens where clients look. Secrets are never copied: a service
+  reads them from `token_file` and `http_secret_file`.
+- `start`, `stop` and `status` read the installed service's config each time, as the server does when it starts, so
+  an edit to `socket` applies at the next `start`. A `--config` other than the installed one is an error. Each health
+  request gives up after 2 seconds, so a server that accepts connections but never answers doesn't hang them.
+- On Linux the unit goes in the user manager's search path: the `systemd/user` folder under the home in its
+  `UnitPath` (usually `~/.config/systemd/user`), not one from the installing shell's `XDG_CONFIG_HOME`. Later commands
+  find the unit at the manager's `FragmentPath`.
 - It starts at login and restarts after a failure (launchd `KeepAlive` on an unsuccessful exit, systemd
   `Restart=on-failure`, both after 5 seconds). `stop` unloads the launchd agent or stops the unit, so it stays stopped
   until `start` or the next login; `start` and `stop` wait until the API answers or stops answering. `uninstall` stops

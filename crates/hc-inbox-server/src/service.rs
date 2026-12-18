@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use clap::Subcommand;
-use hc_inbox_proto::client::blocking::Client;
+use hc_inbox_proto::api::Health;
+use hc_inbox_proto::client::Client;
 use hc_inbox_proto::{Endpoint, endpoint};
 use hc_inbox_server::Config;
 use hc_inbox_server::config::HC_ENV;
@@ -37,7 +38,7 @@ pub enum Action {
 
 /// Variables that decide where the server, hc and hc-bot find their files and sockets. A service
 /// starts without the installing shell's environment, so install keeps the ones that are set, and
-/// sets `HC_INBOX_SOCKET` to the socket it resolved.
+/// sets `HC_INBOX_SOCKET` to the socket the server uses when the config sets none.
 const KEPT_ENV: &[&str] = &[
     "HC_SESSION",
     "HC_SOCKET",
@@ -50,30 +51,52 @@ const KEPT_ENV: &[&str] = &[
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one health request may take, from connecting to its last byte.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// What the service runs.
+/// What the service runs. It runs in the home folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Definition {
     exe: PathBuf,
-    config: Option<PathBuf>,
+    config: PathBuf,
     env: Vec<(String, String)>,
 }
 
 impl Definition {
-    fn args(&self) -> Vec<&Path> {
-        let mut args = vec![self.exe.as_path()];
-        if let Some(config) = &self.config {
-            args.extend([Path::new("--config"), config.as_path()]);
-        }
-        args
+    fn args(&self) -> [&Path; 3] {
+        [&self.exe, Path::new("--config"), &self.config]
+    }
+
+    /// The definition whose [`Definition::args`] and `env` a backend read back.
+    fn from_parts(args: Vec<String>, env: Vec<(String, String)>) -> Option<Self> {
+        let [exe, flag, config] = <[String; 3]>::try_from(args).ok()?;
+        (flag == "--config").then(|| Self {
+            exe: exe.into(),
+            config: config.into(),
+            env,
+        })
+    }
+
+    /// Where the server listens when it starts: the config's `socket`, read now, else the
+    /// service's `HC_INBOX_SOCKET`.
+    fn socket(&self) -> Result<PathBuf> {
+        let socket = match Config::load(&self.config)?.configured_socket()? {
+            Some(socket) => socket,
+            None => match self
+                .env
+                .iter()
+                .find(|(name, _)| name == endpoint::SOCKET_ENV)
+            {
+                Some((_, socket)) => PathBuf::from(socket),
+                None => endpoint::socket_path()?,
+            },
+        };
+        Ok(endpoint::home()?.join(socket))
     }
 }
 
 pub fn run(action: Action, config: Option<&Path>) -> Result<()> {
-    let config_path = match config {
-        Some(path) => Some(std::path::absolute(path)?),
-        None => None,
-    };
+    let config_path = config.map(std::path::absolute).transpose()?;
     match action {
         Action::Install => install(config_path),
         Action::Uninstall => uninstall(),
@@ -84,24 +107,44 @@ pub fn run(action: Action, config: Option<&Path>) -> Result<()> {
     }
 }
 
-/// The socket of `config` when one is given, else the installed service's, else the default
-/// config's.
-fn socket(config: Option<&Path>) -> Result<PathBuf> {
-    if let Some(path) = config {
-        return Config::load(path)?.socket_path();
+/// The installed service, or `None` when there is none.
+fn installed() -> Result<Option<Definition>> {
+    let path = backend::definition_path()?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    match backend::parse(&text) {
+        Some(definition) => Ok(Some(definition)),
+        None => bail!(
+            "{} is not a service hc-inbox-server wrote: uninstall it and install again",
+            path.display()
+        ),
     }
-    let installed = std::fs::read_to_string(backend::definition_path()?)
-        .ok()
-        .and_then(|text| backend::env_value(&text, endpoint::SOCKET_ENV));
-    match installed {
-        Some(socket) => Ok(PathBuf::from(socket)),
+}
+
+/// The installed service's socket, else the socket of `config` or of the default config.
+fn socket(config: Option<&Path>) -> Result<PathBuf> {
+    if let Some(definition) = installed()? {
+        if let Some(config) = config.filter(|config| *config != definition.config) {
+            bail!(
+                "the service runs with --config {}, not {}: install it again to change that",
+                definition.config.display(),
+                config.display()
+            );
+        }
+        return definition.socket();
+    }
+    match config {
+        Some(path) => Config::load(path)?.socket_path(),
         None => Config::load_default()?.socket_path(),
     }
 }
 
 fn install(config_path: Option<PathBuf>) -> Result<()> {
-    let file = match &config_path {
-        Some(path) => path.clone(),
+    let file = match config_path {
+        Some(path) => path,
         None => Config::default_path()?,
     };
     let mut config = if file.exists() {
@@ -109,40 +152,93 @@ fn install(config_path: Option<PathBuf>) -> Result<()> {
     } else {
         Config::default()
     };
+    check_paths(&file, &config)?;
     record_programs(&file, &mut config)?;
-    let socket = config.socket_path()?;
-
-    if backend::installed()? {
-        backend::stop()?;
-    }
-    wait_until(STOP_TIMEOUT, || !answers(&socket));
-    if answers(&socket) {
-        bail!(
-            "another server answers on {}; stop it before installing the service",
-            socket.display()
-        );
+    if !file.exists() {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        std::fs::write(&file, "").with_context(|| format!("write {}", file.display()))?;
     }
 
-    let socket_text = socket
+    let env_socket = std::path::absolute(endpoint::socket_path()?)?;
+    let env_socket = env_socket
         .to_str()
-        .with_context(|| format!("{} is not UTF-8", socket.display()))?;
-    let mut env = vec![(endpoint::SOCKET_ENV.to_string(), socket_text.to_string())];
+        .with_context(|| format!("{} is not UTF-8", env_socket.display()))?;
+    let mut env = vec![(endpoint::SOCKET_ENV.to_string(), env_socket.to_string())];
     env.extend(KEPT_ENV.iter().filter_map(|name| {
         let value = std::env::var(name).ok().filter(|value| !value.is_empty())?;
         Some((name.to_string(), value))
     }));
     let definition = Definition {
         exe: std::env::current_exe().context("find this program")?,
-        config: config_path,
+        config: file,
         env,
     };
+    let socket = definition.socket()?;
+
+    if let Some(old) = installed()? {
+        backend::stop()?;
+        if let Ok(old_socket) = old.socket() {
+            wait_until(STOP_TIMEOUT, |_| !answers(&old_socket, PROBE_TIMEOUT));
+        }
+    }
+    if answers(&socket, PROBE_TIMEOUT) {
+        bail!(
+            "another server answers on {}; stop it before installing the service",
+            socket.display()
+        );
+    }
+
     let path = backend::install(&definition)?;
     println!("Installed {}", path.display());
     wait_running(&socket)
 }
 
+/// Refuses relative paths in `config`: the service runs in the home folder, so they would point
+/// elsewhere than they do here.
+fn check_paths(file: &Path, config: &Config) -> Result<()> {
+    let mut paths = vec![
+        ("socket".to_string(), config.socket.as_deref()),
+        ("db".to_string(), config.db.as_deref()),
+        ("token_file".to_string(), config.token_file.as_deref()),
+        (
+            "http_secret_file".to_string(),
+            config.http_secret_file.as_deref(),
+        ),
+    ];
+    for feed in &config.feeds {
+        paths.push((
+            format!("token_file of feed {}", feed.name),
+            feed.token_file.as_deref(),
+        ));
+    }
+    for (key, program) in [("hc", &config.hc), ("hc_bot", &config.hc_bot)] {
+        let program = program
+            .as_deref()
+            .filter(|program| program.components().count() > 1);
+        paths.push((key.to_string(), program));
+    }
+    let relative: Vec<String> = paths
+        .into_iter()
+        .filter_map(|(key, path)| {
+            let path = path.filter(|path| path.is_relative() && !path.starts_with("~"))?;
+            Some(format!("{key} = {:?}", path.display().to_string()))
+        })
+        .collect();
+    if !relative.is_empty() {
+        bail!(
+            "{} has relative paths, which the service, running in the home folder, would read \
+             elsewhere: {}. Make them absolute or start them with ~/",
+            file.display(),
+            relative.join(", ")
+        );
+    }
+    Ok(())
+}
+
 fn uninstall() -> Result<()> {
-    if !backend::installed()? {
+    if installed()?.is_none() {
         println!("The service is not installed");
         return Ok(());
     }
@@ -153,7 +249,7 @@ fn uninstall() -> Result<()> {
 
 fn start(config: Option<&Path>) -> Result<()> {
     let socket = socket(config)?;
-    if answers(&socket) {
+    if answers(&socket, PROBE_TIMEOUT) {
         println!("The server already answers on {}", socket.display());
         return Ok(());
     }
@@ -166,7 +262,7 @@ fn stop(config: Option<&Path>) -> Result<()> {
     let socket = socket(config)?;
     ensure_installed()?;
     backend::stop()?;
-    if !wait_until(STOP_TIMEOUT, || !answers(&socket)) {
+    if !wait_until(STOP_TIMEOUT, |_| !answers(&socket, PROBE_TIMEOUT)) {
         bail!(
             "a server still answers on {}: one the service didn't start?",
             socket.display()
@@ -179,18 +275,13 @@ fn stop(config: Option<&Path>) -> Result<()> {
 fn status(config: Option<&Path>) -> Result<()> {
     let socket = socket(config)?;
     let path = backend::definition_path()?;
-    if backend::installed()? {
+    if installed()?.is_some() {
         println!("service: {} ({})", path.display(), backend::state());
     } else {
         println!("service: not installed");
     }
     println!("socket:  {}", socket.display());
-    let health = Client::new(Endpoint::Unix(socket.clone())).and_then(|client| {
-        client
-            .health()
-            .map_err(|err| std::io::Error::other(err.to_string()))
-    });
-    match health {
+    match health(&socket, PROBE_TIMEOUT) {
         Ok(health) => {
             let counts = health.counts;
             println!(
@@ -208,18 +299,32 @@ fn status(config: Option<&Path>) -> Result<()> {
 }
 
 fn ensure_installed() -> Result<()> {
-    if !backend::installed()? {
+    if installed()?.is_none() {
         bail!("the service is not installed: run hc-inbox-server service install");
     }
     Ok(())
 }
 
-fn answers(socket: &Path) -> bool {
-    Client::new(Endpoint::Unix(socket.to_path_buf())).is_ok_and(|client| client.health().is_ok())
+/// The server's health, failing when the whole request takes longer than `timeout`.
+fn health(socket: &Path, timeout: Duration) -> Result<Health> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    let client = Client::new(Endpoint::Unix(socket.to_path_buf()));
+    match runtime.block_on(async { tokio::time::timeout(timeout, client.health()).await }) {
+        Ok(health) => Ok(health?),
+        Err(_) => bail!("no answer within {}s", timeout.as_secs_f32()),
+    }
+}
+
+/// Whether the server answers within `timeout`, at most [`PROBE_TIMEOUT`].
+fn answers(socket: &Path, timeout: Duration) -> bool {
+    health(socket, timeout.min(PROBE_TIMEOUT)).is_ok()
 }
 
 fn wait_running(socket: &Path) -> Result<()> {
-    if wait_until(START_TIMEOUT, || answers(socket)) {
+    if wait_until(START_TIMEOUT, |left| answers(socket, left)) {
         println!("The server answers on {}", socket.display());
         return Ok(());
     }
@@ -230,17 +335,19 @@ fn wait_running(socket: &Path) -> Result<()> {
     )
 }
 
-/// Whether `done` held before `timeout`.
-fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+/// Whether `done` held before `timeout`. `done` gets the time left: a check that takes longer
+/// makes the wait overrun by as much.
+fn wait_until(timeout: Duration, mut done: impl FnMut(Duration) -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if done() {
+        if done(deadline.saturating_duration_since(Instant::now())) {
             return true;
         }
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(left.min(Duration::from_millis(200)));
     }
 }
 
@@ -365,7 +472,7 @@ mod launchd {
 
     pub const LABEL: &str = "com.hc-inbox.server";
 
-    pub fn plist(definition: &Definition, log: &Path) -> Result<String> {
+    pub fn plist(definition: &Definition, log: &Path, home: &Path) -> Result<String> {
         let mut args = String::new();
         for arg in definition.args() {
             args.push_str(&format!("        <string>{}</string>\n", xml(arg)?));
@@ -383,6 +490,7 @@ mod launchd {
             env.push_str("    </dict>\n");
         }
         let log = xml(log)?;
+        let home = xml(home)?;
         Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -393,7 +501,9 @@ mod launchd {
     <key>ProgramArguments</key>
     <array>
 {args}    </array>
-{env}    <key>RunAtLoad</key>
+{env}    <key>WorkingDirectory</key>
+    <string>{home}</string>
+    <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <dict>
@@ -412,6 +522,60 @@ mod launchd {
         ))
     }
 
+    /// The definition in a plist [`plist`] wrote.
+    pub fn definition(plist: &str) -> Option<Definition> {
+        let args = elements(section(plist, "ProgramArguments", "</array>")?)
+            .into_iter()
+            .map(|(_, arg)| arg)
+            .collect();
+        let env = match section(plist, "EnvironmentVariables", "</dict>") {
+            Some(dict) => elements(dict)
+                .chunks(2)
+                .map(|pair| match pair {
+                    [("key", name), ("string", value)] => Some((name.clone(), value.clone())),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?,
+            None => Vec::new(),
+        };
+        Definition::from_parts(args, env)
+    }
+
+    /// The string after `<key>key</key>` in a plist [`plist`] wrote.
+    pub fn value(plist: &str, key: &str) -> Option<String> {
+        match elements(section(plist, key, "\n")?).as_slice() {
+            [("string", value)] => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    /// What follows `<key>key</key>` up to `end`.
+    fn section<'a>(plist: &'a str, key: &str, end: &str) -> Option<&'a str> {
+        let (_, rest) = plist.split_once(&format!("<key>{}</key>", escape(key)))?;
+        let rest = rest.trim_start();
+        Some(rest.split_once(end).map_or(rest, |(section, _)| section))
+    }
+
+    /// The `<key>` and `<string>` elements in `xml`, in order and unescaped.
+    fn elements(xml: &str) -> Vec<(&str, String)> {
+        let mut out = Vec::new();
+        let mut rest = xml;
+        while let Some((_, tag_and_rest)) = rest.split_once('<') {
+            let Some((tag, after)) = tag_and_rest.split_once('>') else {
+                break;
+            };
+            rest = after;
+            if tag == "key" || tag == "string" {
+                let Some((value, after)) = rest.split_once(&format!("</{tag}>")) else {
+                    break;
+                };
+                out.push((tag, unescape(value)));
+                rest = after;
+            }
+        }
+        out
+    }
+
     fn xml(path: &Path) -> Result<String> {
         let text = path
             .to_str()
@@ -427,21 +591,12 @@ mod launchd {
             .replace('\'', "&apos;")
     }
 
-    /// The string after `<key>key</key>` in a plist [`plist`] wrote.
-    pub fn value(plist: &str, key: &str) -> Option<String> {
-        let (_, rest) = plist.split_once(&format!("<key>{}</key>", escape(key)))?;
-        let (value, _) = rest
-            .trim_start()
-            .strip_prefix("<string>")?
-            .split_once("</string>")?;
-        Some(
-            value
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&apos;", "'")
-                .replace("&amp;", "&"),
-        )
+    fn unescape(text: &str) -> String {
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
     }
 }
 
@@ -476,7 +631,8 @@ Documentation=https://github.com/doitian/hc-inbox
 [Service]
 Type=simple
 ExecStart={exec}
-{env}Restart=on-failure
+{env}WorkingDirectory=~
+Restart=on-failure
 RestartSec=5
 
 [Install]
@@ -485,25 +641,33 @@ WantedBy=default.target
         ))
     }
 
-    /// The value of `name` in an `Environment=` line of a unit [`unit`] wrote.
-    pub fn env(unit: &str, name: &str) -> Option<String> {
-        unit.lines().find_map(|line| {
-            let assignment = unquote(line.strip_prefix("Environment=")?)?;
-            Some(assignment.strip_prefix(name)?.strip_prefix('=')?.to_owned())
-        })
+    /// The definition in a unit [`unit`] wrote.
+    pub fn definition(unit: &str) -> Option<Definition> {
+        let args = words(
+            unit.lines()
+                .find_map(|line| line.strip_prefix("ExecStart="))?,
+            true,
+        )?;
+        let env = unit
+            .lines()
+            .filter_map(|line| line.strip_prefix("Environment="))
+            .map(|line| {
+                let [assignment] = <[String; 1]>::try_from(words(line, false)?).ok()?;
+                let (name, value) = assignment.split_once('=')?;
+                Some((name.to_owned(), value.to_owned()))
+            })
+            .collect::<Option<_>>()?;
+        Definition::from_parts(args, env)
     }
 
-    fn unquote(word: &str) -> Option<String> {
-        let mut chars = word.strip_prefix('"')?.strip_suffix('"')?.chars();
-        let mut out = String::new();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => out.push(chars.next()?),
-                '%' => out.push(chars.next().filter(|c| *c == '%')?),
-                c => out.push(c),
-            }
-        }
-        Some(out)
+    /// The user unit folder in the manager's `UnitPath`, as `systemctl --user show` prints it:
+    /// the first `systemd/user` folder under `home`.
+    pub fn unit_dir(unit_path: &str, home: &Path) -> Option<PathBuf> {
+        unit_path
+            .split_whitespace()
+            .map(Path::new)
+            .find(|dir| dir.starts_with(home) && dir.ends_with("systemd/user"))
+            .map(Path::to_path_buf)
     }
 
     /// A double-quoted word, with `%` escaped from specifier expansion and, in a command line,
@@ -525,15 +689,41 @@ WantedBy=default.target
         out.push('"');
         Ok(out)
     }
+
+    /// The words [`quote`] wrote, separated by spaces.
+    fn words(line: &str, command: bool) -> Option<Vec<String>> {
+        let mut chars = line.chars().peekable();
+        let mut words = Vec::new();
+        loop {
+            while chars.next_if_eq(&' ').is_some() {}
+            if chars.peek().is_none() {
+                return Some(words);
+            }
+            if chars.next()? != '"' {
+                return None;
+            }
+            let mut word = String::new();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => word.push(chars.next()?),
+                    '%' => word.push(chars.next().filter(|c| *c == '%')?),
+                    '$' if command => word.push(chars.next().filter(|c| *c == '$')?),
+                    c => word.push(c),
+                }
+            }
+            words.push(word);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod backend {
-    use super::launchd::{LABEL, plist, value};
+    use super::launchd::{LABEL, definition, plist, value};
     use super::*;
 
-    pub fn env_value(definition: &str, name: &str) -> Option<String> {
-        value(definition, name)
+    pub fn parse(text: &str) -> Option<Definition> {
+        definition(text)
     }
 
     /// Where the installed agent writes its log, else where an installed one would.
@@ -551,10 +741,6 @@ mod backend {
         Ok(endpoint::home()?
             .join("Library/LaunchAgents")
             .join(format!("{LABEL}.plist")))
-    }
-
-    pub fn installed() -> Result<bool> {
-        Ok(definition_path()?.is_file())
     }
 
     fn domain() -> String {
@@ -586,7 +772,7 @@ mod backend {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
-        std::fs::write(&path, plist(definition, &log)?)
+        std::fs::write(&path, plist(definition, &log, &endpoint::home()?)?)
             .with_context(|| format!("write {}", path.display()))?;
         bootout()?;
         launchctl(&["bootstrap", &domain(), &path.display().to_string()])?;
@@ -624,7 +810,7 @@ mod backend {
             return Ok(());
         }
         let result = launchctl(&["bootout", &target()]);
-        if wait_until(STOP_TIMEOUT, || !loaded()) {
+        if wait_until(STOP_TIMEOUT, |_| !loaded()) {
             return Ok(());
         }
         result?;
@@ -658,23 +844,38 @@ mod backend {
 
 #[cfg(not(target_os = "macos"))]
 mod backend {
-    use super::systemd::{env, unit};
+    use super::systemd::{definition, unit, unit_dir};
     use super::*;
-
-    pub fn env_value(definition: &str, name: &str) -> Option<String> {
-        env(definition, name)
-    }
 
     const UNIT: &str = "hc-inbox-server.service";
 
-    pub fn definition_path() -> Result<PathBuf> {
-        let config = endpoint::config_dir()?;
-        let base = config.parent().unwrap_or(&config);
-        Ok(base.join("systemd/user").join(UNIT))
+    pub fn parse(text: &str) -> Option<Definition> {
+        definition(text)
     }
 
-    pub fn installed() -> Result<bool> {
-        Ok(definition_path()?.is_file())
+    /// The file the user manager loaded the unit from, else where in its search path a new one
+    /// goes. The manager's search path is not the calling shell's `XDG_CONFIG_HOME`.
+    pub fn definition_path() -> Result<PathBuf> {
+        if let Some(fragment) = show(&["--property=FragmentPath", "--value", UNIT]) {
+            return Ok(PathBuf::from(fragment));
+        }
+        let home = endpoint::home()?;
+        let dir = show(&["--property=UnitPath", "--value"])
+            .and_then(|unit_path| unit_dir(&unit_path, &home))
+            .unwrap_or_else(|| home.join(".config/systemd/user"));
+        Ok(dir.join(UNIT))
+    }
+
+    /// What `systemctl --user show` prints, when it succeeds and prints something.
+    fn show(args: &[&str]) -> Option<String> {
+        let output = Command::new("systemctl")
+            .args(["--user", "show"])
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        Some(text.trim().to_owned()).filter(|text| !text.is_empty())
     }
 
     fn systemctl(args: &[&str]) -> Result<()> {
@@ -695,8 +896,8 @@ mod backend {
     }
 
     pub fn uninstall() -> Result<PathBuf> {
-        systemctl(&["disable", "--now", UNIT])?;
         let path = definition_path()?;
+        systemctl(&["disable", "--now", UNIT])?;
         std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         systemctl(&["daemon-reload"])?;
         Ok(path)
@@ -743,7 +944,7 @@ mod tests {
     fn definition() -> Definition {
         Definition {
             exe: "/opt/hc inbox/hc-inbox-server".into(),
-            config: Some("/home/me/100% <inbox>/server.toml".into()),
+            config: "/home/me/100% <inbox>/server.toml".into(),
             env: vec![
                 (
                     "HC_INBOX_SOCKET".into(),
@@ -755,10 +956,11 @@ mod tests {
     }
 
     const LOG: &str = "/home/me/.local/state/hc-inbox/server.log";
+    const HOME: &str = "/home/me";
 
     #[test]
     fn the_launchd_agent_runs_the_server_with_its_config_environment_and_log() {
-        let plist = launchd::plist(&definition(), Path::new(LOG)).unwrap();
+        let plist = launchd::plist(&definition(), Path::new(LOG), Path::new(HOME)).unwrap();
         assert!(plist.contains(
             "    <array>\n        <string>/opt/hc inbox/hc-inbox-server</string>\n        \
              <string>--config</string>\n        <string>/home/me/100% &lt;inbox&gt;/server.toml</string>\n    </array>"
@@ -766,6 +968,7 @@ mod tests {
         assert!(plist.contains(
             "<key>XDG_RUNTIME_DIR</key>\n        <string>/run/user/$UID &amp; co</string>"
         ));
+        assert!(plist.contains("<key>WorkingDirectory</key>\n    <string>/home/me</string>"));
         assert!(plist.contains("<key>SuccessfulExit</key>\n        <false/>"));
         assert!(plist.contains(
             "<key>StandardErrorPath</key>\n    <string>/home/me/.local/state/hc-inbox/server.log</string>"
@@ -774,35 +977,40 @@ mod tests {
     }
 
     #[test]
-    fn the_launchd_agent_leaves_out_what_is_unset() {
-        let plist = launchd::plist(
-            &Definition {
-                config: None,
-                env: Vec::new(),
-                ..definition()
-            },
-            Path::new(LOG),
-        )
-        .unwrap();
-        assert!(!plist.contains("--config"));
+    fn the_launchd_agent_leaves_out_an_empty_environment() {
+        let bare = Definition {
+            env: Vec::new(),
+            ..definition()
+        };
+        let plist = launchd::plist(&bare, Path::new(LOG), Path::new(HOME)).unwrap();
         assert!(!plist.contains("EnvironmentVariables"));
+        assert_eq!(launchd::definition(&plist), Some(bare));
     }
 
     #[test]
-    fn the_installed_socket_and_log_are_read_back_from_the_definition() {
-        let plist = launchd::plist(&definition(), Path::new(LOG)).unwrap();
-        let unit = systemd::unit(&definition()).unwrap();
-        for (name, value) in &definition().env {
-            assert_eq!(launchd::value(&plist, name).as_ref(), Some(value));
-            assert_eq!(systemd::env(&unit, name).as_ref(), Some(value));
+    fn the_definition_and_log_are_read_back_from_what_install_wrote() {
+        let mut odd = definition();
+        odd.exe = "/opt/a\"b\\c/$x %% <y>".into();
+        odd.env.push(("EMPTY".into(), String::new()));
+        for definition in [definition(), odd] {
+            let plist = launchd::plist(&definition, Path::new(LOG), Path::new(HOME)).unwrap();
+            assert_eq!(launchd::definition(&plist).as_ref(), Some(&definition));
+            assert_eq!(
+                launchd::value(&plist, "StandardErrorPath").as_deref(),
+                Some(LOG)
+            );
+            let unit = systemd::unit(&definition).unwrap();
+            assert_eq!(systemd::definition(&unit).as_ref(), Some(&definition));
         }
+        assert_eq!(launchd::definition("<plist></plist>"), None);
         assert_eq!(
-            launchd::value(&plist, "StandardErrorPath").as_deref(),
-            Some(LOG)
+            systemd::definition("[Service]\nExecStart=\"/usr/bin/hc-inbox-server\"\n"),
+            None
         );
-        assert_eq!(launchd::value(&plist, "XDG_STATE_HOME"), None);
-        assert_eq!(systemd::env(&unit, "XDG_STATE_HOME"), None);
-        assert_eq!(systemd::env(&unit, "HC_INBOX"), None);
+        assert_eq!(
+            systemd::definition("[Service]\nExecStart=/usr/bin/hc-inbox-server --config x\n"),
+            None
+        );
     }
 
     #[test]
@@ -812,6 +1020,7 @@ mod tests {
             "ExecStart=\"/opt/hc inbox/hc-inbox-server\" \"--config\" \"/home/me/100%% <inbox>/server.toml\"\n"
         ));
         assert!(unit.contains("Environment=\"XDG_RUNTIME_DIR=/run/user/$UID & co\"\n"));
+        assert!(unit.contains("WorkingDirectory=~\n"));
         assert!(unit.contains("Restart=on-failure\n"));
         assert!(unit.contains("WantedBy=default.target\n"));
 
@@ -824,6 +1033,126 @@ mod tests {
         );
         odd.exe = "/opt/a\nb".into();
         assert!(systemd::unit(&odd).is_err());
+    }
+
+    #[test]
+    fn the_unit_goes_in_the_user_folder_of_the_managers_search_path() {
+        let home = Path::new(HOME);
+        let usual = "/home/me/.config/systemd/user.control /run/user/1000/systemd/user.control \
+            /run/user/1000/systemd/transient /run/user/1000/systemd/generator.early \
+            /home/me/.config/systemd/user /etc/systemd/user /run/user/1000/systemd/user \
+            /run/systemd/user /run/user/1000/systemd/generator /home/me/.local/share/systemd/user \
+            /usr/local/share/systemd/user /usr/share/systemd/user /usr/lib/systemd/user\n";
+        assert_eq!(
+            systemd::unit_dir(usual, home).as_deref(),
+            Some(Path::new("/home/me/.config/systemd/user"))
+        );
+        let moved = usual.replace("/home/me/.config/", "/home/me/dotfiles/");
+        assert_eq!(
+            systemd::unit_dir(&moved, home).as_deref(),
+            Some(Path::new("/home/me/dotfiles/systemd/user"))
+        );
+        assert_eq!(
+            systemd::unit_dir("/etc/systemd/user /usr/lib/systemd/user", home),
+            None
+        );
+    }
+
+    #[test]
+    fn the_installed_socket_follows_edits_to_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("server.toml");
+        let a = dir.path().join("a.sock");
+        let b = dir.path().join("b.sock");
+        std::fs::write(&config, format!("socket = {:?}\n", a.to_str().unwrap())).unwrap();
+        let written = Definition {
+            exe: "/opt/bin/hc-inbox-server".into(),
+            config: config.clone(),
+            env: vec![("HC_INBOX_SOCKET".into(), "/run/env.sock".into())],
+        };
+        let home = endpoint::home().unwrap();
+        let plist = launchd::plist(&written, Path::new(LOG), &home).unwrap();
+        let unit = systemd::unit(&written).unwrap();
+        for installed in [
+            launchd::definition(&plist).unwrap(),
+            systemd::definition(&unit).unwrap(),
+        ] {
+            std::fs::write(&config, format!("socket = {:?}\n", a.to_str().unwrap())).unwrap();
+            assert_eq!(installed.socket().unwrap(), a);
+            std::fs::write(&config, format!("socket = {:?}\n", b.to_str().unwrap())).unwrap();
+            assert_eq!(installed.socket().unwrap(), b);
+            std::fs::write(&config, "").unwrap();
+            assert_eq!(installed.socket().unwrap(), Path::new("/run/env.sock"));
+            std::fs::write(&config, "socket = \"~/x.sock\"\n").unwrap();
+            assert_eq!(installed.socket().unwrap(), home.join("x.sock"));
+            std::fs::write(&config, "socket = \"run/x.sock\"\n").unwrap();
+            assert_eq!(installed.socket().unwrap(), home.join("run/x.sock"));
+        }
+    }
+
+    #[test]
+    fn install_refuses_relative_paths() {
+        let file = Path::new("/home/me/.config/hc-inbox/server.toml");
+        let ok: Config = toml::from_str(
+            r#"socket = "/run/inbox.sock"
+db = "~/inbox.redb"
+hc = "hc"
+hc_bot = "/opt/bin/hc-bot"
+"#,
+        )
+        .unwrap();
+        check_paths(file, &ok).unwrap();
+
+        let relative: Config = toml::from_str(
+            r#"db = "./inbox.redb"
+token_file = "token"
+hc = "bin/hc"
+
+[[feed]]
+name = "ci"
+url = "wss://example.com/ci"
+transport = "websocket"
+token_file = "secrets/ci"
+"#,
+        )
+        .unwrap();
+        let err = check_paths(file, &relative).unwrap_err().to_string();
+        for part in [
+            "db = \"./inbox.redb\"",
+            "token_file = \"token\"",
+            "hc = \"bin/hc\"",
+            "token_file of feed ci = \"secrets/ci\"",
+        ] {
+            assert!(err.contains(part), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_health_probe_gives_up_on_a_server_that_never_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let queued = dir.path().join("queued.sock");
+        let _queued = std::os::unix::net::UnixListener::bind(&queued).unwrap();
+        let accepted = dir.path().join("accepted.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&accepted).unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+
+        for socket in [&queued, &accepted] {
+            let started = Instant::now();
+            let err = health(socket, Duration::from_millis(300)).unwrap_err();
+            assert!(err.to_string().contains("no answer"), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+
+            let started = Instant::now();
+            assert!(!wait_until(Duration::from_millis(700), |left| answers(
+                socket, left
+            )));
+            assert!(started.elapsed() < Duration::from_millis(1500));
+        }
     }
 
     #[test]
