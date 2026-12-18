@@ -139,9 +139,9 @@ struct ListArgs {
 #[derive(Debug, Args)]
 struct UpdateArgs {
     id: String,
-    /// Apply only if the message is still at this version; without it the current version is
-    /// used, and a conflict is retried once
-    #[arg(long, value_name = "N")]
+    /// Apply only if the message is still at this version, as a number or as `show` prints it
+    /// (v3); without it the current version is used, and a conflict is retried once
+    #[arg(long, value_name = "N", value_parser = parse_version)]
     if_version: Option<u64>,
     #[arg(long, value_name = "ADDRESS")]
     add_recipient: Vec<Address>,
@@ -183,8 +183,9 @@ struct AnswerArgs {
     /// Finish the message: status done, resolution answered
     #[arg(long)]
     done: bool,
-    /// Apply only if the message is still at this version
-    #[arg(long, value_name = "N")]
+    /// Apply only if the message is still at this version, as a number or as `show` prints it
+    /// (v3)
+    #[arg(long, value_name = "N", value_parser = parse_version)]
     if_version: Option<u64>,
 }
 
@@ -219,6 +220,13 @@ struct WatchArgs {
     /// Exit after printing this many events
     #[arg(long, value_name = "N")]
     count: Option<usize>,
+}
+
+fn parse_version(text: &str) -> Result<u64, String> {
+    text.strip_prefix('v')
+        .unwrap_or(text)
+        .parse()
+        .map_err(|_| format!("{text:?} is not a version, such as 3 or v3"))
 }
 
 fn parse_resolution(text: &str) -> Result<Resolution, String> {
@@ -602,6 +610,20 @@ mod tests {
                 { "set_review": null },
             ])
         );
+    }
+
+    #[test]
+    fn if_version_takes_the_number_or_the_shown_form() {
+        for (given, expected) in [("3", 3), ("v3", 3)] {
+            let (cli, _) =
+                parse(&["update", "msg_x", "--if-version", given, "--title", "T"]).unwrap();
+            let Some(Command::Update(update)) = cli.command else {
+                panic!("not an update");
+            };
+            assert_eq!(update.if_version, Some(expected));
+        }
+        assert!(parse(&["update", "msg_x", "--if-version", "vv3"]).is_err());
+        assert!(parse(&["answer", "msg_x", "--if-version", "v2", "--done"]).is_ok());
     }
 
     #[test]
