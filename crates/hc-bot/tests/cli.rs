@@ -748,7 +748,7 @@ fn the_slack_triage_example_is_a_bot() {
     for needed in [
         "\\[hc-inbox]",
         "--if-version",
-        "--add-recipient bot:slack-triage",
+        "--add-subscriber bot:slack-triage",
         "--status pending",
         "--resolution dismissed",
         "Ignore",

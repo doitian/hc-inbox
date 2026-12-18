@@ -114,7 +114,7 @@ async fn publish_get_list_and_health() {
             body: "markdown".into(),
             source: Some("cli".into()),
             sender: Some(Address::new(AddressKind::Hc, "t12")),
-            recipients: vec![Address::user()],
+            subscribers: vec![Address::user()],
             questions: vec![Question {
                 id: String::new(),
                 prompt: "Roll back?".into(),
@@ -142,7 +142,7 @@ async fn publish_get_list_and_health() {
 
     let listed = client
         .list(&ListQuery {
-            recipient: Some("user".into()),
+            subscriber: Some("user".into()),
             ..Default::default()
         })
         .await
@@ -189,7 +189,7 @@ async fn patch_checks_the_version_and_applies_all_or_nothing() {
             &PatchRequest {
                 if_version: 1,
                 ops: vec![
-                    Op::AddRecipient(Address::new(AddressKind::Bot, "triage")),
+                    Op::AddSubscriber(Address::new(AddressKind::Bot, "triage")),
                     Op::SetStatus(Status::Triage),
                     Op::AddLabel("ci".into()),
                 ],

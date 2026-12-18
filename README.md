@@ -66,7 +66,7 @@ To receive webhooks without exposing the server, deploy
 
 ### Forward rules and deliveries
 
-Each new message goes through the `[[forward]]` rules in order. The first that matches adds its recipient and sets the
+Each new message goes through the `[[forward]]` rules in order. The first that matches adds its subscriber and sets the
 message's status; with no match it waits for the user, `pending`:
 
 ```toml
@@ -82,9 +82,9 @@ to = "bot:triage"
 set_status = "triage"                           # the default
 ```
 
-The server delivers each message to its recipients other than the user: `hc` addresses with `hc send`, `bot`
+The server delivers each message to its subscribers other than the user: `hc` addresses with `hc send`, `bot`
 addresses with `hc-bot send`, and `http` addresses with a POST signed by HMAC-SHA256. When the user finishes a message,
-a reply with their answers goes to the same recipients, and a bot's reply goes back to the message's original sender.
+a reply with their answers goes to the same subscribers, and a bot's reply goes back to the message's original sender.
 Failed deliveries are retried with backoff, and every attempt is in the message's history. See
 [Forward rules](docs/design.md#forward-rules) and [Deliveries](docs/design.md#deliveries).
 
@@ -98,7 +98,7 @@ HTTP/1.1 and JSON, the same routes on both listeners:
 ```sh
 sock=${XDG_RUNTIME_DIR:-~/Library/Caches}/hc-inbox/server.sock
 curl --unix-socket $sock -H 'content-type: application/json' \
-  -d '{"title":"Deploy failed","recipients":[{"kind":"user"}]}' http://localhost/v1/messages
+  -d '{"title":"Deploy failed","subscribers":[{"kind":"user"}]}' http://localhost/v1/messages
 curl --unix-socket $sock 'http://localhost/v1/messages?status=pending'
 curl --unix-socket $sock -X PATCH -H 'content-type: application/json' \
   -d '{"if_version":1,"ops":[{"set_status":"pending"}]}' http://localhost/v1/messages/<id>

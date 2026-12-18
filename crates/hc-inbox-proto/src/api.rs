@@ -16,7 +16,7 @@ pub struct PublishRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<Address>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recipients: Vec<Address>,
+    pub subscribers: Vec<Address>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Payload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -31,7 +31,7 @@ pub struct PublishRequest {
     /// A retry with the same key returns the message the first request created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    /// Checks the forward rules even though `recipients` is set.
+    /// Checks the forward rules even though `subscribers` is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rules: bool,
 }
@@ -43,7 +43,7 @@ pub struct ListQuery {
     pub status: Option<Status>,
     /// An address in its string form, such as `bot:triage` or `user`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recipient: Option<String>,
+    pub subscriber: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Defaults to [`ListQuery::DEFAULT_LIMIT`].
@@ -164,13 +164,13 @@ mod tests {
     fn list_query_encodes_as_url_query() {
         let query = ListQuery {
             status: Some(Status::Pending),
-            recipient: Some("bot:triage".into()),
+            subscriber: Some("bot:triage".into()),
             ..Default::default()
         };
         let value = serde_json::to_value(&query).unwrap();
         assert_eq!(
             value,
-            json!({ "status": "pending", "recipient": "bot:triage" })
+            json!({ "status": "pending", "subscriber": "bot:triage" })
         );
     }
 }

@@ -76,7 +76,7 @@ from_redb!(
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 
-/// A message or a reply waiting to reach one recipient.
+/// A message or a reply waiting to reach one address.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Delivery {
     #[serde(skip)]
@@ -113,7 +113,7 @@ struct Change {
 
 enum Send {
     Nothing,
-    /// The message as the change leaves it, to these recipients.
+    /// The message as the change leaves it, to these subscribers.
     Message(Vec<Address>),
     Reply(Reply),
 }
@@ -196,7 +196,7 @@ impl Store {
             txn.open_table(IDEMPOTENCY)?
                 .insert(key.as_str(), message.id.as_str())?;
         }
-        let deliveries = message_deliveries(&message, &message.recipients)?;
+        let deliveries = message_deliveries(&message, &message.subscribers)?;
         self.commit(txn, None, &message, entries, deliveries)?;
         Ok((message, true))
     }
@@ -225,7 +225,7 @@ impl Store {
             }
             items.insert((feed, item_id), message.id.as_str())?;
         }
-        let deliveries = message_deliveries(&message, &message.recipients)?;
+        let deliveries = message_deliveries(&message, &message.subscribers)?;
         self.commit(txn, None, &message, entries, deliveries)?;
         Ok(Some(message))
     }
@@ -252,7 +252,7 @@ impl Store {
             status: request.status.unwrap_or(Status::New),
             source: request.source.unwrap_or_else(|| "api".to_string()),
             sender: request.sender,
-            recipients: Vec::new(),
+            subscribers: Vec::new(),
             title: request.title,
             body: request.body,
             payload: request.payload,
@@ -266,9 +266,9 @@ impl Store {
             updated: now,
         };
         let ops: Vec<Op> = request
-            .recipients
+            .subscribers
             .into_iter()
-            .map(Op::AddRecipient)
+            .map(Op::AddSubscriber)
             .chain(request.labels.into_iter().map(Op::AddLabel))
             .chain(request.questions.into_iter().map(Op::AddQuestion))
             .chain(request.review.map(|review| Op::SetReview(Some(review))))
@@ -294,8 +294,8 @@ impl Store {
     }
 
     /// Applies all operations or none. Operations that change nothing record nothing. A patch that sets the
-    /// resolution `forwarded` delivers the message to each recipient its operations add and leave in place, even one
-    /// it had already; otherwise adding a recipient delivers nothing, so a bot can add itself to hear the answer.
+    /// resolution `forwarded` delivers the message to each subscriber its operations add and leave in place, even one
+    /// it had already; otherwise adding a subscriber delivers nothing, so a bot can add itself to hear the answer.
     pub fn patch(&self, id: &str, if_version: u64, ops: Vec<Op>) -> Result<Message> {
         self.update(id, Some(if_version), |message| {
             let before = message.clone();
@@ -308,8 +308,8 @@ impl Store {
             let send = if forwards {
                 let mut to: Vec<Address> = Vec::new();
                 for op in &ops {
-                    if let Op::AddRecipient(address) = op
-                        && message.has_recipient(address)
+                    if let Op::AddSubscriber(address) = op
+                        && message.has_subscriber(address)
                         && !to.iter().any(|seen| seen.same_target(address))
                     {
                         to.push(address.clone());
@@ -460,8 +460,8 @@ impl Store {
 
     /// The most recently updated first, without their history.
     pub fn list(&self, query: &ListQuery) -> Result<Vec<Message>> {
-        let recipient = query
-            .recipient
+        let subscriber = query
+            .subscriber
             .as_deref()
             .map(str::parse::<Address>)
             .transpose()
@@ -509,9 +509,9 @@ impl Store {
             {
                 continue;
             }
-            if recipient
+            if subscriber
                 .as_ref()
-                .is_some_and(|recipient| !message.has_recipient(recipient))
+                .is_some_and(|subscriber| !message.has_subscriber(subscriber))
             {
                 continue;
             }
@@ -693,12 +693,12 @@ fn message_deliveries(message: &Message, to: &[Address]) -> Result<Vec<Delivery>
     let body = serde_json::to_string(&message.summary())?;
     Ok(to
         .iter()
-        .filter(|recipient| recipient.kind != AddressKind::User)
-        .map(|recipient| queued(message, recipient.clone(), false, body.clone()))
+        .filter(|subscriber| subscriber.kind != AddressKind::User)
+        .map(|subscriber| queued(message, subscriber.clone(), false, body.clone()))
         .collect())
 }
 
-/// A reply goes to every recipient but the user and whoever wrote it. A reply from anyone but the user also goes to
+/// A reply goes to every subscriber but the user and whoever wrote it. A reply from anyone but the user also goes to
 /// the message's original sender, so a bot that handled the user's answer can report back to it.
 fn reply_deliveries(message: &Message, reply: &Reply) -> Result<Vec<Delivery>> {
     let sender = message
@@ -706,7 +706,7 @@ fn reply_deliveries(message: &Message, reply: &Reply) -> Result<Vec<Delivery>> {
         .iter()
         .filter(|_| reply.from.kind != AddressKind::User);
     let mut targets: Vec<&Address> = Vec::new();
-    for target in sender.chain(&message.recipients) {
+    for target in sender.chain(&message.subscribers) {
         if target.kind != AddressKind::User
             && !target.same_target(&reply.from)
             && !targets.iter().any(|seen| seen.same_target(target))
@@ -891,7 +891,7 @@ mod tests {
             .publish(PublishRequest {
                 title: "second".into(),
                 source: Some("feed:github".into()),
-                recipients: vec![Address::new(AddressKind::Bot, "triage")],
+                subscribers: vec![Address::new(AddressKind::Bot, "triage")],
                 ..Default::default()
             })
             .unwrap()
@@ -929,7 +929,7 @@ mod tests {
         );
         assert_eq!(
             ids(ListQuery {
-                recipient: Some("bot:triage".into()),
+                subscriber: Some("bot:triage".into()),
                 ..Default::default()
             }),
             std::slice::from_ref(&second.id)
@@ -941,7 +941,7 @@ mod tests {
         );
         assert!(matches!(
             store.list(&ListQuery {
-                recipient: Some("mail:x".into()),
+                subscriber: Some("mail:x".into()),
                 ..Default::default()
             }),
             Err(StoreError::Invalid(_))
@@ -1189,7 +1189,7 @@ mod tests {
         let message = store
             .publish(PublishRequest {
                 title: "t".into(),
-                recipients: vec![Address::new(AddressKind::Bot, "triage")],
+                subscribers: vec![Address::new(AddressKind::Bot, "triage")],
                 ..Default::default()
             })
             .unwrap()
@@ -1232,7 +1232,7 @@ mod tests {
         store
             .publish(PublishRequest {
                 title: "t".into(),
-                recipients: vec![Address::new(AddressKind::Http, "x")],
+                subscribers: vec![Address::new(AddressKind::Http, "x")],
                 ..Default::default()
             })
             .unwrap();
@@ -1251,14 +1251,14 @@ mod tests {
     }
 
     #[test]
-    fn replies_reach_the_recipients_and_the_sender_but_never_their_author() {
+    fn replies_reach_the_subscribers_and_the_sender_but_never_their_author() {
         let (_dir, store) = store();
         let bot = Address::new(AddressKind::Bot, "triage");
         let message = store
             .publish(PublishRequest {
                 title: "t".into(),
                 sender: Some(Address::new(AddressKind::Hc, "t12")),
-                recipients: vec![bot.clone(), Address::user()],
+                subscribers: vec![bot.clone(), Address::user()],
                 questions: vec![Question {
                     id: String::new(),
                     prompt: "Ok?".into(),
@@ -1327,12 +1327,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_forwarding_patch_delivers_to_the_recipients_it_adds() {
+    fn only_a_forwarding_patch_delivers_to_the_subscribers_it_adds() {
         let (_dir, store) = store();
         let message = store
             .publish(PublishRequest {
                 title: "t".into(),
-                recipients: vec![Address::user()],
+                subscribers: vec![Address::user()],
                 ..Default::default()
             })
             .unwrap()
@@ -1341,7 +1341,7 @@ mod tests {
             .patch(
                 &message.id,
                 1,
-                vec![Op::AddRecipient(Address::new(AddressKind::Bot, "triage"))],
+                vec![Op::AddSubscriber(Address::new(AddressKind::Bot, "triage"))],
             )
             .unwrap();
         assert!(
@@ -1354,8 +1354,8 @@ mod tests {
                 &message.id,
                 message.version,
                 vec![
-                    Op::AddRecipient(Address::new(AddressKind::Hc, "t5")),
-                    Op::AddRecipient(Address::new(AddressKind::Bot, "triage")),
+                    Op::AddSubscriber(Address::new(AddressKind::Hc, "t5")),
+                    Op::AddSubscriber(Address::new(AddressKind::Bot, "triage")),
                     Op::SetStatus(Status::Done),
                     Op::SetResolution(Resolution::Forwarded),
                 ],
@@ -1365,7 +1365,7 @@ mod tests {
         assert_eq!(
             targets(&store),
             [("hc:t5".into(), false), ("bot:triage".into(), false)],
-            "a forward reaches a recipient the message already had"
+            "a forward reaches a subscriber the message already had"
         );
         let body: Message = serde_json::from_str(&queued[0].body).unwrap();
         assert_eq!(body.version, forwarded.version);
@@ -1382,9 +1382,9 @@ mod tests {
                 &message.id,
                 forwarded.version,
                 vec![
-                    Op::AddRecipient(gone.clone()),
-                    Op::RemoveRecipient(gone),
-                    Op::AddRecipient(Address::new(AddressKind::Hc, "t6")),
+                    Op::AddSubscriber(gone.clone()),
+                    Op::RemoveSubscriber(gone),
+                    Op::AddSubscriber(Address::new(AddressKind::Hc, "t6")),
                     Op::SetResolution(Resolution::Forwarded),
                     Op::AddLabel("again".into()),
                 ],

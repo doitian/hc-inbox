@@ -71,9 +71,9 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct TriageArgs {
-    /// Only messages addressed to this recipient, such as bot:triage
+    /// Only messages addressed to this subscriber, such as bot:triage
     #[arg(long, value_name = "ADDRESS")]
-    recipient: Option<Address>,
+    subscriber: Option<Address>,
 }
 
 #[derive(Debug, Args)]
@@ -104,7 +104,7 @@ struct PublishArgs {
     title: String,
     #[command(flatten)]
     body: BodyFlags,
-    /// A recipient, such as bot:triage, hc:t12 or user; repeat it for each. The message is
+    /// A subscriber, such as bot:triage, hc:t12 or user; repeat it for each. The message is
     /// delivered to each, and the server's forward rules are skipped
     #[arg(long, value_name = "ADDRESS")]
     to: Vec<Address>,
@@ -140,9 +140,9 @@ struct PublishArgs {
 struct ListArgs {
     #[arg(long)]
     status: Option<Status>,
-    /// Only messages addressed to this recipient, such as bot:triage
+    /// Only messages addressed to this subscriber, such as bot:triage
     #[arg(long, value_name = "ADDRESS")]
-    recipient: Option<Address>,
+    subscriber: Option<Address>,
     /// Only messages from this source, such as cli or feed:github
     #[arg(long)]
     source: Option<String>,
@@ -159,9 +159,9 @@ struct UpdateArgs {
     #[arg(long, value_name = "N", value_parser = parse_version)]
     if_version: Option<u64>,
     #[arg(long, value_name = "ADDRESS")]
-    add_recipient: Vec<Address>,
+    add_subscriber: Vec<Address>,
     #[arg(long, value_name = "ADDRESS")]
-    remove_recipient: Vec<Address>,
+    remove_subscriber: Vec<Address>,
     /// Add a question; --choice, --recommended, --multi and --context after it describe it
     #[arg(long, value_name = "PROMPT")]
     add_question: Vec<String>,
@@ -220,9 +220,9 @@ struct WatchArgs {
     /// Only changes that leave the message in this status
     #[arg(long)]
     status: Option<Status>,
-    /// Only messages addressed to this recipient
+    /// Only messages addressed to this subscriber
     #[arg(long, value_name = "ADDRESS")]
-    recipient: Option<Address>,
+    subscriber: Option<Address>,
     /// Only messages from this source
     #[arg(long)]
     source: Option<String>,
@@ -365,7 +365,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
         Command::List(args) => {
             let messages = client.list(&ListQuery {
                 status: args.status,
-                recipient: args.recipient.map(|recipient| recipient.to_string()),
+                subscriber: args.subscriber.map(|subscriber| subscriber.to_string()),
                 source: args.source,
                 limit: args.limit,
             })?;
@@ -419,7 +419,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
         Command::Watch(args) => {
             let filter = watch::Filter {
                 status: args.status,
-                recipient: args.recipient,
+                subscriber: args.subscriber,
                 source: args.source,
                 message: args.message,
             };
@@ -427,7 +427,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
         }
         Command::Triage(args) => triage::run(
             &client,
-            args.recipient.as_ref(),
+            args.subscriber.as_ref(),
             &mut io::stdin().lock(),
             out,
             &mut io::stderr(),
@@ -478,7 +478,7 @@ fn publish_request(
         body: args.body.read()?.unwrap_or_default(),
         source: Some("cli".to_string()),
         sender: identity(args.from, context),
-        recipients: args.to,
+        subscribers: args.to,
         payload,
         labels: args.label,
         questions: questions
@@ -502,17 +502,17 @@ fn update_ops(args: UpdateArgs, matches: &ArgMatches, context: &Context) -> Resu
         ops.extend(args::positions(matches, id).into_iter().zip(values));
     };
     add(
-        "add_recipient",
-        args.add_recipient
+        "add_subscriber",
+        args.add_subscriber
             .into_iter()
-            .map(Op::AddRecipient)
+            .map(Op::AddSubscriber)
             .collect(),
     );
     add(
-        "remove_recipient",
-        args.remove_recipient
+        "remove_subscriber",
+        args.remove_subscriber
             .into_iter()
-            .map(Op::RemoveRecipient)
+            .map(Op::RemoveSubscriber)
             .collect(),
     );
     add(
@@ -607,7 +607,7 @@ mod tests {
             "msg_x",
             "--status",
             "pending",
-            "--add-recipient",
+            "--add-subscriber",
             "bot:me",
             "--add-question",
             "Reply now?",
@@ -626,7 +626,7 @@ mod tests {
             serde_json::to_value(&ops).unwrap(),
             serde_json::json!([
                 { "set_status": "pending" },
-                { "add_recipient": { "kind": "bot", "address": "me" } },
+                { "add_subscriber": { "kind": "bot", "address": "me" } },
                 { "add_question": { "prompt": "Reply now?", "choices": ["Yes", "Draft only"],
                                     "multi": false } },
                 { "add_label": "ci" },
@@ -655,7 +655,7 @@ mod tests {
         let ops = ops(&[
             "update",
             "msg_x",
-            "--remove-recipient",
+            "--remove-subscriber",
             "user",
             "--remove-question",
             "q1",
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(
             ops,
             [
-                Op::RemoveRecipient(Address::user()),
+                Op::RemoveSubscriber(Address::user()),
                 Op::RemoveQuestion("q1".into()),
                 Op::SetStatus(Status::Done),
                 Op::SetResolution(Resolution::Dismissed),
@@ -710,7 +710,7 @@ mod tests {
         assert_eq!(request.source.as_deref(), Some("cli"));
         assert_eq!(request.sender, Some(Address::new(AddressKind::Hc, "t12")));
         assert_eq!(
-            request.recipients,
+            request.subscribers,
             [Address::new(AddressKind::Bot, "triage")]
         );
         assert_eq!(request.questions[0].prompt, "Ok?");

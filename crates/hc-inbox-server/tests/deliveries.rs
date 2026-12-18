@@ -230,7 +230,7 @@ async fn a_forwarded_message_and_the_replies_reach_the_bot_and_the_sender() {
             &hc_inbox_proto::PatchRequest {
                 if_version: message.version,
                 ops: vec![
-                    hc_inbox_proto::Op::AddRecipient(Address::user()),
+                    hc_inbox_proto::Op::AddSubscriber(Address::user()),
                     hc_inbox_proto::Op::SetStatus(Status::Pending),
                 ],
             },
@@ -296,7 +296,7 @@ async fn failures_are_retried_with_backoff_then_given_up() {
     let first = client
         .publish(&PublishRequest {
             title: "first".into(),
-            recipients: vec![Address::new(AddressKind::Hc, "t5")],
+            subscribers: vec![Address::new(AddressKind::Hc, "t5")],
             ..Default::default()
         })
         .await
@@ -304,7 +304,7 @@ async fn failures_are_retried_with_backoff_then_given_up() {
     let second = client
         .publish(&PublishRequest {
             title: "second".into(),
-            recipients: vec![Address::new(AddressKind::Hc, "t5")],
+            subscribers: vec![Address::new(AddressKind::Hc, "t5")],
             ..Default::default()
         })
         .await
@@ -341,7 +341,7 @@ async fn failures_are_retried_with_backoff_then_given_up() {
     let doomed = client
         .publish(&PublishRequest {
             title: "doomed".into(),
-            recipients: vec![Address::new(AddressKind::Bot, "gone")],
+            subscribers: vec![Address::new(AddressKind::Bot, "gone")],
             ..Default::default()
         })
         .await
@@ -392,7 +392,7 @@ async fn http_deliveries_are_signed_and_a_refusal_is_final() {
     let message = client
         .publish(&PublishRequest {
             title: "hook".into(),
-            recipients: vec![Address::new(AddressKind::Http, &url)],
+            subscribers: vec![Address::new(AddressKind::Http, &url)],
             ..Default::default()
         })
         .await
@@ -419,7 +419,7 @@ async fn http_deliveries_are_signed_and_a_refusal_is_final() {
     let refused = client
         .publish(&PublishRequest {
             title: "refused".into(),
-            recipients: vec![Address::new(AddressKind::Http, &url)],
+            subscribers: vec![Address::new(AddressKind::Http, &url)],
             ..Default::default()
         })
         .await
@@ -440,7 +440,7 @@ async fn a_queued_delivery_survives_a_restart() {
         .client()
         .publish(&PublishRequest {
             title: "later".into(),
-            recipients: vec![Address::new(AddressKind::Hc, "t5")],
+            subscribers: vec![Address::new(AddressKind::Hc, "t5")],
             ..Default::default()
         })
         .await
@@ -459,9 +459,9 @@ async fn a_queued_delivery_survives_a_restart() {
     inbox.stop().await;
 }
 
-/// The TUI's forward: one PATCH that adds the recipient and finishes the message as forwarded.
+/// The TUI's forward: one PATCH that adds the subscriber and finishes the message as forwarded.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_forwarding_patch_delivers_to_the_added_recipient() {
+async fn a_forwarding_patch_delivers_to_the_added_subscriber() {
     use hc_inbox_proto::{Op, PatchRequest, Resolution};
 
     let inbox = Inbox::start(TRIAGE_RULE).await;
@@ -469,7 +469,7 @@ async fn a_forwarding_patch_delivers_to_the_added_recipient() {
     let message = client
         .publish(&PublishRequest {
             title: "Look at this".into(),
-            recipients: vec![Address::user()],
+            subscribers: vec![Address::user()],
             ..Default::default()
         })
         .await
@@ -482,7 +482,7 @@ async fn a_forwarding_patch_delivers_to_the_added_recipient() {
             &PatchRequest {
                 if_version: message.version,
                 ops: vec![
-                    Op::AddRecipient(Address::new(AddressKind::Hc, "t7")),
+                    Op::AddSubscriber(Address::new(AddressKind::Hc, "t7")),
                     Op::SetStatus(Status::Done),
                     Op::SetResolution(Resolution::Forwarded),
                 ],
@@ -508,7 +508,7 @@ async fn a_forwarding_patch_delivers_to_the_added_recipient() {
             &PatchRequest {
                 if_version: forwarded.version,
                 ops: vec![
-                    Op::AddRecipient(Address::new(AddressKind::Bot, "notes")),
+                    Op::AddSubscriber(Address::new(AddressKind::Bot, "notes")),
                     Op::SetStatus(Status::Pending),
                 ],
             },
@@ -518,7 +518,7 @@ async fn a_forwarding_patch_delivers_to_the_added_recipient() {
     sleep(Duration::from_millis(300)).await;
     assert!(
         inbox.calls("hc-bot").is_empty(),
-        "adding a recipient without forwarding delivers nothing"
+        "adding a subscriber without forwarding delivers nothing"
     );
     inbox.stop().await;
 }
@@ -531,7 +531,7 @@ async fn a_long_message_is_typed_without_its_payload() {
         .client()
         .publish(&PublishRequest {
             title: "big".into(),
-            recipients: vec![Address::new(AddressKind::Hc, "t5")],
+            subscribers: vec![Address::new(AddressKind::Hc, "t5")],
             payload: Some(hc_inbox_proto::Payload::from_json(payload).unwrap()),
             ..Default::default()
         })
@@ -585,7 +585,7 @@ async fn a_redirect_fails_the_delivery_and_is_not_followed() {
             .client()
             .publish(&PublishRequest {
                 title: path.into(),
-                recipients: vec![Address::new(AddressKind::Http, &url)],
+                subscribers: vec![Address::new(AddressKind::Http, &url)],
                 ..Default::default()
             })
             .await

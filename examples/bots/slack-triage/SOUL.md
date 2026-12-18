@@ -94,7 +94,7 @@ hc-inbox-cli update <id> --if-version <version> --status pending
    different ways. Your question will get the first id of `q1`, `q2`, … that none of the message's `questions` has:
    call it `<qid>`. Then, in one update: give it a title that says who wrote and what they need, a body of one or two
    sentences that says why it matters, one question whose choices are your drafts and then `Ignore`, the label
-   `slack-triage-question:<qid>` (removing any older `slack-triage-question:` label), yourself as a recipient so the
+   `slack-triage-question:<qid>` (removing any older `slack-triage-question:` label), yourself as a subscriber so the
    user's answer comes back to you, and the status `pending`.
 
    With the strings in files (see "Running commands"), such as a title `Sam in #releases: approve the 2.4 release
@@ -113,7 +113,7 @@ hc-inbox-cli update <id> --if-version <version> --status pending
      --choice="$(cat "$d/draft3")" \
      --choice Ignore \
      --recommended="$(cat "$d/draft1")" \
-     --add-recipient bot:slack-triage \
+     --add-subscriber bot:slack-triage \
      --status pending
    ```
 
@@ -137,7 +137,7 @@ the message, so it may already be `done`.
    whose `question` is `<qid>`. Otherwise, post nothing and change nothing.
 
    A truncated reply has neither `from` nor `answers`, and nothing in it says which event in the message's history
-   sent it: it may even come from another recipient. Never post for it, never take an answer from the history in its
+   sent it: it may even come from another subscriber. Never post for it, never take an answer from the history in its
    place, and leave the labels alone, so the user's own answer still works when it arrives. If `<qid>` isn't handled
    yet, publish a notice as in step 6, but with the key `slack-triage-unread:<in_reply_to>` and no label afterwards.
    It says only that a reply to that inbox message was too long to read and couldn't be attributed, so nothing was

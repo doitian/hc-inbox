@@ -357,7 +357,7 @@ fn f_forwards_to_the_agent_picked_or_the_address_typed() {
     assert_eq!(
         ops,
         [
-            Op::AddRecipient("hc:t2".parse().unwrap()),
+            Op::AddSubscriber("hc:t2".parse().unwrap()),
             Op::SetStatus(Status::Done),
             Op::SetResolution(Resolution::Forwarded),
         ]
@@ -368,14 +368,14 @@ fn f_forwards_to_the_agent_picked_or_the_address_typed() {
     app.handle_key(ctrl('j'));
     assert_eq!(
         forward_ops(press(&mut app, "\n"))[0],
-        Op::AddRecipient("hc:t2".parse().unwrap())
+        Op::AddSubscriber("hc:t2".parse().unwrap())
     );
 
     press(&mut app, "f");
     app.update(Update::Agents(Err("no hc".into())));
     assert_eq!(
         forward_ops(press(&mut app, "bot:triage\n"))[0],
-        Op::AddRecipient("bot:triage".parse().unwrap())
+        Op::AddSubscriber("bot:triage".parse().unwrap())
     );
 }
 
@@ -418,7 +418,7 @@ fn the_forward_target_enter_picks_is_the_one_highlighted() {
         }
         let rows = highlighted(&app, 100, height);
         let picked = forward_ops(app.handle_key(key(KeyCode::Enter)));
-        assert_eq!(picked[0], Op::AddRecipient("hc:t11".parse().unwrap()));
+        assert_eq!(picked[0], Op::AddSubscriber("hc:t11".parse().unwrap()));
         assert!(
             rows.iter().any(|row| row.starts_with("t11")),
             "t11 is on screen and highlighted at height {height}: {rows:?}"

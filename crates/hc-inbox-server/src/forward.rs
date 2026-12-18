@@ -1,4 +1,4 @@
-//! Forward rules: on every new message the first rule that matches adds its recipient and sets its status.
+//! Forward rules: on every new message the first rule that matches adds its subscriber and sets its status.
 
 use anyhow::{Context as _, Result, bail};
 use hc_inbox_proto::{Address, AddressKind, HistoryEvent, Message, Status};
@@ -13,7 +13,7 @@ pub struct ForwardConfig {
     /// Every condition given must hold; none matches every message.
     #[serde(default, rename = "match")]
     pub when: MatchConfig,
-    /// The recipient to add, such as `bot:triage`.
+    /// The subscriber to add, such as `bot:triage`.
     pub to: String,
     /// Defaults to `triage`.
     pub set_status: Option<Status>,
@@ -114,16 +114,16 @@ pub fn rules(configs: &[ForwardConfig]) -> Result<Vec<Rule>> {
     Ok(rules)
 }
 
-/// Decides where a message being published goes. A message without recipients, or with `check_rules`, goes through
-/// the rules, and the first match adds its recipient and sets its status. A message still `new` after that becomes
-/// `triage` when it has a recipient other than the user, else `pending`. Returns the `forwarded` event of a match.
+/// Decides where a message being published goes. A message without subscribers, or with `check_rules`, goes through
+/// the rules, and the first match adds its subscriber and sets its status. A message still `new` after that becomes
+/// `triage` when it has a subscriber other than the user, else `pending`. Returns the `forwarded` event of a match.
 pub fn route(rules: &[Rule], message: &mut Message, check_rules: bool) -> Option<HistoryEvent> {
     let mut forwarded = None;
-    if (message.recipients.is_empty() || check_rules)
+    if (message.subscribers.is_empty() || check_rules)
         && let Some(rule) = rules.iter().find(|rule| rule.matches(message))
     {
-        if !message.has_recipient(&rule.to) {
-            message.recipients.push(rule.to.clone());
+        if !message.has_subscriber(&rule.to) {
+            message.subscribers.push(rule.to.clone());
         }
         message.status = rule.set_status;
         message.resolution = None;
@@ -134,9 +134,9 @@ pub fn route(rules: &[Rule], message: &mut Message, check_rules: bool) -> Option
     }
     if message.status == Status::New {
         let delivered = message
-            .recipients
+            .subscribers
             .iter()
-            .any(|recipient| recipient.kind != AddressKind::User);
+            .any(|subscriber| subscriber.kind != AddressKind::User);
         message.status = if delivered {
             Status::Triage
         } else {
@@ -234,12 +234,12 @@ mod tests {
             })
         );
         assert_eq!(feed.status, Status::Triage);
-        assert_eq!(feed.recipients, [Address::new(AddressKind::Bot, "triage")]);
+        assert_eq!(feed.subscribers, [Address::new(AddressKind::Bot, "triage")]);
 
         let mut cli = message("cli", "Deploy failed");
         assert_eq!(route(&rules, &mut cli, false), None);
         assert_eq!(cli.status, Status::Pending);
-        assert!(cli.recipients.is_empty());
+        assert!(cli.subscribers.is_empty());
     }
 
     #[test]
@@ -259,41 +259,41 @@ mod tests {
         .unwrap();
         let mut deploy = message("cli", "DEPLOY failed");
         route(&rules, &mut deploy, false);
-        assert_eq!(deploy.recipients, [Address::new(AddressKind::Hc, "t5")]);
+        assert_eq!(deploy.subscribers, [Address::new(AddressKind::Hc, "t5")]);
         assert_eq!(deploy.status, Status::Pending);
 
         let mut other = message("cli", "Build failed");
         route(&rules, &mut other, false);
         assert_eq!(
-            other.recipients,
+            other.subscribers,
             [Address::new(AddressKind::Bot, "catchall")]
         );
         assert_eq!(other.status, Status::Triage);
     }
 
     #[test]
-    fn explicit_recipients_skip_the_rules_unless_asked() {
+    fn explicit_subscribers_skip_the_rules_unless_asked() {
         let rules = rules_from("[[forward]]\nname = \"all\"\nto = \"bot:triage\"").unwrap();
         let mut to_user = message("cli", "t");
-        to_user.recipients.push(Address::user());
+        to_user.subscribers.push(Address::user());
         assert_eq!(route(&rules, &mut to_user, false), None);
         assert_eq!(to_user.status, Status::Pending);
 
         let mut to_bot = message("cli", "t");
         to_bot
-            .recipients
+            .subscribers
             .push(Address::new(AddressKind::Bot, "other"));
         assert_eq!(route(&rules, &mut to_bot, false), None);
         assert_eq!(to_bot.status, Status::Triage);
 
         let mut with_rules = message("cli", "t");
-        with_rules.recipients.push(Address::user());
+        with_rules.subscribers.push(Address::user());
         assert!(route(&rules, &mut with_rules, true).is_some());
-        assert_eq!(with_rules.recipients.len(), 2);
+        assert_eq!(with_rules.subscribers.len(), 2);
 
         let mut done = message("cli", "t");
         done.status = Status::Done;
-        done.recipients.push(Address::user());
+        done.subscribers.push(Address::user());
         route(&rules, &mut done, false);
         assert_eq!(
             done.status,

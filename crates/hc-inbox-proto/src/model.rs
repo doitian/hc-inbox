@@ -126,7 +126,7 @@ impl PartialEq for Payload {
     }
 }
 
-/// A sender or recipient. Its string form is `kind:address`, or `user`.
+/// A sender or subscriber. Its string form is `kind:address`, or `user`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address {
     pub kind: AddressKind,
@@ -310,7 +310,7 @@ impl ReviewRequest {
     }
 }
 
-/// A reply in a message's thread, built for every recipient except the user.
+/// A reply in a message's thread, built for every subscriber except the user.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reply {
     pub in_reply_to: String,
@@ -401,7 +401,7 @@ pub struct Message {
     #[serde(default)]
     pub sender: Option<Address>,
     #[serde(default)]
-    pub recipients: Vec<Address>,
+    pub subscribers: Vec<Address>,
     pub title: String,
     #[serde(default)]
     pub body: String,
@@ -431,10 +431,10 @@ impl Message {
         self.questions.iter().find(|question| question.id == id)
     }
 
-    pub fn has_recipient(&self, address: &Address) -> bool {
-        self.recipients
+    pub fn has_subscriber(&self, address: &Address) -> bool {
+        self.subscribers
             .iter()
-            .any(|recipient| recipient.same_target(address))
+            .any(|subscriber| subscriber.same_target(address))
     }
 
     /// The message without its history, as lists and events carry it.
@@ -573,7 +573,7 @@ mod tests {
             "status": "pending",
             "source": "feed:github",
             "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
-            "recipients": [{ "kind": "bot", "address": "triage" }, { "kind": "user" }],
+            "subscribers": [{ "kind": "bot", "address": "triage" }, { "kind": "user" }],
             "title": "Deploy failed on main",
             "body": "markdown",
             "payload": { "any": "thing" },
@@ -599,7 +599,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(message.status, Status::Pending);
-        assert!(message.has_recipient(&Address::user()));
+        assert!(message.has_subscriber(&Address::user()));
         assert_eq!(
             message.history[1].event,
             HistoryEvent::Updated {

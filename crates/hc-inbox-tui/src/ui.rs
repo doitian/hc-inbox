@@ -167,8 +167,8 @@ fn detail_lines(message: &Message) -> Vec<Line<'static>> {
         format!("from {from} via {}", clean(&message.source)),
         dim,
     ));
-    if !message.recipients.is_empty() {
-        let to: Vec<String> = message.recipients.iter().map(address).collect();
+    if !message.subscribers.is_empty() {
+        let to: Vec<String> = message.subscribers.iter().map(address).collect();
         out.push(Line::styled(format!("to {}", to.join(", ")), dim));
     }
     if !message.labels.is_empty() {

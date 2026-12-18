@@ -38,7 +38,7 @@ to them, which the TUI needs anyway.
 
 Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `events` (seq → event), `idempotency`
 (publish key → message id), `feeds` (feed name → checkpoint), `feed_items` ((feed name, item id) → message id, for
-replay protection), `deliveries` (sequence number → a message or reply waiting to reach one recipient, for retries), `meta` (schema version). A change writes the
+replay protection), `deliveries` (sequence number → a message or reply waiting to reach one address, for retries), `meta` (schema version). A change writes the
 message, its `by_status` entry and its event in one transaction; a feed item also writes its item id and the feed's
 checkpoint in that transaction.
 
@@ -56,11 +56,11 @@ stream.
 | Method and path                  | Effect                                                                 |
 | -------------------------------- | ---------------------------------------------------------------------- |
 | `POST /v1/messages`              | Publish. Returns the message. An `idempotency_key` makes retries safe. |
-| `GET /v1/messages?status=&recipient=&source=&limit=` | List                                             |
+| `GET /v1/messages?status=&subscriber=&source=&limit=` | List                                             |
 | `GET /v1/messages/{id}`          | One message with its history                                           |
 | `PATCH /v1/messages/{id}`        | Update (below). Requires `if_version`; a stale version gets 409.       |
 | `POST /v1/messages/{id}/answers` | Answer questions, optionally finishing the message                     |
-| `POST /v1/messages/{id}/replies` | Add a reply to the thread, delivered to the recipients                 |
+| `POST /v1/messages/{id}/replies` | Add a reply to the thread, delivered to the subscribers                |
 | `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
 | `GET /v1/health`                 | Version and counts                                                     |
 
@@ -87,7 +87,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
   "status": "pending",            // new | triage | pending | done
   "source": "feed:github",         // where it came in: feed:<name>, cli, bot:<name>, api
   "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
-  "recipients": [{ "kind": "bot", "address": "triage" }, { "kind": "user" }],
+  "subscribers": [{ "kind": "bot", "address": "triage" }, { "kind": "user" }],
   "title": "Deploy failed on main",
   "body": "markdown",
   "payload": { /* the raw feed event, untouched */ },
@@ -108,7 +108,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
 }
 ```
 
-**Addresses.** A sender or recipient is `{kind, address, name?}`. `kind` is one of:
+**Addresses.** A sender or subscriber is `{kind, address, name?}`. `kind` is one of:
 
 - `hc`: a terminal (`t12`, `machine/t12`). Delivered with `hc send`.
 - `bot`: an hc-bot by name. Delivered with `hc-bot send`, which starts the bot if needed.
@@ -128,33 +128,33 @@ one call:
 
 ```json
 { "if_version": 3, "ops": [
-  { "add_recipient": { "kind": "bot", "address": "triage" } },
+  { "add_subscriber": { "kind": "bot", "address": "triage" } },
   { "add_question": { "prompt": "Reply now?", "choices": ["Yes", "Draft only"] } },
   { "set_status": "pending" },
   { "set_title": "…" }, { "set_body": "…" }, { "add_label": "ci" }
 ] }
 ```
 
-The operations: `add_recipient`, `remove_recipient`, `add_question` (its `id` defaults to the next free `qN`),
+The operations: `add_subscriber`, `remove_subscriber`, `add_question` (its `id` defaults to the next free `qN`),
 `remove_question`, `set_status`, `set_resolution` (needs status `done`; any other status clears it), `set_title`,
 `set_body`, `add_label`, `remove_label` and `set_review` (`null` removes it). Operations that change nothing record
 nothing. A reply (`POST /replies`) is kept in the history as a `replied` entry.
 
-Adding a recipient doesn't deliver to it, so a bot can add itself to hear the answer. A `PATCH` that also sets the
+Adding a subscriber doesn't deliver to it, so a bot can add itself to hear the answer. A `PATCH` that also sets the
 resolution `forwarded` is a forward, such as the TUI's `f`: the message, as that `PATCH` leaves it, is delivered to
-each recipient it adds.
+each subscriber it adds.
 
 **Replies carry the sender.** When the user answers and finishes a message, the server builds a reply and delivers it
-to every recipient except the user:
+to every subscriber except the user:
 
 ```json
 { "in_reply_to": "msg_01J…", "from": { "kind": "user" }, "original_sender": { "kind": "hc", "address": "t12" },
   "answers": [ … ], "text": "…", "reply_to": "hc-inbox-cli reply msg_01J… --text …" }
 ```
 
-So a bot that added itself as recipient learns the answer and who first wrote, and can continue the conversation:
+So a bot that added itself as a subscriber learns the answer and who first wrote, and can continue the conversation:
 it replies through the server (`POST /replies`), and the server delivers to the original sender. A reply from the user
-goes to every recipient except the user; a reply from anyone else goes to the original sender and every recipient,
+goes to every subscriber except the user; a reply from anyone else goes to the original sender and every subscriber,
 except the user and whoever wrote it, so no one is sent their own reply. `answers` holds all of the message's answers.
 Deliveries are retried with backoff and recorded in the message history (see [Deliveries](#deliveries)).
 
@@ -179,8 +179,8 @@ program in that terminal, so without one there is nothing to review. `diff`'s `r
 may leave `terminal` out. The TUI passes it as
 `--terminal`, so plannotator-tui delivers the feedback straight to that agent, and the server only records that the
 review happened and marks the message done. Without a `terminal`, the result (approval and annotations) becomes the
-answer: approved → done, with the annotations sent first as a reply; changes requested → a reply to the recipients with the
-annotations, and the message stays pending until they publish a new version.
+answer: approved → done, with the annotations sent first as a reply; changes requested → a reply to the subscribers with
+the annotations, and the message stays pending until they publish a new version.
 
 An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md`,
 `--review-diff [--base main | --commit SHA | --pr N | --staged | --unstaged]` or `--review-last`. The last two fill in
@@ -333,10 +333,10 @@ hc-inbox-cli publish --title T [--body - | --file F] [--to bot:triage [--rules]]
                      [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]
                       | --review-last]
 hc-inbox-cli list [--status pending] [--json]       hc-inbox-cli show <id> [--json]
-hc-inbox-cli update <id> --status pending --add-recipient bot:me --add-question …
+hc-inbox-cli update <id> --status pending --add-subscriber bot:me --add-question …
 hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done]
 hc-inbox-cli reply <id> --text …                    hc-inbox-cli watch [--status triage]  (NDJSON event stream)
-hc-inbox-cli triage [--recipient bot:triage]        (interactive: next triage message, act on it)
+hc-inbox-cli triage [--subscriber bot:triage]        (interactive: next triage message, act on it)
 hc-inbox-cli --skill                                (prints the embedded SKILL.md: how an agent uses the inbox)
 ```
 
@@ -347,7 +347,7 @@ automatically, retrying once on a conflict after showing what changed.
 action per line: `d` dismiss (done, `dismissed`), `p` pending, `q` a question for the user (a prompt, then choices
 separated by commas) and pending, `f ADDRESS` forward (done, `forwarded`), `s` skip, `x` quit. Each action is one
 `PATCH` pinned to the version shown; on a conflict it says what changed and shows the message again. A message a bot
-took between the list and the read (no longer in `triage`, or no longer for `--recipient`) is passed over. It looks at
+took between the list and the read (no longer in `triage`, or no longer for `--subscriber`) is passed over. It looks at
 the 1000 most recently updated messages in `triage` (the API's largest list), and says so when there are more.
 
 ## hc-inbox-tui
@@ -377,14 +377,14 @@ to = "bot:triage"
 set_status = "triage"
 ```
 
-Rules are checked in order on every new message; the first match forwards it (adds the recipient, sets the status,
-delivers it). No match → `pending`. A message published with explicit recipients is delivered to them and skips the
+Rules are checked in order on every new message; the first match forwards it (adds the subscriber, sets the status,
+delivers it). No match → `pending`. A message published with explicit subscribers is delivered to them and skips the
 rules unless `--rules` is given (`"rules": true` in the publish request).
 
 | Key          | Meaning                                                                         |
 | ------------ | ------------------------------------------------------------------------------- |
 | `name`       | Required, unique. Recorded in the `forwarded` history entry                     |
-| `to`         | Required. The recipient to add, in its string form (`bot:triage`, `hc:t12`, …)  |
+| `to`         | Required. The subscriber to add, in its string form (`bot:triage`, `hc:t12`, …)  |
 | `set_status` | `triage` (the default), `pending` or `done`                                     |
 | `match`      | Every key given must hold; an empty or missing `match` matches every message    |
 
@@ -394,13 +394,13 @@ The `match` keys: `source`, a glob (`*` any text, `?` one character); `status`, 
 
 Routing happens in the transaction that stores the message, so a message is never left `new`: the `created` and
 `forwarded` entries share version 1, and the deliveries are queued with them. A message still `new` after the rules
-becomes `triage` when it has a recipient other than the user, else `pending`; another status the publisher chose is
+becomes `triage` when it has a subscriber other than the user, else `pending`; another status the publisher chose is
 kept.
 
 ## Deliveries
 
-The server delivers to every recipient except the user. What is delivered is JSON: the message (without its history)
-when it is published to the recipient or forwarded to it, or a reply (above).
+The server delivers to every subscriber except the user. What is delivered is JSON: the message (without its history)
+when it is published to the subscriber or forwarded to it, or a reply (above).
 
 | Kind   | How                                                                                                     |
 | ------ | ------------------------------------------------------------------------------------------------------- |
