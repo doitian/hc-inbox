@@ -10,6 +10,11 @@ repository.workspace = true
 name = "hc-inbox-tui"
 path = "src/main.rs"
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
 [dependencies]
 hc-inbox-proto.workspace = true
 anyhow.workspace = true
