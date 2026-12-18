@@ -7,12 +7,12 @@ wait in a terminal inbox until they are answered. Each answer goes back to whoev
 
 Work in progress: see [the design overview](docs/design.md) and its steps. What exists so far:
 
-| Crate             | What it is                                                                          |
-| ----------------- | ----------------------------------------------------------------------------------- |
-| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking)  |
-| `hc-inbox-server` | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, and feeds |
-| `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill             |
-| `hc-bot`          | Creates bots and sends them messages, starting them in hc                           |
+| Crate             | What it is                                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------- |
+| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking)                            |
+| `hc-inbox-server` | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, feeds, forward rules and deliveries |
+| `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill                                       |
+| `hc-bot`          | Creates bots and sends them messages, starting them in hc                                                     |
 
 ## Running the server
 
@@ -58,6 +58,30 @@ cursor_field = "seq"              # resumes with ?after=<seq>
 Feeds resume from a checkpoint after a reconnect or a restart, drop items they have already saved, and reconnect with
 exponential backoff up to a minute. See [Feeds](docs/design.md#feeds) for every key.
 
+### Forward rules and deliveries
+
+Each new message goes through the `[[forward]]` rules in order. The first that matches adds its recipient and sets the
+message's status; with no match it waits for the user, `pending`:
+
+```toml
+hc = "/opt/homebrew/bin/hc"            # default: $HC_INBOX_HC, else hc on PATH
+hc_bot = "~/.cargo/bin/hc-bot"         # default: hc-bot on PATH
+http_secret_file = "~/.config/hc-inbox/http-secret"   # signs http deliveries
+http_secret_env = "HC_INBOX_HTTP_SECRET"              # used when http_secret_file is unset
+
+[[forward]]
+name = "triage-webhooks"
+match = { source = "feed:*", status = "new" }   # also label, sender (a kind) and title (a regex)
+to = "bot:triage"
+set_status = "triage"                           # the default
+```
+
+The server delivers each message to its recipients other than the user: `hc` addresses with `hc send`, `bot`
+addresses with `hc-bot send`, and `http` addresses with a POST signed by HMAC-SHA256. When the user finishes a message,
+a reply with their answers goes to the same recipients, and a bot's reply goes back to the message's original sender.
+Failed deliveries are retried with backoff, and every attempt is in the message's history. See
+[Forward rules](docs/design.md#forward-rules) and [Deliveries](docs/design.md#deliveries).
+
 Only one server can open a database: redb locks the file, so clients always go through the API. The database is
 0600, and a server also locks `<socket>.lock`, so two servers can't share a socket path.
 
@@ -69,7 +93,7 @@ HTTP/1.1 and JSON, the same routes on both listeners:
 sock=${XDG_RUNTIME_DIR:-~/Library/Caches}/hc-inbox/server.sock
 curl --unix-socket $sock -H 'content-type: application/json' \
   -d '{"title":"Deploy failed","recipients":[{"kind":"user"}]}' http://localhost/v1/messages
-curl --unix-socket $sock 'http://localhost/v1/messages?status=new'
+curl --unix-socket $sock 'http://localhost/v1/messages?status=pending'
 curl --unix-socket $sock -X PATCH -H 'content-type: application/json' \
   -d '{"if_version":1,"ops":[{"set_status":"pending"}]}' http://localhost/v1/messages/<id>
 curl --unix-socket $sock -N 'http://localhost/v1/events?after=0'
@@ -96,12 +120,15 @@ hc-inbox-cli update $id --add-label ci --status triage
 hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done
 hc-inbox-cli reply $id --text "Rolling back at 5pm."
 hc-inbox-cli watch --status pending        # one JSON event per line
+hc-inbox-cli triage                        # work through the triage messages yourself
 ```
 
 Every command takes `--json`, and `hc-inbox-cli <command> --help` lists its flags. Flags that describe a question
 (`--choice`, `--recommended`, `--multi`, `--context`) or an answer (`--choice`, `--other`, `--note`) apply to the
 `--question` before them. `update` turns each flag into one `PATCH` operation, in the order given, and sends the
-message's current version; if the message changes in between, it says what changed and retries once.
+message's current version; if the message changes in between, it says what changed and retries once. `publish --to`
+skips the forward rules unless `--rules` is given. `triage` shows the oldest message in triage and reads one action per
+line: `d` dismiss, `p` pending, `q` a question for the user, `f ADDRESS` forward, `s` skip, `x` quit.
 
 Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from` overrides it. `--review-file`,
 `--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`

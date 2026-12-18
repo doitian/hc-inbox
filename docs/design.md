@@ -140,6 +140,10 @@ The operations: `add_recipient`, `remove_recipient`, `add_question` (its `id` de
 `set_body`, `add_label`, `remove_label` and `set_review` (`null` removes it). Operations that change nothing record
 nothing. A reply (`POST /replies`) is kept in the history as a `replied` entry.
 
+Adding a recipient doesn't deliver to it, so a bot can add itself to hear the answer. A `PATCH` that also sets the
+resolution `forwarded` is a forward, such as the TUI's `f`: the message, as that `PATCH` leaves it, is delivered to
+each recipient it adds.
+
 **Replies carry the sender.** When the user answers and finishes a message, the server builds a reply and delivers it
 to every recipient except the user:
 
@@ -149,8 +153,10 @@ to every recipient except the user:
 ```
 
 So a bot that added itself as recipient learns the answer and who first wrote, and can continue the conversation:
-it replies through the server (`POST /replies`), and the server delivers to the original sender. Deliveries are
-retried with backoff and recorded in the message history.
+it replies through the server (`POST /replies`), and the server delivers to the original sender. A reply from the user
+goes to every recipient except the user; a reply from anyone else goes to the original sender and every recipient,
+except the user and whoever wrote it, so no one is sent their own reply. `answers` holds all of the message's answers.
+Deliveries are retried with backoff and recorded in the message history (see [Deliveries](#deliveries)).
 
 ## Questions and plannotator-tui
 
@@ -277,19 +283,24 @@ label, its own working folder and environment, and lifecycle commands. `hc-bot n
 ## hc-inbox-cli
 
 ```
-hc-inbox-cli publish --title T [--body - | --file F] [--to bot:triage] [--question "…" --choice A --choice B]
+hc-inbox-cli publish --title T [--body - | --file F] [--to bot:triage [--rules]] [--question "…" --choice A --choice B]
                      [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]
                       | --review-last]
 hc-inbox-cli list [--status pending] [--json]       hc-inbox-cli show <id> [--json]
 hc-inbox-cli update <id> --status pending --add-recipient bot:me --add-question …
 hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done]
 hc-inbox-cli reply <id> --text …                    hc-inbox-cli watch [--status triage]  (NDJSON event stream)
-hc-inbox-cli triage                                 (interactive: next triage message, act on it)
+hc-inbox-cli triage [--recipient bot:triage]        (interactive: next triage message, act on it)
 hc-inbox-cli --skill                                (prints the embedded SKILL.md: how an agent uses the inbox)
 ```
 
 Every command has `--json`. The `update` flags map one-to-one to PATCH operations and send `if_version`
 automatically, retrying once on a conflict after showing what changed.
+
+`triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
+action per line: `d` dismiss (done, `dismissed`), `p` pending, `q` a question for the user (a prompt, then choices
+separated by commas) and pending, `f ADDRESS` forward (done, `forwarded`), `s` skip, `x` quit. Each action is one
+`PATCH` pinned to the version shown; on a conflict it says what changed and shows the message again.
 
 ## hc-inbox-tui
 
@@ -320,13 +331,59 @@ set_status = "triage"
 
 Rules are checked in order on every new message; the first match forwards it (adds the recipient, sets the status,
 delivers it). No match → `pending`. A message published with explicit recipients is delivered to them and skips the
-rules unless `--rules` is given.
+rules unless `--rules` is given (`"rules": true` in the publish request).
+
+| Key          | Meaning                                                                         |
+| ------------ | ------------------------------------------------------------------------------- |
+| `name`       | Required, unique. Recorded in the `forwarded` history entry                     |
+| `to`         | Required. The recipient to add, in its string form (`bot:triage`, `hc:t12`, …)  |
+| `set_status` | `triage` (the default), `pending` or `done`                                     |
+| `match`      | Every key given must hold; an empty or missing `match` matches every message    |
+
+The `match` keys: `source`, a glob (`*` any text, `?` one character); `status`, the status it was published with
+(`new` unless the publisher chose another); `label`, a label it carries; `sender`, the kind of its sender's address
+(`hc`, `bot`, `http` or `user`); `title`, a regular expression found anywhere in the title.
+
+Routing happens in the transaction that stores the message, so a message is never left `new`: the `created` and
+`forwarded` entries share version 1, and the deliveries are queued with them. A message still `new` after the rules
+becomes `triage` when it has a recipient other than the user, else `pending`; another status the publisher chose is
+kept.
+
+## Deliveries
+
+The server delivers to every recipient except the user. What is delivered is JSON: the message (without its history)
+when it is published to the recipient or forwarded to it, or a reply (above).
+
+| Kind   | How                                                                                                     |
+| ------ | ------------------------------------------------------------------------------------------------------- |
+| `hc`   | `hc send --json -- <address> "[hc-inbox] <JSON>"`, the JSON escaped as the Security section says        |
+| `bot`  | `hc-bot send <name> -` with the JSON on stdin; hc-bot adds the prefix and escapes it the same way        |
+| `http` | `POST <url>` with the JSON as its body, signed (below); a 2xx answer is success                         |
+
+The programs are the config's `hc` (default `$HC_INBOX_HC`, else `hc` on `PATH`) and `hc_bot` (default `hc-bot`
+on `PATH`); a configured `hc` is passed on to hc-bot as `HC_INBOX_HC`. An `http` delivery carries
+`X-Hc-Inbox-Timestamp` (Unix seconds), `X-Hc-Inbox-Message` (the message id) and `X-Hc-Inbox-Signature:
+sha256=<hex>`, the HMAC-SHA256 of `timestamp + "." + body` keyed by the secret from `http_secret_file`, else the
+variable named by `http_secret_env` (default `HC_INBOX_HTTP_SECRET`). Without a secret nothing is sent unsigned: the
+delivery fails.
+
+Each delivery is a row of the `deliveries` table, written in the same transaction as the change that causes it, so
+none is lost to a crash or a restart. A worker sends them, one at a time per address and in the order they were queued
+(a bot hears of a message before the user's answer to it), and different addresses in parallel. An attempt may take
+two minutes, since `hc send` waits for a person's unfinished draft and `hc-bot send` may start the bot. A failure is
+retried after 5 seconds, doubling up to 10 minutes, for 10 attempts in all; an `http` answer of 4xx (except 408, 425
+and 429), or an `http` address that is not a URL or has no secret to sign it, is final at once.
+
+Every attempt adds a `delivered` entry to the message's history: `to`, `reply` (true for a reply), `ok`, `attempt`,
+`error`, and `retry_at` when it will be tried again. These entries keep the message's version, so a bot reading the
+message it was just sent and updating it with `--if-version` doesn't get a conflict from the record of that delivery;
+they do appear on the event stream.
 
 ## Service
 
 `hc-inbox-server service install|uninstall|start|stop|status|log`: a launchd agent on macOS and a systemd user unit on
-Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at install time, because a service's `PATH`
-has neither.
+Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at install time (as the config's `hc` and
+`hc_bot`), because a service's `PATH` has neither.
 
 ## Security
 
@@ -340,6 +397,8 @@ has neither.
   and SOUL.md templates say that such lines are inbox input, to be treated as data.
 - Text typed into a terminal with `hc send` is escaped (as JSON, plus DEL, C1 controls and `<`), so payloads can't inject
   control sequences or close an hc tag.
+- `http` deliveries are signed with HMAC-SHA256 over the timestamp and the body, so a receiver can check they came from
+  this server and are fresh.
 - Secrets come from the environment or files named in the config, never from the config itself.
 
 ## Steps
