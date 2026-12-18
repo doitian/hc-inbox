@@ -44,8 +44,8 @@ Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `ev
 
 **HTTP/1.1 + JSON**, served by axum on two listeners with the same routes:
 
-- **Unix socket** (default, `$XDG_RUNTIME_DIR/hc-inbox/server.sock` on Linux or `~/Library/Caches/hc-inbox/server.sock`
-  on macOS, mode 0600; `$HC_INBOX_SOCKET` overrides it). No token: the file permission is the access check.
+- **Unix socket** (default, `$XDG_RUNTIME_DIR/hc-inbox/server.sock` or `~/Library/Caches/hc-inbox/server.sock`,
+  mode 0600; `$HC_INBOX_SOCKET` overrides it). No token: the file permission is the access check.
 - **TCP** (optional, off by default, `listen = "127.0.0.1:7317"`), bearer token required.
 
 HTTP rather than agent-berth's line JSON so the same API works over TCP, from `curl --unix-socket`, and for the event
@@ -62,14 +62,15 @@ stream.
 | `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
 | `GET /v1/health`                 | Version and counts                                                     |
 
-Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409 or 422 (invalid values). A 409 also
+Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 415 (no JSON content type) or 422
+(invalid values). A 409 also
 carries `current`, the message as it is now, so a client can show what changed and retry. A publish that creates a
 message answers 201; a retry with a known `idempotency_key` answers 200 with the message the first one created.
 Lists (most recently updated first, `limit` 100 by default) and events carry messages without their history.
 
 Each event is `{"seq": n, "change": <history entry>, "message": …}`; the SSE `id` is `seq` and the SSE `event` is the
 change's name (`created`, `updated`, …). `after=0` replays everything, a missing `after` (and no `Last-Event-ID`)
-sends only new events. The stream reads from the `events` table, so a reconnect with the last `seq` misses nothing.
+sends only new events; `Last-Event-ID` takes precedence over `after`, since a reconnecting client resends both. The stream reads from the `events` table, so a reconnect with the last `seq` misses nothing.
 
 ## Message model
 

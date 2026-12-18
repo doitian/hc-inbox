@@ -28,8 +28,8 @@ token_file = "~/.config/hc-inbox/token"
 token_env = "HC_INBOX_TOKEN"      # used when token_file is unset
 ```
 
-The Unix socket is `~/Library/Caches/hc-inbox/server.sock` on macOS and `$XDG_RUNTIME_DIR/hc-inbox/server.sock` on
-Linux, with mode 0600 and no token. TCP is off unless `listen` is set, and then every request needs
+The Unix socket is `$XDG_RUNTIME_DIR/hc-inbox/server.sock`, or `~/Library/Caches/hc-inbox/server.sock` on macOS when
+`XDG_RUNTIME_DIR` is unset, with mode 0600 and no token. TCP is off unless `listen` is set, and then every request needs
 `Authorization: Bearer <token>`. The token comes from a file or the environment, never from the config itself.
 
 Only one server can open a database: redb locks the file, so clients always go through the API.
@@ -39,7 +39,7 @@ Only one server can open a database: redb locks the file, so clients always go t
 HTTP/1.1 and JSON, the same routes on both listeners:
 
 ```sh
-sock=~/Library/Caches/hc-inbox/server.sock
+sock=${XDG_RUNTIME_DIR:-~/Library/Caches}/hc-inbox/server.sock
 curl --unix-socket $sock -H 'content-type: application/json' \
   -d '{"title":"Deploy failed","recipients":[{"kind":"user"}]}' http://localhost/v1/messages
 curl --unix-socket $sock 'http://localhost/v1/messages?status=new'

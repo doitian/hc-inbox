@@ -371,11 +371,15 @@ async fn event_stream_replays_follows_and_resumes() {
 
     let response = raw_unix_head(
         &server.socket,
-        "GET /v1/events HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 2\r\n\r\n",
+        "GET /v1/events?after=0 HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 2\r\n\r\n",
         "\"seq\":3",
     )
     .await;
     assert!(response.contains("id: 3\n"), "{response}");
+    assert!(
+        !response.contains("id: 1\n"),
+        "Last-Event-ID wins: {response}"
+    );
     assert!(response.contains("event: created\n"), "{response}");
 
     assert_eq!(next_event(&mut all).await.seq, 3);
@@ -431,6 +435,16 @@ async fn tcp_without_a_token_does_not_start() {
     let err = Server::bind(&config).await.err().unwrap();
     assert!(err.to_string().contains("no token"), "{err}");
     assert!(!dir.path().join("s.sock").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_not_a_socket_is_left_alone() {
+    let dir = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
+    let path = dir.path().join("s.sock");
+    std::fs::write(&path, "keep").unwrap();
+    let err = Server::bind(&config(&dir)).await.err().unwrap();
+    assert!(err.to_string().contains("not a socket"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
 }
 
 #[tokio::test(flavor = "multi_thread")]

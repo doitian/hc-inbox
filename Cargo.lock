@@ -349,7 +349,6 @@ dependencies = [
  "futures-util",
  "hc-inbox-proto",
  "jiff",
- "libc",
  "redb",
  "serde",
  "serde_json",

@@ -81,16 +81,13 @@ pub fn socket_path() -> Result<PathBuf, EndpointError> {
     }
 }
 
-/// `~/Library/Caches/hc-inbox/server.sock` on macOS; `$XDG_RUNTIME_DIR/hc-inbox/server.sock`
-/// elsewhere, falling back to the cache folder when `XDG_RUNTIME_DIR` is unset.
+/// `$XDG_RUNTIME_DIR/hc-inbox/server.sock`, else `~/Library/Caches/hc-inbox/server.sock` on
+/// macOS and `$XDG_CACHE_HOME/hc-inbox/server.sock` (or `~/.cache/…`) elsewhere.
 pub fn default_socket_path() -> Result<PathBuf, EndpointError> {
-    let dir = if cfg!(target_os = "macos") {
-        home()?.join("Library/Caches")
-    } else {
-        match env_value("XDG_RUNTIME_DIR") {
-            Some(dir) => PathBuf::from(dir),
-            None => cache_home()?,
-        }
+    let dir = match env_value("XDG_RUNTIME_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None if cfg!(target_os = "macos") => home()?.join("Library/Caches"),
+        None => cache_home()?,
     };
     Ok(dir.join(APP).join("server.sock"))
 }

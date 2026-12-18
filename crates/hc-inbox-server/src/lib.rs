@@ -7,9 +7,10 @@ pub mod store;
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -107,30 +108,49 @@ async fn stopping(mut stopped: watch::Receiver<bool>) {
     let _ = stopped.wait_for(|stop| *stop).await;
 }
 
-/// Binds the socket with mode 0600 from the start, in a 0700 folder when it creates one.
+/// Binds the socket in a private scratch folder, makes it 0600 and only then moves it to
+/// `path`, so it is never reachable with wider permissions. Creates a missing parent as 0700.
 async fn bind_unix(path: &Path) -> Result<UnixListener> {
-    if let Some(dir) = path.parent()
-        && !dir.exists()
-    {
+    static SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    if !dir.exists() {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)
             .with_context(|| format!("create {}", dir.display()))?;
     }
-    if path.exists() {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if !metadata.file_type().is_socket() {
+            bail!("{} exists and is not a socket", path.display());
+        }
         if UnixStream::connect(path).await.is_ok() {
             bail!("another server is listening on {}", path.display());
         }
         std::fs::remove_file(path).with_context(|| format!("remove stale {}", path.display()))?;
     }
-    // SAFETY: umask only changes the mode of files created while it is set; the previous mask
-    // is restored right after.
-    let previous = unsafe { libc::umask(0o177) };
-    let bound = UnixListener::bind(path);
-    unsafe { libc::umask(previous) };
-    let listener = bound.with_context(|| format!("listen on {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod {}", path.display()))?;
-    Ok(listener)
+
+    let scratch = dir.join(format!(
+        ".s{}-{}",
+        std::process::id(),
+        SCRATCH.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch)
+        .with_context(|| format!("create {}", scratch.display()))?;
+    let bound = (|| -> Result<UnixListener> {
+        let temporary = scratch.join("s");
+        let listener = UnixListener::bind(&temporary)?;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&temporary, path)?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    bound.with_context(|| format!("listen on {}", path.display()))
 }

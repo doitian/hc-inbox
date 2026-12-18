@@ -18,7 +18,6 @@ axum = { workspace = true, features = ["macros"] }
 clap.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
-libc.workspace = true
 redb.workspace = true
 serde.workspace = true
 serde_json.workspace = true

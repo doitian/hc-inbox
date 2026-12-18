@@ -220,7 +220,8 @@ async fn health(State(state): State<AppState>) -> Result<Json<Health>, ApiError>
     }))
 }
 
-/// Replays the events after `after` (or `Last-Event-ID`) from the database, then waits for
+/// Replays the events after `Last-Event-ID` (which a reconnecting client sends with its
+/// original URL), else after `after`, from the database, then waits for
 /// the next commit and reads again. The database is the only source, so a slow client misses
 /// nothing and nothing arrives out of order.
 async fn events(
@@ -233,9 +234,8 @@ async fn events(
         .get("last-event-id")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok());
-    let mut last = query
-        .after
-        .or(last_event_id)
+    let mut last = last_event_id
+        .or(query.after)
         .unwrap_or_else(|| *committed.borrow());
     let mut shutdown = state.shutdown.clone();
     let store = state.store.clone();
