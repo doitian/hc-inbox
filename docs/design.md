@@ -322,11 +322,12 @@ waits for its turn.
 
 The `herdr.*` labels show each bot as a tab of one space in Herdr, the herdr-core window: it takes in any terminal
 labeled with a space and a tab, and makes the space or tab when it has no such id, without moving the user's focus.
-Herdr turns on hc's keep for a terminal it takes in, so a bot lost to a crash comes back as a shell. `send` ends such a
-shell when it is in the bots space, where removing its label would leave its tab out of reach of `stop`, and only
-removes the label from one elsewhere. The tab id is new for each start, so a restarted bot gets a tab of its own. Herdr
-keeps no name for a space it closed, so the space is called after the first bot's folder and the tabs are unnamed, as
-Herdr calls any space or tab nobody named. `start` labels a running bot that has no `herdr.space` label the same way,
+Herdr turns on hc's keep for a terminal it takes in, so a bot lost to a crash comes back as a shell. Someone may be
+using that shell, so `send` never ends it: it removes the `hc-bot` label and starts the bot again in a new tab, since
+the tab id is new for each start. A shell in the bots space also gets `hc-bot-stale=<name>`, which `stop` and `rm` end
+along with the bot and delivery ignores, so its tab doesn't stay out of their reach. Herdr keeps no name for a space it
+closed, so the space is called after the first bot's folder and the tabs are unnamed, as Herdr calls any space or tab
+nobody named. `start` labels a running bot that has no `herdr.space` label the same way,
 such as one started before hc-bot showed bots; `send` leaves a running bot where it is. Closing a bot's tab in Herdr
 ends the bot, and the next message starts it again.
 

@@ -380,14 +380,14 @@ fn warn_if_blocked(hc: &Hc, bot: &Bot, address: &str) {
     }
 }
 
-/// A terminal left with only a shell loses the label, so the bot starts afresh. One in the bots space is ended
-/// instead: removing its labels would leave its tab there, out of reach of `stop`.
+/// A terminal left with only a shell loses the label, so the bot starts afresh in a new tab. The shell keeps running,
+/// since someone may be using it. One in the bots space is marked stale, so `stop` and `rm` can still close its tab.
 fn running(hc: &Hc, bot: &Bot) -> Result<Option<(String, Terminal)>> {
     for listed in hc.find(&bot.name)? {
         let terminal = hc.get(&listed.address)?;
         if terminal.is_bare_shell() {
             match terminal.in_bots_space() {
-                true => hc.kill(&listed.address)?,
+                true => hc.mark_stale(&listed.address, &bot.name)?,
                 false => hc.unlabel(&listed.address)?,
             }
             continue;
@@ -405,7 +405,11 @@ fn now_ms() -> u64 {
 
 fn stop(hc: &Hc, bot: &Bot) -> Result<Vec<String>> {
     let mut stopped = Vec::new();
-    for terminal in hc.find(&bot.name)? {
+    for terminal in hc
+        .find(&bot.name)?
+        .into_iter()
+        .chain(hc.find_stale(&bot.name)?)
+    {
         hc.kill(&terminal.address)?;
         stopped.push(terminal.address);
     }

@@ -30,6 +30,14 @@ if [ "$cmd" = run ] && [ -f "$dir/run-named.err" ]; then
     if [ "$arg" = --name ]; then cat "$dir/run-named.err" >&2; exit 1; fi
   done
 fi
+if [ "$cmd" = ls ]; then
+  for arg; do
+    case $arg in hc-bot-stale=*)
+      if [ -f "$dir/ls-stale.json" ]; then cat "$dir/ls-stale.json"; else echo '{"terminals":[]}'; fi
+      exit 0 ;;
+    esac
+  done
+fi
 if [ -f "$dir/$cmd.err" ]; then cat "$dir/$cmd.err" >&2; exit 1; fi
 if [ -f "$dir/$cmd.json" ]; then cat "$dir/$cmd.json"; exit 0; fi
 case $cmd in
@@ -471,7 +479,7 @@ fn a_bare_shell_loses_the_label_and_a_new_bot_starts() {
 }
 
 #[test]
-fn a_bare_shell_in_the_bots_space_is_ended_and_a_new_bot_starts() {
+fn a_bare_shell_in_the_bots_space_is_marked_stale_and_a_new_bot_starts() {
     let env = Env::new();
     env.new_bot("triage", "Triage.\n");
     env.fixture("ls.json", &live("t5"));
@@ -482,8 +490,29 @@ fn a_bare_shell_in_the_bots_space_is_ended_and_a_new_bot_starts() {
     let out = env.ok(&["send", "triage", "hi"]);
     assert_eq!(out, "started triage in t9 with the message\n");
     let calls = env.calls();
-    assert_eq!(calls[2], strings(&["kill", "--json", "t5"]));
+    assert_eq!(
+        calls[2],
+        strings(&["label", "t5", "hc-bot=", "hc-bot-stale=triage"])
+    );
     assert_eq!(calls[3][0], "run");
+    assert!(calls.iter().all(|call| call[0] != "kill"), "{calls:?}");
+}
+
+#[test]
+fn stop_also_ends_the_stale_shells() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    env.fixture("ls-stale.json", &live("t4"));
+    assert_eq!(env.ok(&["stop", "triage"]), "stopped triage in t5, t4\n");
+    let calls = env.calls();
+    assert_eq!(
+        calls[1],
+        strings(&["ls", "--json", "--label", "hc-bot-stale=triage"])
+    );
+    assert_eq!(calls[2], strings(&["kill", "--json", "t5"]));
+    assert_eq!(calls[3], strings(&["kill", "--json", "t4"]));
+    assert_eq!(calls.len(), 4);
 }
 
 #[test]
@@ -576,9 +605,9 @@ fn stop_kills_every_labeled_terminal() {
     );
     assert_eq!(env.ok(&["stop", "triage"]), "stopped triage in t5, t6\n");
     let calls = env.calls();
-    assert_eq!(calls[1], strings(&["kill", "--json", "t5"]));
-    assert_eq!(calls[2], strings(&["kill", "--json", "t6"]));
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2], strings(&["kill", "--json", "t5"]));
+    assert_eq!(calls[3], strings(&["kill", "--json", "t6"]));
+    assert_eq!(calls.len(), 4);
 }
 
 #[test]
@@ -588,7 +617,7 @@ fn rm_stops_the_bot_and_deletes_its_folder() {
     env.fixture("ls.json", &live("t5"));
     env.ok(&["rm", "triage"]);
     assert!(!env.bot_dir("triage").exists());
-    assert_eq!(env.calls()[1], strings(&["kill", "--json", "t5"]));
+    assert_eq!(env.calls()[2], strings(&["kill", "--json", "t5"]));
 }
 
 #[test]

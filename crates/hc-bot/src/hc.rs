@@ -13,6 +13,8 @@ use serde::de::DeserializeOwned;
 pub const HC_ENV: &str = "HC_INBOX_HC";
 
 pub const LABEL_KEY: &str = "hc-bot";
+/// A shell an earlier run of the bot left in the bots space: `stop` and `rm` end it, delivery passes it by.
+const STALE_KEY: &str = "hc-bot-stale";
 
 /// Herdr shows a terminal labeled with a space and a tab there, making the space or tab if it has no such id.
 const SPACE_KEY: &str = "herdr.space";
@@ -171,7 +173,16 @@ impl Hc {
 
     /// Live terminals on this machine that carry the bot's label.
     pub fn find(&self, bot: &str) -> Result<Vec<Listed>> {
-        let label = format!("{LABEL_KEY}={bot}");
+        self.find_labeled(LABEL_KEY, bot)
+    }
+
+    /// Live terminals on this machine that a run of the bot left with only a shell in the bots space.
+    pub fn find_stale(&self, bot: &str) -> Result<Vec<Listed>> {
+        self.find_labeled(STALE_KEY, bot)
+    }
+
+    fn find_labeled(&self, key: &str, bot: &str) -> Result<Vec<Listed>> {
+        let label = format!("{key}={bot}");
         let result: LsResult = self.json(&["ls", "--json", "--label", &label])?;
         Ok(result
             .terminals
@@ -187,6 +198,17 @@ impl Hc {
     pub fn unlabel(&self, address: &str) -> Result<()> {
         self.run(&["label", address, &format!("{LABEL_KEY}=")])
             .map(drop)
+    }
+
+    /// Takes the terminal out of delivery but leaves it for `stop` and `rm` to find.
+    pub fn mark_stale(&self, address: &str, bot: &str) -> Result<()> {
+        self.run(&[
+            "label",
+            address,
+            &format!("{LABEL_KEY}="),
+            &format!("{STALE_KEY}={bot}"),
+        ])
+        .map(drop)
     }
 
     /// Shows a running terminal in Herdr's bots space.
