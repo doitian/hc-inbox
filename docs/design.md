@@ -212,7 +212,8 @@ The keys of a `[[feed]]` table:
 The item id comes from the transport where it has one: the webhook frame's `id`, or an SSE event's own `id:` line (an
 event without one is not deduplicated, since the last event ID carries over to it). The checkpoint is the webhook's
 `seq` (the worker itself keeps what is unacknowledged), the SSE last event ID, or the NDJSON cursor; raw feeds have
-none. Ids and cursors are read from the item's text, so large numbers keep every digit. A payload that isn't JSON (a
+none. Ids and cursors are read from the item's text, so large numbers keep every digit, also inside an array or
+object. An over-long SSE comment or unknown field is dropped without affecting its event. A payload that isn't JSON (a
 text frame, a raw line, a non-JSON webhook body) is kept as a JSON string. A webhook frame's `channel` becomes a
 label. Lines and SSE events over 1 MiB are skipped; webhook frames may be up to six times the worker's 512 KiB body
 limit, which a fully escaped body needs. Nothing is acknowledged before it is saved: a webhook frame that can't be

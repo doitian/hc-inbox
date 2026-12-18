@@ -218,6 +218,10 @@ impl Lines {
             if std::mem::take(&mut self.skipping) {
                 continue;
             }
+            if line.len() - 1 > MAX_ITEM {
+                tracing::warn!("skipping a line over {MAX_ITEM} bytes");
+                continue;
+            }
             let line = String::from_utf8_lossy(&line);
             let line = line.trim_end_matches(['\n', '\r']);
             if !line.trim().is_empty() {
@@ -249,6 +253,13 @@ mod tests {
             lines(&[b"{\"a\":", b"1}\r\n\n  \nsecond\nunfinished"]),
             ["{\"a\":1}", "second"]
         );
+    }
+
+    #[test]
+    fn a_line_that_crosses_the_limit_in_the_chunk_with_its_newline_is_skipped() {
+        let at_limit = vec![b'x'; MAX_ITEM];
+        assert_eq!(lines(&[&at_limit, b"x\nnext\n"]), ["next"]);
+        assert_eq!(lines(&[&at_limit, b"\nnext\n"]).len(), 2);
     }
 
     #[test]

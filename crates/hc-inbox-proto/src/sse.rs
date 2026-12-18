@@ -26,7 +26,8 @@ pub struct SseParser {
     event: Option<String>,
     data: Option<String>,
     limit: usize,
-    /// The line being received is over the limit and is dropped up to its end.
+    /// The line being received is over the limit and is dropped up to its end; it marks the
+    /// event oversized only if it sets one of its fields.
     dropping_line: bool,
     /// The event being received lost a line or went over the limit, so it won't be
     /// dispatched.
@@ -138,10 +139,12 @@ impl SseParser {
                 .iter()
                 .position(|byte| matches!(byte, b'\r' | b'\n'))
             else {
-                if self.buf.len() > self.limit {
-                    self.buf.clear();
+                if self.buf.len() > self.limit && !self.dropping_line {
+                    self.oversized |= shapes_the_event(&self.buf);
                     self.dropping_line = true;
-                    self.oversized = true;
+                }
+                if self.dropping_line {
+                    self.buf.clear();
                 }
                 return None;
             };
@@ -153,15 +156,25 @@ impl SseParser {
                 }
                 _ => 1,
             };
-            let dropped = std::mem::take(&mut self.dropping_line) || end > self.limit;
-            let line = (!dropped).then(|| String::from_utf8_lossy(&self.buf[..end]).into_owned());
+            let dropping = std::mem::take(&mut self.dropping_line);
+            if !dropping && end > self.limit {
+                self.oversized |= shapes_the_event(&self.buf[..end]);
+            }
+            let line = (!dropping && end <= self.limit)
+                .then(|| String::from_utf8_lossy(&self.buf[..end]).into_owned());
             self.buf.drain(..end + terminator);
-            match line {
-                Some(line) => return Some(line),
-                None => self.oversized = true,
+            if let Some(line) = line {
+                return Some(line);
             }
         }
     }
+}
+
+/// Whether a line starting with `start` sets a field of the event. Comments and unknown
+/// fields are ignored, so dropping one leaves the event whole.
+fn shapes_the_event(start: &[u8]) -> bool {
+    let field = start.split(|&byte| byte == b':').next().unwrap_or_default();
+    matches!(field, b"data" | b"id" | b"event")
 }
 
 #[cfg(test)]
@@ -266,6 +279,41 @@ mod tests {
             [("ok".into(), String::new()), ("after".into(), "5".into())]
         );
         assert_eq!(parser.skipped(), 2);
+    }
+
+    #[test]
+    fn a_long_comment_or_unknown_field_leaves_the_next_event_whole() {
+        let comment = format!(": {}", "x".repeat(40));
+        let unknown = format!("retry{}", "9".repeat(40));
+        for split in [false, true] {
+            let mut parser = SseParser::new(16);
+            let mut found = Vec::new();
+            let mut chunks = vec![format!("{comment}\nid: 3\ndata: fine\n\n")];
+            chunks.push(format!("{unknown}\ndata: next\n\n"));
+            if split {
+                chunks = chunks
+                    .concat()
+                    .as_bytes()
+                    .chunks(5)
+                    .map(|chunk| String::from_utf8(chunk.to_vec()).unwrap())
+                    .collect();
+            }
+            for chunk in chunks {
+                parser.push(chunk.as_bytes());
+                while let Some(event) = parser.next_event() {
+                    found.push((event.data, event.id, event.last_event_id));
+                }
+            }
+            assert_eq!(
+                found,
+                [
+                    ("fine".into(), Some("3".into()), "3".into()),
+                    ("next".into(), None, "3".into()),
+                ],
+                "split: {split}"
+            );
+            assert_eq!(parser.skipped(), 0);
+        }
     }
 
     #[test]

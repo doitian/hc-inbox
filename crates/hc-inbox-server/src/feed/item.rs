@@ -52,8 +52,8 @@ pub(super) fn parse(text: &str) -> (Value, Payload) {
 }
 
 /// The value at the JSON pointer in `text`, read from the text itself so numbers keep every
-/// digit: a string unescaped, a number, boolean or null as written, anything else as compact
-/// JSON. Text that isn't JSON is itself the value at the empty pointer.
+/// digit: a string unescaped, anything else as written without whitespace between tokens.
+/// Text that isn't JSON is itself the value at the empty pointer.
 pub(super) fn pointer_text(text: &str, pointer: &str) -> Option<String> {
     let Ok(mut raw) = serde_json::from_str::<&RawValue>(text.trim()) else {
         return pointer.is_empty().then(|| text.to_string());
@@ -78,11 +78,31 @@ pub(super) fn pointer_text(text: &str, pointer: &str) -> Option<String> {
     let raw = raw.get().trim();
     match raw.as_bytes().first()? {
         b'"' => serde_json::from_str(raw).ok(),
-        b'{' | b'[' => serde_json::from_str::<Value>(raw)
-            .ok()
-            .map(|value| value.to_string()),
-        _ => Some(raw.to_string()),
+        _ => Some(compact(raw)),
     }
+}
+
+/// Valid JSON text without the whitespace between tokens, numbers kept as written.
+fn compact(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in json.chars() {
+        if in_string {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c.is_ascii_whitespace() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The title the `title` pointer picks, else the whole item; the source when that is blank,
@@ -182,11 +202,25 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_large_numbers_inside_composite_ids_stay_distinct() {
+        let feed = feed("id = \"/id\"");
+        let first = request(&feed, r#"{"id":[18446744073709551616]}"#).1;
+        let second = request(&feed, r#"{"id":[18446744073709551617]}"#).1;
+        assert_eq!(first.as_deref(), Some("[18446744073709551616]"));
+        assert_eq!(second.as_deref(), Some("[18446744073709551617]"));
+    }
+
+    #[test]
     fn pointer_text_walks_objects_and_arrays() {
         let text = r#"{"a/b":{"c~d":[1, {"e":"x\u0041"}]},"n":1.10,"o":{ "k" : 1 }}"#;
         assert_eq!(pointer_text(text, "/a~1b/c~0d/1/e").as_deref(), Some("xA"));
         assert_eq!(pointer_text(text, "/n").as_deref(), Some("1.10"));
         assert_eq!(pointer_text(text, "/o").as_deref(), Some(r#"{"k":1}"#));
+        let spaced = r#"{"o": { "s" : "a \" b\\", "n" : [ 1.0e400 , 2 ] }}"#;
+        assert_eq!(
+            pointer_text(spaced, "/o").as_deref(),
+            Some(r#"{"s":"a \" b\\","n":[1.0e400,2]}"#)
+        );
         assert_eq!(pointer_text(text, "/a~1b/c~0d/9"), None);
         assert_eq!(pointer_text(text, "/missing"), None);
         assert_eq!(pointer_text("not json", "/x"), None);
