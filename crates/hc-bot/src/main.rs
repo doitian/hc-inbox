@@ -24,6 +24,7 @@ const BLOCKED_CHECK_SECS: u64 = 10;
     version,
     about = "Create hc-inbox bots and send them messages, starting them in herdr-core (hc)",
     after_help = "Bots live in ~/.config/hc-inbox/bots/<name>/: SOUL.md, sent as the bot's first prompt, and bot.toml.\n\
+                  A folder there that lacks either file is not a bot.\n\
                   A bot runs in an hc terminal labeled hc-bot=<name>. Set HC_INBOX_HC when hc is not on PATH."
 )]
 struct Args {
@@ -45,6 +46,13 @@ enum Cmd {
         /// Take the command and instructions from an hc template: a name in ~/.config/herdr-core/templates, or a path.
         #[arg(long, value_name = "TEMPLATE")]
         from_template: Option<String>,
+        /// Copy a bot's folder, such as an example: it needs SOUL.md and bot.toml, and everything in it is copied.
+        #[arg(
+            long,
+            value_name = "DIR",
+            conflicts_with_all = ["soul", "from_template", "cwd", "env", "command"]
+        )]
+        from: Option<PathBuf>,
         /// The folder it runs in. Default: the bot's own folder.
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
@@ -88,11 +96,23 @@ fn run(args: Args) -> Result<()> {
     match args.command {
         Cmd::New {
             name,
+            from: Some(from),
+            ..
+        } => {
+            let bot = Bot::new(&name)?;
+            bot.copy_from(&from)?;
+            report(json, json!({ "name": bot.name, "dir": bot.dir }), || {
+                format!("created {} from {}", bot.dir.display(), from.display())
+            })
+        }
+        Cmd::New {
+            name,
             soul,
             from_template,
             cwd,
             env,
             command,
+            from: None,
         } => new(&name, soul, from_template, cwd, env, command, json),
         Cmd::List => list(&hc, json),
         Cmd::Show { name } => show(&hc, &name, json),

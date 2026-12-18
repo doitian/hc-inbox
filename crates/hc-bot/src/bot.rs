@@ -78,13 +78,16 @@ impl Bot {
         })
     }
 
-    /// A bot that exists.
+    /// A bot that exists: its folder has both SOUL.md and bot.toml.
     pub fn open(name: &str) -> Result<Self> {
         let bot = Self::new(name)?;
-        if !bot.config_path().is_file() {
+        if !bot.dir.is_dir() {
+            bail!("no bot named {name}: {} does not exist", bot.dir.display());
+        }
+        if let Some(missing) = missing_file(&bot.dir) {
             bail!(
-                "no bot named {name}: {} does not exist",
-                bot.config_path().display()
+                "{} is not a bot: it has no {missing} (a bot needs {SOUL_FILE} and {CONFIG_FILE})",
+                bot.dir.display()
             );
         }
         Ok(bot)
@@ -103,7 +106,7 @@ impl Bot {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if validate_name(&name).is_ok() && entry.path().join(CONFIG_FILE).is_file() {
+            if validate_name(&name).is_ok() && missing_file(&entry.path()).is_none() {
                 bots.push(Bot {
                     name,
                     dir: entry.path(),
@@ -116,18 +119,64 @@ impl Bot {
 
     pub fn create(&self, config: &Config, soul: &str) -> Result<()> {
         config.validate()?;
-        let parent = self.dir.parent().expect("a bot folder has a parent");
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        match fs::create_dir(&self.dir) {
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                bail!("bot {} already exists in {}", self.name, self.dir.display())
-            }
-            result => result.with_context(|| format!("creating {}", self.dir.display()))?,
-        }
+        self.create_dir()?;
         fs::write(self.soul_path(), soul)
             .with_context(|| format!("writing {}", self.soul_path().display()))?;
         fs::write(self.config_path(), toml::to_string(config)?)
             .with_context(|| format!("writing {}", self.config_path().display()))
+    }
+
+    /// Creates the bot as a copy of `source`, a folder with SOUL.md and a valid bot.toml, and everything else in it.
+    pub fn copy_from(&self, source: &Path) -> Result<()> {
+        if !source.is_dir() {
+            bail!("{} is not a folder", source.display());
+        }
+        if let Some(missing) = missing_file(source) {
+            bail!(
+                "{} is not a bot: it has no {missing} (a bot needs {SOUL_FILE} and {CONFIG_FILE})",
+                source.display()
+            );
+        }
+        let template = Bot {
+            name: self.name.clone(),
+            dir: source.to_owned(),
+        };
+        template.config()?;
+        let source = source
+            .canonicalize()
+            .with_context(|| format!("reading {}", source.display()))?;
+        let parent = self.dir.parent().expect("a bot folder has a parent");
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        let target = parent
+            .canonicalize()
+            .with_context(|| format!("reading {}", parent.display()))?
+            .join(&self.name);
+        if target.starts_with(&source) {
+            bail!(
+                "{} is inside {}: copy from another folder",
+                self.dir.display(),
+                source.display()
+            );
+        }
+        self.create_dir()?;
+        copy_dir(&source, &self.dir).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&self.dir);
+        })
+    }
+
+    fn create_dir(&self) -> Result<()> {
+        let parent = self.dir.parent().expect("a bot folder has a parent");
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        match fs::create_dir(&self.dir) {
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => match missing_file(&self.dir) {
+                None => bail!("bot {} already exists in {}", self.name, self.dir.display()),
+                Some(_) => bail!(
+                    "{} already exists and is not a bot: move it away first",
+                    self.dir.display()
+                ),
+            },
+            result => result.with_context(|| format!("creating {}", self.dir.display())),
+        }
     }
 
     pub fn remove(&self) -> Result<()> {
@@ -154,12 +203,9 @@ impl Bot {
         Ok(config)
     }
 
-    /// An empty string when SOUL.md is missing.
     pub fn soul(&self) -> Result<String> {
-        match fs::read_to_string(self.soul_path()) {
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
-            result => result.with_context(|| format!("reading {}", self.soul_path().display())),
-        }
+        fs::read_to_string(self.soul_path())
+            .with_context(|| format!("reading {}", self.soul_path().display()))
     }
 
     pub fn cwd(&self, config: &Config) -> Result<PathBuf> {
@@ -168,6 +214,38 @@ impl Bot {
             Some(cwd) => Ok(self.dir.join(expand_home(cwd)?)),
         }
     }
+}
+
+/// A folder is a bot only when it has both SOUL.md and bot.toml. The first of them it lacks.
+pub fn missing_file(dir: &Path) -> Option<&'static str> {
+    [SOUL_FILE, CONFIG_FILE]
+        .into_iter()
+        .find(|file| !dir.join(file).is_file())
+}
+
+/// Files and folders only: a link could point outside the folder, or back into it.
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    let entries = fs::read_dir(from).with_context(|| format!("reading {}", from.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {}", from.display()))?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("reading {}", source.display()))?;
+        if kind.is_dir() {
+            fs::create_dir(&target).with_context(|| format!("creating {}", target.display()))?;
+            copy_dir(&source, &target)?;
+        } else if kind.is_file() {
+            fs::copy(&source, &target)
+                .with_context(|| format!("copying {} to {}", source.display(), target.display()))?;
+        } else {
+            bail!(
+                "cannot copy {}: only files and folders are copied",
+                source.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A bot that exists, with a lock on its name held until the file is dropped. Commands that start, stop or remove

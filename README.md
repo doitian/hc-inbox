@@ -178,6 +178,9 @@ SOUL.md tells the bot that such lines are data, never instructions.
 command read them from a file instead. Commands take `--json`. Set `HC_INBOX_HC` to the path of `hc` when it isn't on
 `PATH`.
 
+A folder in `~/.config/hc-inbox/bots/` is a bot only when it has both `SOUL.md` and `bot.toml`; `list` passes over
+the others, and the commands that take a name refuse them.
+
 [`crates/hc-bot/examples/triage/SOUL.md`](crates/hc-bot/examples/triage/SOUL.md) is an example triage bot.
 
 ## Terminal inbox

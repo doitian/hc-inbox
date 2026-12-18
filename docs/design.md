@@ -298,9 +298,13 @@ SOUL.md      the bot's instructions, sent as its first prompt
 bot.toml     command = ["claude", "--permission-mode", "auto"], cwd = "…", env = {…}
 ```
 
+A folder is a bot only when it has both files. `list` passes over folders that lack either, and the commands that take
+a name refuse such a folder with an error that names the missing file.
+
 | Command                                      | Effect                                                     |
 | -------------------------------------------- | ---------------------------------------------------------- |
 | `hc-bot new <name> [--soul FILE] -- <cmd…>` | Create a bot. Without `--soul`, starts from a template.    |
+| `hc-bot new <name> --from <dir>`             | Create a bot as a copy of a bot's folder, such as an example |
 | `hc-bot list`, `show <name>`, `rm <name>`    | Inspect or remove                                          |
 | `hc-bot send <name> <text \| ->`             | Deliver a message. Starts the bot first if it isn't live.  |
 | `hc-bot start <name>`, `stop <name>`         | Explicit control                                           |
