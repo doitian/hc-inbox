@@ -166,8 +166,8 @@ runs the server with `--config` set to that file, sets `HC_INBOX_SOCKET` to the 
 none, and keeps the variables that decide where files are (`HC_SESSION`, `HC_SOCKET` and the `XDG_*` folders) when
 they are set. Tokens and secrets are not kept: under the service, use `token_file` and `http_secret_file` rather than
 the `*_env` settings. The service runs in your home folder, so `install` refuses relative paths in the config: use
-absolute ones or `~/…`. The other `service` commands read the installed config each time, so after changing `socket`,
-`stop` and `start` find the server on the new one.
+absolute ones or `~/…`. The other `service` commands read the installed config each time: to change `socket`, `stop`, edit
+it, then `start`.
 
 | Platform | Service                                                   | Log                                   |
 | -------- | --------------------------------------------------------- | ------------------------------------- |

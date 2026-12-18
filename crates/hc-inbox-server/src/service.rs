@@ -107,6 +107,11 @@ pub fn run(action: Action, config: Option<&Path>) -> Result<()> {
     }
 }
 
+/// Whether a service file is there, whether or not [`installed`] can read it.
+fn has_service() -> Result<bool> {
+    Ok(backend::definition_path()?.exists())
+}
+
 /// The installed service, or `None` when there is none.
 fn installed() -> Result<Option<Definition>> {
     let path = backend::definition_path()?;
@@ -161,15 +166,20 @@ fn install(config_path: Option<PathBuf>) -> Result<()> {
         std::fs::write(&file, "").with_context(|| format!("write {}", file.display()))?;
     }
 
-    let env_socket = std::path::absolute(endpoint::socket_path()?)?;
-    let env_socket = env_socket
-        .to_str()
-        .with_context(|| format!("{} is not UTF-8", env_socket.display()))?;
-    let mut env = vec![(endpoint::SOCKET_ENV.to_string(), env_socket.to_string())];
-    env.extend(KEPT_ENV.iter().filter_map(|name| {
-        let value = std::env::var(name).ok().filter(|value| !value.is_empty())?;
-        Some((name.to_string(), value))
-    }));
+    let mut env = vec![(
+        endpoint::SOCKET_ENV.to_string(),
+        absolute_text(&endpoint::socket_path()?)?,
+    )];
+    for name in KEPT_ENV {
+        let Some(value) = std::env::var(name).ok().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let value = match *name {
+            "HC_SESSION" => value,
+            _ => absolute_text(Path::new(&value))?,
+        };
+        env.push((name.to_string(), value));
+    }
     let definition = Definition {
         exe: std::env::current_exe().context("find this program")?,
         config: file,
@@ -177,9 +187,10 @@ fn install(config_path: Option<PathBuf>) -> Result<()> {
     };
     let socket = definition.socket()?;
 
-    if let Some(old) = installed()? {
+    if has_service()? {
+        let old_socket = installed().ok().flatten().and_then(|old| old.socket().ok());
         backend::stop()?;
-        if let Ok(old_socket) = old.socket() {
+        if let Some(old_socket) = old_socket {
             wait_until(STOP_TIMEOUT, |_| !answers(&old_socket, PROBE_TIMEOUT));
         }
     }
@@ -193,6 +204,13 @@ fn install(config_path: Option<PathBuf>) -> Result<()> {
     let path = backend::install(&definition)?;
     println!("Installed {}", path.display());
     wait_running(&socket)
+}
+
+fn absolute_text(path: &Path) -> Result<String> {
+    let path = std::path::absolute(path)?;
+    path.to_str()
+        .map(str::to_owned)
+        .with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
 /// Refuses relative paths in `config`: the service runs in the home folder, so they would point
@@ -238,7 +256,7 @@ fn check_paths(file: &Path, config: &Config) -> Result<()> {
 }
 
 fn uninstall() -> Result<()> {
-    if installed()?.is_none() {
+    if !has_service()? {
         println!("The service is not installed");
         return Ok(());
     }
@@ -273,13 +291,13 @@ fn stop(config: Option<&Path>) -> Result<()> {
 }
 
 fn status(config: Option<&Path>) -> Result<()> {
-    let socket = socket(config)?;
     let path = backend::definition_path()?;
-    if installed()?.is_some() {
+    if has_service()? {
         println!("service: {} ({})", path.display(), backend::state());
     } else {
         println!("service: not installed");
     }
+    let socket = socket(config)?;
     println!("socket:  {}", socket.display());
     match health(&socket, PROBE_TIMEOUT) {
         Ok(health) => {

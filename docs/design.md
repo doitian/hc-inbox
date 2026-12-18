@@ -462,10 +462,12 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
 - The service runs `hc-inbox-server --config <file>` with the given config or the default one (created empty if
   missing), in the home folder, with `HC_INBOX_SOCKET` set to the socket the server uses when the config sets none,
   and with the variables that decide where the database and hc's own files are (`HC_SESSION`, `HC_SOCKET`, `XDG_*`)
-  copied from the installing shell when set, so it listens where clients look. Secrets are never copied: a service
-  reads them from `token_file` and `http_secret_file`.
+  copied from the installing shell when set (made absolute, except `HC_SESSION`), so it listens where clients look.
+  Secrets are never copied: a service reads them from `token_file` and `http_secret_file`.
 - `start`, `stop` and `status` read the installed service's config each time, as the server does when it starts, so
-  an edit to `socket` applies at the next `start`. A `--config` other than the installed one is an error. Each health
+  an edit to `socket` applies at the next `start`: `stop` before the edit, or the server keeps the old socket while
+  the commands look at the new one. A `--config` other than the installed one is an error. `install` and `uninstall`
+  replace or remove a service file they can't read. Each health
   request gives up after 2 seconds, so a server that accepts connections but never answers doesn't hang them.
 - On Linux the unit goes in the user manager's search path: the `systemd/user` folder under the home in its
   `UnitPath` (usually `~/.config/systemd/user`), not one from the installing shell's `XDG_CONFIG_HOME`. Later commands
