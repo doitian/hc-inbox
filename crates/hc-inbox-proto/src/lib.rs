@@ -1,0 +1,15 @@
+//! The message model, API types and client of hc-inbox, shared by the server, the CLI and the TUI.
+
+pub mod api;
+#[cfg(feature = "client")]
+pub mod client;
+pub mod endpoint;
+pub mod model;
+pub mod ops;
+
+pub use api::*;
+#[cfg(feature = "client")]
+pub use client::Client;
+pub use endpoint::Endpoint;
+pub use model::*;
+pub use ops::Op;
