@@ -5,16 +5,19 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use hc_inbox_proto::{
-    Address, AnswerRequest, Counts, Event, HistoryEntry, HistoryEvent, ListQuery, Message, Op,
-    PublishRequest, Reply, ReplyRequest, Resolution, Status,
+    Address, AddressKind, AnswerRequest, Counts, Event, HistoryEntry, HistoryEvent, ListQuery,
+    Message, Op, PublishRequest, Reply, ReplyRequest, Resolution, Status,
 };
 use jiff::Timestamp;
 use redb::backends::FileBackend;
 use redb::{
     Builder, Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use ulid::Ulid;
+
+use crate::forward::{self, Rule};
 
 const SCHEMA_VERSION: u64 = 1;
 
@@ -28,6 +31,8 @@ const IDEMPOTENCY: TableDefinition<&str, &str> = TableDefinition::new("idempoten
 const FEEDS: TableDefinition<&str, &str> = TableDefinition::new("feeds");
 /// (feed name, item id) → message id, so a feed's replays are dropped.
 const FEED_ITEMS: TableDefinition<(&str, &str), &str> = TableDefinition::new("feed_items");
+/// Sequence number → [`Delivery`], so deliveries to one address keep their order.
+const DELIVERIES: TableDefinition<u64, &[u8]> = TableDefinition::new("deliveries");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 
 const META_SCHEMA: &str = "schema_version";
@@ -71,6 +76,48 @@ from_redb!(
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 
+/// A message or a reply waiting to reach one recipient.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Delivery {
+    #[serde(skip)]
+    pub seq: u64,
+    pub message: String,
+    pub to: Address,
+    #[serde(default)]
+    pub reply: bool,
+    /// The exact JSON text to deliver, so a retry sends the same thing.
+    pub body: String,
+    /// Attempts made so far.
+    #[serde(default)]
+    pub attempt: u32,
+    /// When to try next.
+    pub due: Timestamp,
+}
+
+/// How one delivery attempt went.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Delivered,
+    Failed {
+        error: String,
+        /// `None` gives the delivery up.
+        retry_at: Option<Timestamp>,
+    },
+}
+
+/// What a change records: its history event and what it sends.
+struct Change {
+    event: HistoryEvent,
+    send: Send,
+}
+
+enum Send {
+    Nothing,
+    /// The message as the change leaves it, to these recipients.
+    Message(Vec<Address>),
+    Reply(Reply),
+}
+
 /// The message database. Every change is one write transaction that stores the message, its
 /// status index entry and the event recording it, so the event log never disagrees with the
 /// messages.
@@ -78,6 +125,7 @@ pub struct Store {
     db: Database,
     last_seq: watch::Sender<u64>,
     now: fn() -> Timestamp,
+    rules: Vec<Rule>,
 }
 
 impl Store {
@@ -107,7 +155,13 @@ impl Store {
             db,
             last_seq: watch::Sender::new(last_seq),
             now: Timestamp::now,
+            rules: Vec::new(),
         })
+    }
+
+    /// The forward rules that route each new message.
+    pub fn set_rules(&mut self, rules: Vec<Rule>) {
+        self.rules = rules;
     }
 
     /// Follows the sequence number of the last committed event.
@@ -126,7 +180,7 @@ impl Store {
             return Err(StoreError::Invalid("the idempotency key is empty".into()));
         }
         let key = request.idempotency_key.clone();
-        let (message, entry) = self.new_message(request)?;
+        let (message, entries) = self.new_message(request)?;
 
         let txn = self.db.begin_write()?;
         if let Some(key) = &key {
@@ -142,7 +196,8 @@ impl Store {
             txn.open_table(IDEMPOTENCY)?
                 .insert(key.as_str(), message.id.as_str())?;
         }
-        self.commit(txn, None, &message, entry)?;
+        let deliveries = message_deliveries(&message, &message.recipients)?;
+        self.commit(txn, None, &message, entries, deliveries)?;
         Ok((message, true))
     }
 
@@ -156,7 +211,7 @@ impl Store {
         checkpoint: Option<&str>,
         request: PublishRequest,
     ) -> Result<Option<Message>> {
-        let (message, entry) = self.new_message(request)?;
+        let (message, entries) = self.new_message(request)?;
         let txn = self.db.begin_write()?;
         if let Some(checkpoint) = checkpoint {
             txn.open_table(FEEDS)?.insert(feed, checkpoint)?;
@@ -170,7 +225,8 @@ impl Store {
             }
             items.insert((feed, item_id), message.id.as_str())?;
         }
-        self.commit(txn, None, &message, entry)?;
+        let deliveries = message_deliveries(&message, &message.recipients)?;
+        self.commit(txn, None, &message, entries, deliveries)?;
         Ok(Some(message))
     }
 
@@ -180,7 +236,8 @@ impl Store {
         Ok(feeds.get(feed)?.map(|value| value.value().to_string()))
     }
 
-    fn new_message(&self, request: PublishRequest) -> Result<(Message, HistoryEntry)> {
+    /// The new message, routed by the forward rules, with its history entries.
+    fn new_message(&self, request: PublishRequest) -> Result<(Message, Vec<HistoryEntry>)> {
         if request.title.trim().is_empty() {
             return Err(StoreError::Invalid("the title is empty".into()));
         }
@@ -217,13 +274,17 @@ impl Store {
             .chain(request.review.map(|review| Op::SetReview(Some(review))))
             .collect();
         message.apply(&ops).map_err(StoreError::Invalid)?;
-        let entry = HistoryEntry {
-            at: now,
-            version: 1,
-            event: HistoryEvent::Created,
-        };
-        message.history.push(entry.clone());
-        Ok((message, entry))
+        let forwarded = forward::route(&self.rules, &mut message, request.rules);
+        let entries: Vec<HistoryEntry> = std::iter::once(HistoryEvent::Created)
+            .chain(forwarded)
+            .map(|event| HistoryEntry {
+                at: now,
+                version: 1,
+                event,
+            })
+            .collect();
+        message.history.extend(entries.iter().cloned());
+        Ok((message, entries))
     }
 
     pub fn get(&self, id: &str) -> Result<Message> {
@@ -232,12 +293,36 @@ impl Store {
         read_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
-    /// Applies all operations or none. Operations that change nothing record nothing.
+    /// Applies all operations or none. Operations that change nothing record nothing. A patch that sets the
+    /// resolution `forwarded` delivers the message to each recipient its operations add and leave in place, even one
+    /// it had already; otherwise adding a recipient delivers nothing, so a bot can add itself to hear the answer.
     pub fn patch(&self, id: &str, if_version: u64, ops: Vec<Op>) -> Result<Message> {
         self.update(id, Some(if_version), |message| {
             let before = message.clone();
             message.apply(&ops).map_err(StoreError::Invalid)?;
-            Ok((*message != before).then_some(HistoryEvent::Updated { ops }))
+            if *message == before {
+                return Ok(None);
+            }
+            let forwards = message.resolution == Some(Resolution::Forwarded)
+                && ops.contains(&Op::SetResolution(Resolution::Forwarded));
+            let send = if forwards {
+                let mut to: Vec<Address> = Vec::new();
+                for op in &ops {
+                    if let Op::AddRecipient(address) = op
+                        && message.has_recipient(address)
+                        && !to.iter().any(|seen| seen.same_target(address))
+                    {
+                        to.push(address.clone());
+                    }
+                }
+                Send::Message(to)
+            } else {
+                Send::Nothing
+            };
+            Ok(Some(Change {
+                event: HistoryEvent::Updated { ops },
+                send,
+            }))
         })
     }
 
@@ -254,9 +339,27 @@ impl Store {
                 message.status = Status::Done;
                 message.resolution = Some(Resolution::Answered);
             }
-            Ok((*message != before).then_some(HistoryEvent::Answered {
-                answers: request.answers,
-                done: request.done,
+            if *message == before {
+                return Ok(None);
+            }
+            let send = if request.done {
+                Send::Reply(Reply {
+                    in_reply_to: message.id.clone(),
+                    from: Address::user(),
+                    original_sender: message.sender.clone(),
+                    answers: message.answers.clone(),
+                    text: None,
+                    reply_to: reply_command(&message.id),
+                })
+            } else {
+                Send::Nothing
+            };
+            Ok(Some(Change {
+                event: HistoryEvent::Answered {
+                    answers: request.answers,
+                    done: request.done,
+                },
+                send,
             }))
         })
     }
@@ -269,17 +372,90 @@ impl Store {
             return Err(StoreError::Invalid("a reply needs text or answers".into()));
         }
         self.update(id, None, |message| {
-            Ok(Some(HistoryEvent::Replied {
-                reply: Reply {
-                    in_reply_to: message.id.clone(),
-                    from,
-                    original_sender: message.sender.clone(),
-                    answers: request.answers,
-                    text,
-                    reply_to: format!("hc-inbox-cli reply {} --text …", message.id),
+            let reply = Reply {
+                in_reply_to: message.id.clone(),
+                from,
+                original_sender: message.sender.clone(),
+                answers: request.answers,
+                text,
+                reply_to: reply_command(&message.id),
+            };
+            Ok(Some(Change {
+                event: HistoryEvent::Replied {
+                    reply: reply.clone(),
                 },
+                send: Send::Reply(reply),
             }))
         })
+    }
+
+    /// Every delivery not yet done or given up, in the order they were queued.
+    pub fn deliveries(&self) -> Result<Vec<Delivery>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(DELIVERIES)?;
+        let mut found = Vec::new();
+        for entry in table.iter()? {
+            let (seq, value) = entry?;
+            let mut delivery: Delivery = serde_json::from_slice(value.value())?;
+            delivery.seq = seq.value();
+            found.push(delivery);
+        }
+        Ok(found)
+    }
+
+    /// Records one attempt of delivery `seq` in the message's history, without changing the message's version, and
+    /// drops the delivery once it succeeded or was given up.
+    pub fn record_attempt(&self, seq: u64, outcome: Outcome) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        let delivery = {
+            let table = txn.open_table(DELIVERIES)?;
+            table
+                .get(seq)?
+                .map(|value| serde_json::from_slice::<Delivery>(value.value()))
+                .transpose()?
+        };
+        let Some(mut delivery) = delivery else {
+            return Ok(());
+        };
+        delivery.attempt += 1;
+        let (ok, error, retry_at) = match outcome {
+            Outcome::Delivered => (true, None, None),
+            Outcome::Failed { error, retry_at } => (false, Some(error), retry_at),
+        };
+        {
+            let mut table = txn.open_table(DELIVERIES)?;
+            match retry_at {
+                Some(due) => {
+                    delivery.due = due;
+                    table.insert(seq, serde_json::to_vec(&delivery)?.as_slice())?;
+                }
+                None => {
+                    table.remove(seq)?;
+                }
+            }
+        }
+        let message = {
+            let messages = txn.open_table(MESSAGES)?;
+            read_message(&messages, &delivery.message)?
+        };
+        let Some(mut message) = message else {
+            txn.commit()?;
+            return Ok(());
+        };
+        let entry = HistoryEntry {
+            at: (self.now)(),
+            version: message.version,
+            event: HistoryEvent::Delivered {
+                to: delivery.to,
+                reply: delivery.reply,
+                ok,
+                attempt: delivery.attempt,
+                error,
+                retry_at,
+            },
+        };
+        message.history.push(entry.clone());
+        self.commit(txn, None, &message, vec![entry], Vec::new())
     }
 
     /// The most recently updated first, without their history.
@@ -377,7 +553,7 @@ impl Store {
         &self,
         id: &str,
         if_version: Option<u64>,
-        change: impl FnOnce(&mut Message) -> Result<Option<HistoryEvent>>,
+        change: impl FnOnce(&mut Message) -> Result<Option<Change>>,
     ) -> Result<Message> {
         let txn = self.db.begin_write()?;
         let current = {
@@ -393,7 +569,7 @@ impl Store {
             });
         }
         let mut next = current.clone();
-        let Some(event) = change(&mut next)? else {
+        let Some(change) = change(&mut next)? else {
             return Ok(current);
         };
         next.version += 1;
@@ -401,19 +577,26 @@ impl Store {
         let entry = HistoryEntry {
             at: next.updated,
             version: next.version,
-            event,
+            event: change.event,
         };
         next.history.push(entry.clone());
-        self.commit(txn, Some(&current), &next, entry)?;
+        let deliveries = match &change.send {
+            Send::Nothing => Vec::new(),
+            Send::Message(to) => message_deliveries(&next, to)?,
+            Send::Reply(reply) => reply_deliveries(&next, reply)?,
+        };
+        self.commit(txn, Some(&current), &next, vec![entry], deliveries)?;
         Ok(next)
     }
 
+    /// Stores the message with an event for each of `changes` and queues `deliveries`, all in `txn`.
     fn commit(
         &self,
         txn: WriteTransaction,
         old: Option<&Message>,
         message: &Message,
-        change: HistoryEntry,
+        changes: Vec<HistoryEntry>,
+        deliveries: Vec<Delivery>,
     ) -> Result<()> {
         let seq = {
             txn.open_table(MESSAGES)?
@@ -425,14 +608,23 @@ impl Store {
             }
             index.insert(index_key(message), ())?;
 
+            let mut queue = txn.open_table(DELIVERIES)?;
+            for (key, delivery) in (last_key(&queue)? + 1..).zip(deliveries) {
+                queue.insert(key, serde_json::to_vec(&delivery)?.as_slice())?;
+            }
+
             let mut events = txn.open_table(EVENTS)?;
-            let seq = last_key(&events)? + 1;
-            let event = Event {
-                seq,
-                change,
-                message: message.summary(),
-            };
-            events.insert(seq, serde_json::to_vec(&event)?.as_slice())?;
+            let mut seq = last_key(&events)?;
+            let summary = message.summary();
+            for change in changes {
+                seq += 1;
+                let event = Event {
+                    seq,
+                    change,
+                    message: summary.clone(),
+                };
+                events.insert(seq, serde_json::to_vec(&event)?.as_slice())?;
+            }
             seq
         };
         txn.commit()?;
@@ -468,6 +660,7 @@ fn init(db: &Database) -> Result<u64> {
         txn.open_table(IDEMPOTENCY)?;
         txn.open_table(FEEDS)?;
         txn.open_table(FEED_ITEMS)?;
+        txn.open_table(DELIVERIES)?;
         let events = txn.open_table(EVENTS)?;
         last_key(&events)?
     };
@@ -475,8 +668,57 @@ fn init(db: &Database) -> Result<u64> {
     Ok(last_seq)
 }
 
-fn last_key(events: &Table<u64, &[u8]>) -> Result<u64> {
-    Ok(events.last()?.map(|(key, _)| key.value()).unwrap_or(0))
+fn last_key(table: &Table<u64, &[u8]>) -> Result<u64> {
+    Ok(table.last()?.map(|(key, _)| key.value()).unwrap_or(0))
+}
+
+fn reply_command(id: &str) -> String {
+    format!("hc-inbox-cli reply {id} --text …")
+}
+
+fn queued(message: &Message, to: Address, reply: bool, body: String) -> Delivery {
+    Delivery {
+        seq: 0,
+        message: message.id.clone(),
+        to,
+        reply,
+        body,
+        attempt: 0,
+        due: message.updated,
+    }
+}
+
+/// The message, for each of `to` other than the user.
+fn message_deliveries(message: &Message, to: &[Address]) -> Result<Vec<Delivery>> {
+    let body = serde_json::to_string(&message.summary())?;
+    Ok(to
+        .iter()
+        .filter(|recipient| recipient.kind != AddressKind::User)
+        .map(|recipient| queued(message, recipient.clone(), false, body.clone()))
+        .collect())
+}
+
+/// A reply goes to every recipient but the user and whoever wrote it. A reply from anyone but the user also goes to
+/// the message's original sender, so a bot that handled the user's answer can report back to it.
+fn reply_deliveries(message: &Message, reply: &Reply) -> Result<Vec<Delivery>> {
+    let sender = message
+        .sender
+        .iter()
+        .filter(|_| reply.from.kind != AddressKind::User);
+    let mut targets: Vec<&Address> = Vec::new();
+    for target in sender.chain(&message.recipients) {
+        if target.kind != AddressKind::User
+            && !target.same_target(&reply.from)
+            && !targets.iter().any(|seen| seen.same_target(target))
+        {
+            targets.push(target);
+        }
+    }
+    let body = serde_json::to_string(reply)?;
+    Ok(targets
+        .into_iter()
+        .map(|target| queued(message, target.clone(), true, body.clone()))
+        .collect())
 }
 
 fn index_key(message: &Message) -> (&str, i128, &str) {
@@ -580,7 +822,7 @@ mod tests {
         assert_eq!(first[0].id, lower);
         let pending = store
             .list(&ListQuery {
-                status: Some(Status::New),
+                status: Some(Status::Pending),
                 ..Default::default()
             })
             .unwrap();
@@ -601,7 +843,7 @@ mod tests {
             let store = Store::open(&path).unwrap();
             let message = publish(&store, "hello");
             store
-                .patch(&message.id, 1, vec![Op::SetStatus(Status::Pending)])
+                .patch(&message.id, 1, vec![Op::SetStatus(Status::Done)])
                 .unwrap();
             message.id
         };
@@ -619,7 +861,7 @@ mod tests {
         let (_dir, store) = store();
         let message = publish(&store, "hello");
         store
-            .patch(&message.id, 1, vec![Op::SetStatus(Status::Pending)])
+            .patch(&message.id, 1, vec![Op::SetStatus(Status::Done)])
             .unwrap();
         let by = |status| {
             store
@@ -630,12 +872,12 @@ mod tests {
                 .unwrap()
                 .len()
         };
-        assert_eq!(by(Status::New), 0);
-        assert_eq!(by(Status::Pending), 1);
+        assert_eq!(by(Status::Pending), 0);
+        assert_eq!(by(Status::Done), 1);
         assert_eq!(
             store.counts().unwrap(),
             Counts {
-                pending: 1,
+                done: 1,
                 ..Default::default()
             }
         );
@@ -791,7 +1033,7 @@ mod tests {
         let (_dir, store) = store();
         let message = publish(&store, "hello");
         let err = store
-            .patch(&message.id, 7, vec![Op::SetStatus(Status::Pending)])
+            .patch(&message.id, 7, vec![Op::SetStatus(Status::Done)])
             .unwrap_err();
         match err {
             StoreError::Conflict { expected, current } => {
@@ -805,12 +1047,12 @@ mod tests {
             .patch(
                 &message.id,
                 1,
-                vec![Op::SetStatus(Status::Pending), Op::SetTitle(String::new())],
+                vec![Op::SetStatus(Status::Done), Op::SetTitle(String::new())],
             )
             .unwrap_err();
         assert!(matches!(err, StoreError::Invalid(_)));
         let unchanged = store.get(&message.id).unwrap();
-        assert_eq!(unchanged.status, Status::New);
+        assert_eq!(unchanged.status, Status::Pending);
         assert_eq!(unchanged.version, 1);
         assert_eq!(store.last_seq(), 1);
     }
@@ -888,5 +1130,270 @@ mod tests {
         assert_eq!(names, ["created", "answered", "replied"]);
         assert_eq!(store.events_after(2, 10).unwrap()[0].seq, 3);
         assert!(events.iter().all(|event| event.message.history.is_empty()));
+    }
+    fn targets(store: &Store) -> Vec<(String, bool)> {
+        store
+            .deliveries()
+            .unwrap()
+            .into_iter()
+            .map(|delivery| (delivery.to.to_string(), delivery.reply))
+            .collect()
+    }
+
+    fn triage_rule() -> Vec<Rule> {
+        let config: crate::forward::ForwardConfig = toml::from_str(
+            "name = \"triage\"\nmatch = { source = \"feed:*\" }\nto = \"bot:triage\"",
+        )
+        .unwrap();
+        vec![Rule::new(&config).unwrap()]
+    }
+
+    #[test]
+    fn a_forwarded_feed_item_is_queued_for_the_bot_in_the_same_change() {
+        let (_dir, mut store) = store();
+        store.set_rules(triage_rule());
+        let message = store
+            .publish_feed_item(
+                "hooks",
+                Some("a"),
+                None,
+                PublishRequest {
+                    title: "Deploy failed".into(),
+                    source: Some("feed:hooks".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.status, Status::Triage);
+        assert_eq!(message.version, 1);
+        let names: Vec<_> = message.history.iter().map(|e| e.event.name()).collect();
+        assert_eq!(names, ["created", "forwarded"]);
+        assert_eq!(store.last_seq(), 2);
+
+        let queued = store.deliveries().unwrap();
+        assert_eq!(queued.len(), 1);
+        let body: Message = serde_json::from_str(&queued[0].body).unwrap();
+        assert_eq!(body.status, Status::Triage);
+        assert_eq!(body.version, 1);
+        assert!(body.history.is_empty());
+
+        let cli = publish(&store, "from the cli");
+        assert_eq!(cli.status, Status::Pending);
+        assert_eq!(store.deliveries().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn attempts_are_recorded_without_a_new_version() {
+        let (_dir, store) = store();
+        let message = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                recipients: vec![Address::new(AddressKind::Bot, "triage")],
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        let seq = store.deliveries().unwrap()[0].seq;
+        let retry_at = Timestamp::now();
+        store
+            .record_attempt(
+                seq,
+                Outcome::Failed {
+                    error: "busy".into(),
+                    retry_at: Some(retry_at),
+                },
+            )
+            .unwrap();
+        let queued = store.deliveries().unwrap();
+        assert_eq!((queued[0].attempt, queued[0].due), (1, retry_at));
+        store.record_attempt(seq, Outcome::Delivered).unwrap();
+        assert!(store.deliveries().unwrap().is_empty());
+
+        let after = store.get(&message.id).unwrap();
+        assert_eq!(after.version, 1);
+        assert_eq!(after.updated, message.updated);
+        let delivered: Vec<_> = after.history[1..]
+            .iter()
+            .map(|entry| match &entry.event {
+                HistoryEvent::Delivered { ok, attempt, .. } => (entry.version, *ok, *attempt),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(delivered, [(1, false, 1), (1, true, 2)]);
+        store
+            .patch(&message.id, 1, vec![Op::AddLabel("still v1".into())])
+            .unwrap();
+    }
+
+    #[test]
+    fn a_given_up_delivery_leaves_the_queue() {
+        let (_dir, store) = store();
+        store
+            .publish(PublishRequest {
+                title: "t".into(),
+                recipients: vec![Address::new(AddressKind::Http, "x")],
+                ..Default::default()
+            })
+            .unwrap();
+        let seq = store.deliveries().unwrap()[0].seq;
+        store
+            .record_attempt(
+                seq,
+                Outcome::Failed {
+                    error: "bad url".into(),
+                    retry_at: None,
+                },
+            )
+            .unwrap();
+        assert!(store.deliveries().unwrap().is_empty());
+        store.record_attempt(seq, Outcome::Delivered).unwrap();
+    }
+
+    #[test]
+    fn replies_reach_the_recipients_and_the_sender_but_never_their_author() {
+        let (_dir, store) = store();
+        let bot = Address::new(AddressKind::Bot, "triage");
+        let message = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                sender: Some(Address::new(AddressKind::Hc, "t12")),
+                recipients: vec![bot.clone(), Address::user()],
+                questions: vec![Question {
+                    id: String::new(),
+                    prompt: "Ok?".into(),
+                    context: None,
+                    choices: vec![],
+                    recommended: None,
+                    multi: false,
+                }],
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        assert_eq!(targets(&store), [("bot:triage".into(), false)]);
+        store.record_attempt(1, Outcome::Delivered).unwrap();
+
+        store
+            .answer(
+                &message.id,
+                AnswerRequest {
+                    if_version: None,
+                    answers: vec![Answer {
+                        question: "q1".into(),
+                        selected: vec![],
+                        other: Some("yes".into()),
+                        note: None,
+                    }],
+                    done: false,
+                },
+            )
+            .unwrap();
+        assert!(targets(&store).is_empty(), "only a finished answer replies");
+        store
+            .answer(
+                &message.id,
+                AnswerRequest {
+                    done: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let queued = store.deliveries().unwrap();
+        assert_eq!(targets(&store), [("bot:triage".into(), true)]);
+        let reply: Reply = serde_json::from_str(&queued[0].body).unwrap();
+        assert_eq!(reply.from, Address::user());
+        assert_eq!(reply.original_sender, message.sender);
+        assert_eq!(reply.answers[0].other.as_deref(), Some("yes"));
+        assert_eq!(
+            reply.reply_to,
+            format!("hc-inbox-cli reply {} --text …", message.id)
+        );
+        store
+            .record_attempt(queued[0].seq, Outcome::Delivered)
+            .unwrap();
+
+        store
+            .reply(
+                &message.id,
+                ReplyRequest {
+                    from: Some(bot),
+                    text: Some("Done".into()),
+                    answers: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(targets(&store), [("hc:t12".into(), true)]);
+    }
+
+    #[test]
+    fn only_a_forwarding_patch_delivers_to_the_recipients_it_adds() {
+        let (_dir, store) = store();
+        let message = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                recipients: vec![Address::user()],
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        let message = store
+            .patch(
+                &message.id,
+                1,
+                vec![Op::AddRecipient(Address::new(AddressKind::Bot, "triage"))],
+            )
+            .unwrap();
+        assert!(
+            targets(&store).is_empty(),
+            "a bot adding itself hears nothing"
+        );
+
+        let forwarded = store
+            .patch(
+                &message.id,
+                message.version,
+                vec![
+                    Op::AddRecipient(Address::new(AddressKind::Hc, "t5")),
+                    Op::AddRecipient(Address::new(AddressKind::Bot, "triage")),
+                    Op::SetStatus(Status::Done),
+                    Op::SetResolution(Resolution::Forwarded),
+                ],
+            )
+            .unwrap();
+        let queued = store.deliveries().unwrap();
+        assert_eq!(
+            targets(&store),
+            [("hc:t5".into(), false), ("bot:triage".into(), false)],
+            "a forward reaches a recipient the message already had"
+        );
+        let body: Message = serde_json::from_str(&queued[0].body).unwrap();
+        assert_eq!(body.version, forwarded.version);
+        assert_eq!(body.resolution, Some(Resolution::Forwarded));
+        for delivery in queued {
+            store
+                .record_attempt(delivery.seq, Outcome::Delivered)
+                .unwrap();
+        }
+
+        let gone = Address::new(AddressKind::Hc, "t9");
+        store
+            .patch(
+                &message.id,
+                forwarded.version,
+                vec![
+                    Op::AddRecipient(gone.clone()),
+                    Op::RemoveRecipient(gone),
+                    Op::AddRecipient(Address::new(AddressKind::Hc, "t6")),
+                    Op::SetResolution(Resolution::Forwarded),
+                    Op::AddLabel("again".into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            targets(&store),
+            [("hc:t6".into(), false)],
+            "an address removed in the same patch is sent nothing"
+        );
     }
 }

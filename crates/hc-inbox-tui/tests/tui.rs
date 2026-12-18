@@ -29,6 +29,8 @@ impl TestServer {
         let config = Config {
             socket: Some(dir.path().join("s.sock")),
             db: Some(dir.path().join("inbox.redb")),
+            hc: Some("/usr/bin/false".into()),
+            hc_bot: Some("/usr/bin/false".into()),
             ..Default::default()
         };
         let server = Server::bind(&config).await.unwrap();

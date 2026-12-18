@@ -1,5 +1,6 @@
 mod args;
 mod render;
+mod triage;
 mod update;
 mod watch;
 
@@ -63,6 +64,16 @@ enum Command {
     Reply(ReplyArgs),
     /// Print changes as they happen, one JSON event per line
     Watch(WatchArgs),
+    /// Work through the messages waiting in triage: show the oldest, then act on it
+    #[command(after_help = triage::HELP)]
+    Triage(TriageArgs),
+}
+
+#[derive(Debug, Args)]
+struct TriageArgs {
+    /// Only messages addressed to this recipient, such as bot:triage
+    #[arg(long, value_name = "ADDRESS")]
+    recipient: Option<Address>,
 }
 
 #[derive(Debug, Args)]
@@ -93,9 +104,13 @@ struct PublishArgs {
     title: String,
     #[command(flatten)]
     body: BodyFlags,
-    /// A recipient, such as bot:triage, hc:t12 or user; repeat it for each
+    /// A recipient, such as bot:triage, hc:t12 or user; repeat it for each. The message is
+    /// delivered to each, and the server's forward rules are skipped
     #[arg(long, value_name = "ADDRESS")]
     to: Vec<Address>,
+    /// Check the forward rules even with --to
+    #[arg(long, requires = "to")]
+    rules: bool,
     /// The sender (default: hc:$HC_TERMINAL_ID)
     #[arg(long, value_name = "ADDRESS")]
     from: Option<Address>,
@@ -410,6 +425,14 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             };
             watch::run(&client, &filter, args.after, args.count, out)
         }
+        Command::Triage(args) => triage::run(
+            &client,
+            args.recipient.as_ref(),
+            &mut io::stdin().lock(),
+            out,
+            &mut io::stderr(),
+            json,
+        ),
     }
 }
 
@@ -468,6 +491,7 @@ fn publish_request(
             .map(|(_, review)| review),
         status: args.status,
         idempotency_key: args.idempotency_key,
+        rules: args.rules,
     })
 }
 

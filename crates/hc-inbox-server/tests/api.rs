@@ -79,9 +79,14 @@ fn config(dir: &tempfile::TempDir) -> Config {
         listen: Some("127.0.0.1:0".parse().unwrap()),
         token_env: None,
         token_file: Some(token_file),
+        hc: Some(NO_PROGRAM.into()),
+        hc_bot: Some(NO_PROGRAM.into()),
         ..Default::default()
     }
 }
+
+/// Stands in for hc and hc-bot, so no test types into a real terminal.
+const NO_PROGRAM: &str = "/usr/bin/false";
 
 fn titled(title: &str) -> PublishRequest {
     PublishRequest {
@@ -124,7 +129,11 @@ async fn publish_get_list_and_health() {
         .unwrap();
     assert!(message.id.starts_with("msg_"));
     assert_eq!(message.version, 1);
-    assert_eq!(message.status, Status::New);
+    assert_eq!(
+        message.status,
+        Status::Pending,
+        "a new message only to the user waits for them"
+    );
     assert_eq!(message.questions[0].id, "q1");
 
     let fetched = client.get(&message.id).await.unwrap();
@@ -142,7 +151,7 @@ async fn publish_get_list_and_health() {
     assert!(listed[0].history.is_empty());
 
     let health = client.health().await.unwrap();
-    assert_eq!(health.counts.new, 1);
+    assert_eq!(health.counts.pending, 1);
     assert_eq!(health.last_seq, 1);
 
     let err = client.get("msg_missing").await.unwrap_err();
@@ -409,7 +418,7 @@ async fn event_stream_replays_follows_and_resumes() {
             &first.id,
             &PatchRequest {
                 if_version: 1,
-                ops: vec![Op::SetStatus(Status::Pending)],
+                ops: vec![Op::SetStatus(Status::Triage)],
             },
         )
         .await
@@ -418,7 +427,7 @@ async fn event_stream_replays_follows_and_resumes() {
         let event = next_event(stream).await;
         assert_eq!(event.seq, 2);
         assert_eq!(event.change.event.name(), "updated");
-        assert_eq!(event.message.status, Status::Pending);
+        assert_eq!(event.message.status, Status::Triage);
         assert!(event.message.history.is_empty());
     }
 

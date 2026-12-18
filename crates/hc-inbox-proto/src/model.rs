@@ -353,12 +353,26 @@ pub enum HistoryEvent {
     Replied {
         reply: Reply,
     },
+    /// One delivery attempt. It records what happened without changing the message, so it keeps the message's
+    /// version.
     Delivered {
         to: Address,
+        /// Whether a reply was delivered, rather than the message.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reply: bool,
         ok: bool,
+        #[serde(default = "first_attempt")]
+        attempt: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// When a failed delivery is tried again; absent once it is given up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<Timestamp>,
     },
+}
+
+fn first_attempt() -> u32 {
+    1
 }
 
 impl HistoryEvent {
@@ -378,7 +392,8 @@ impl HistoryEvent {
 pub struct Message {
     /// `msg_` followed by a ULID.
     pub id: String,
-    /// Bumped on every change; `PATCH` checks it.
+    /// Bumped on every change; `PATCH` checks it. A `delivered` entry records what happened without changing the
+    /// message, so it keeps the version.
     pub version: u64,
     pub status: Status,
     /// Where it came in: `feed:<name>`, `cli`, `bot:<name>` or `api`.

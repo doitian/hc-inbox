@@ -50,6 +50,8 @@ impl Inbox {
             socket: Some(dir.path().join("s.sock")),
             db: Some(dir.path().join("inbox.redb")),
             feeds: vec![feed],
+            hc: Some("/usr/bin/false".into()),
+            hc_bot: Some("/usr/bin/false".into()),
             ..Default::default()
         };
         let mut server = Server::bind(&config).await.unwrap();

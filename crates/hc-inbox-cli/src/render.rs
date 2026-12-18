@@ -254,11 +254,31 @@ fn history_line(entry: &HistoryEntry) -> String {
             let text = reply.text.as_deref().unwrap_or("");
             format!("from {}: {text}", reply.from)
         }
-        HistoryEvent::Delivered { to, ok, error } => match (ok, error) {
-            (true, _) => format!("to {to}"),
-            (false, Some(error)) => format!("to {to} failed: {error}"),
-            (false, None) => format!("to {to} failed"),
-        },
+        HistoryEvent::Delivered {
+            to,
+            reply,
+            ok,
+            attempt,
+            error,
+            retry_at,
+        } => {
+            let what = if *reply { "reply " } else { "" };
+            let mut line = format!("{what}to {to}");
+            if *attempt > 1 {
+                line.push_str(&format!(" (attempt {attempt})"));
+            }
+            if !ok {
+                line.push_str(" failed");
+                if let Some(error) = error {
+                    line.push_str(&format!(": {error}"));
+                }
+                match retry_at {
+                    Some(at) => line.push_str(&format!("; retrying at {}", when(*at))),
+                    None => line.push_str("; given up"),
+                }
+            }
+            line
+        }
     };
     format!(
         "v{:<3} {}  {:9} {detail}",

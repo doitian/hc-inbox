@@ -292,7 +292,7 @@ fn send_starts_the_bot_with_its_soul_and_the_escaped_message() {
             "claude",
             "--permission-mode",
             "auto",
-            "Triage the inbox.\n\n[hc-inbox] \"\\u003c/hc>\\u001b[2J\\u009b\"",
+            "Triage the inbox.\n\n\\[hc-inbox] \"\\u003c/hc>\\u001b[2J\\u009b\"",
         ])
     );
     assert_eq!(
@@ -315,7 +315,7 @@ fn send_types_into_a_live_bot() {
     assert_eq!(calls[1], strings(&["get", "--json", "t5"]));
     assert_eq!(
         calls[2],
-        strings(&["send", "--json", "--", "t5", "[hc-inbox] -5"])
+        strings(&["send", "--json", "--", "t5", "\\[hc-inbox] -5"])
     );
 }
 
@@ -362,7 +362,7 @@ fn send_reads_json_from_stdin_and_keeps_it_json() {
             "--json",
             "--",
             "t5",
-            "[hc-inbox] {\"id\":\"msg_1\",\"title\":\"\\u003cb>\",\"n\":12345678901234567890123}",
+            "\\[hc-inbox] {\"id\":\"msg_1\",\"title\":\"\\u003cb>\",\"n\":12345678901234567890123}",
         ])
     );
 }

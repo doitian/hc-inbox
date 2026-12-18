@@ -1,0 +1,605 @@
+//! Forward rules and deliveries, against fake `hc` and `hc-bot` programs that log what they are given and a mock
+//! HTTP receiver.
+
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use hc_inbox_proto::terminal::INBOX_PREFIX;
+use hc_inbox_proto::{
+    Address, AddressKind, AnswerRequest, Client, Endpoint, HistoryEvent, Message, PublishRequest,
+    Reply, ReplyRequest, Status,
+};
+use hc_inbox_server::{Config, DeliveryTiming, Server, signature};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, timeout};
+
+const SECRET: &str = "delivery-secret";
+
+/// Logs each call as its arguments and its stdin, separated by US (0x1f), one call per line. While `<name>.fail`
+/// holds a number above 0, it counts it down and fails.
+const FAKE: &str = r#"#!/bin/sh
+dir='DIR'
+name='NAME'
+input=$(cat)
+{ for arg; do printf '%s\037' "$arg"; done; printf '%s\n' "$input"; } >> "$dir/$name.log"
+if [ -f "$dir/$name.fail" ]; then
+  left=$(cat "$dir/$name.fail")
+  if [ "$left" -gt 0 ]; then
+    echo $((left - 1)) > "$dir/$name.fail"
+    echo '{"error":{"kind":"busy","message":"the terminal is busy"}}' >&2
+    exit 1
+  fi
+fi
+echo '{}'
+"#;
+
+struct Inbox {
+    dir: tempfile::TempDir,
+    socket: PathBuf,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+/// A call to a fake program.
+#[derive(Debug, Clone, PartialEq)]
+struct Call {
+    args: Vec<String>,
+    stdin: String,
+}
+
+impl Inbox {
+    async fn start(rules: &str) -> Self {
+        let dir = tempfile::Builder::new().prefix("hcd").tempdir().unwrap();
+        for name in ["hc", "hc-bot"] {
+            let path = dir.path().join(name);
+            let script = FAKE
+                .replace("DIR", &dir.path().display().to_string())
+                .replace("NAME", name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.path().join("secret"), SECRET).unwrap();
+        Self::start_in(dir, rules).await
+    }
+
+    async fn start_in(dir: tempfile::TempDir, rules: &str) -> Self {
+        let mut config: Config = toml::from_str(rules).unwrap();
+        config.socket = Some(dir.path().join("s.sock"));
+        config.db = Some(dir.path().join("inbox.redb"));
+        config.hc = Some(dir.path().join("hc"));
+        config.hc_bot = Some(dir.path().join("hc-bot"));
+        config.http_secret_file = Some(dir.path().join("secret"));
+        let mut server = Server::bind(&config).await.unwrap();
+        server.set_shutdown_grace(Duration::from_millis(300));
+        server.set_delivery_timing(DeliveryTiming {
+            backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_millis(400),
+            attempts: 4,
+            timeout: Duration::from_secs(10),
+        });
+        let socket = server.socket_path().to_path_buf();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.run(async {
+            let _ = stopped.await;
+        }));
+        Self {
+            dir,
+            socket,
+            stop,
+            task,
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::new(Endpoint::Unix(self.socket.clone()))
+    }
+
+    fn fail(&self, program: &str, times: u32) {
+        std::fs::write(
+            self.dir.path().join(format!("{program}.fail")),
+            times.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn calls(&self, program: &str) -> Vec<Call> {
+        calls(&self.dir.path().join(format!("{program}.log")))
+    }
+
+    async fn wait_for_calls(&self, program: &str, count: usize) -> Vec<Call> {
+        until(&format!("{count} calls of {program}"), || async {
+            self.calls(program).len() >= count
+        })
+        .await;
+        self.calls(program)
+    }
+
+    /// The message's `delivered` entries as (to, reply, ok, attempt, retried), once there are `count`.
+    async fn delivered(&self, id: &str, count: usize) -> Vec<(String, bool, bool, u32, bool)> {
+        let client = self.client();
+        let read = || async {
+            client
+                .get(id)
+                .await
+                .unwrap()
+                .history
+                .into_iter()
+                .filter_map(|entry| match entry.event {
+                    HistoryEvent::Delivered {
+                        to,
+                        reply,
+                        ok,
+                        attempt,
+                        retry_at,
+                        ..
+                    } => Some((to.to_string(), reply, ok, attempt, retry_at.is_some())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        until(&format!("{count} deliveries of {id}"), || async {
+            read().await.len() >= count
+        })
+        .await;
+        read().await
+    }
+
+    async fn stop(self) -> tempfile::TempDir {
+        self.stop.send(()).unwrap();
+        timeout(Duration::from_secs(5), self.task)
+            .await
+            .expect("the server stops")
+            .unwrap()
+            .unwrap();
+        self.dir
+    }
+}
+
+fn calls(log: &Path) -> Vec<Call> {
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(|line| {
+            let mut parts: Vec<String> = line.split('\u{1f}').map(str::to_owned).collect();
+            let stdin = parts.pop().unwrap_or_default();
+            Call { args: parts, stdin }
+        })
+        .collect()
+}
+
+async fn until<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check().await {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const TRIAGE_RULE: &str = r#"
+[[forward]]
+name = "triage-webhooks"
+match = { source = "feed:*", status = "new" }
+to = "bot:triage"
+set_status = "triage"
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_message_and_the_replies_reach_the_bot_and_the_sender() {
+    let inbox = Inbox::start(TRIAGE_RULE).await;
+    let client = inbox.client();
+    let message = client
+        .publish(&PublishRequest {
+            title: "Deploy failed".into(),
+            source: Some("feed:ci".into()),
+            sender: Some(Address::new(AddressKind::Hc, "t12")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(message.status, Status::Triage);
+
+    let calls = inbox.wait_for_calls("hc-bot", 1).await;
+    assert_eq!(calls[0].args, ["send", "triage", "-"]);
+    let sent: Message = serde_json::from_str(&calls[0].stdin).unwrap();
+    assert_eq!(sent.id, message.id);
+    assert_eq!(sent.status, Status::Triage);
+    assert_eq!(sent.version, message.version);
+    assert_eq!(
+        inbox.delivered(&message.id, 1).await,
+        [("bot:triage".into(), false, true, 1, false)]
+    );
+
+    let message = client
+        .patch(
+            &message.id,
+            &hc_inbox_proto::PatchRequest {
+                if_version: message.version,
+                ops: vec![
+                    hc_inbox_proto::Op::AddRecipient(Address::user()),
+                    hc_inbox_proto::Op::SetStatus(Status::Pending),
+                ],
+            },
+        )
+        .await
+        .expect("the delivery record left the version as the bot read it");
+
+    client
+        .answer(
+            &message.id,
+            &AnswerRequest {
+                done: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let calls = inbox.wait_for_calls("hc-bot", 2).await;
+    let reply: Reply = serde_json::from_str(&calls[1].stdin).unwrap();
+    assert_eq!(reply.in_reply_to, message.id);
+    assert_eq!(reply.from, Address::user());
+    assert_eq!(
+        reply.original_sender,
+        Some(Address::new(AddressKind::Hc, "t12"))
+    );
+    assert!(
+        inbox.calls("hc").is_empty(),
+        "a user's reply skips the sender"
+    );
+
+    client
+        .reply(
+            &message.id,
+            &ReplyRequest {
+                from: Some(Address::new(AddressKind::Bot, "triage")),
+                text: Some("Rolled back".into()),
+                answers: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let calls = inbox.wait_for_calls("hc", 1).await;
+    assert_eq!(calls[0].args[..4], ["send", "--json", "--", "t12"]);
+    let line = calls[0].args[4]
+        .strip_prefix(INBOX_PREFIX)
+        .expect("the inbox prefix");
+    let reply: Reply = serde_json::from_str(line).unwrap();
+    assert_eq!(reply.text.as_deref(), Some("Rolled back"));
+    assert_eq!(
+        inbox.calls("hc-bot").len(),
+        2,
+        "the bot hears nothing of its own reply"
+    );
+
+    inbox.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_are_retried_with_backoff_then_given_up() {
+    let inbox = Inbox::start("").await;
+    let client = inbox.client();
+    inbox.fail("hc", 2);
+    let first = client
+        .publish(&PublishRequest {
+            title: "first".into(),
+            recipients: vec![Address::new(AddressKind::Hc, "t5")],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let second = client
+        .publish(&PublishRequest {
+            title: "second".into(),
+            recipients: vec![Address::new(AddressKind::Hc, "t5")],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox.delivered(&first.id, 3).await,
+        [
+            ("hc:t5".into(), false, false, 1, true),
+            ("hc:t5".into(), false, false, 2, true),
+            ("hc:t5".into(), false, true, 3, false),
+        ]
+    );
+    inbox.delivered(&second.id, 1).await;
+    let titles: Vec<String> = inbox
+        .calls("hc")
+        .iter()
+        .map(|call| {
+            let line = call.args[4].strip_prefix(INBOX_PREFIX).unwrap();
+            serde_json::from_str::<Message>(line).unwrap().title
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        ["first", "first", "first", "second"],
+        "one address gets its deliveries in order"
+    );
+    let shown = client.get(&first.id).await.unwrap();
+    let HistoryEvent::Delivered { error, .. } = &shown.history[1].event else {
+        panic!("{:?}", shown.history[1]);
+    };
+    assert_eq!(error.as_deref(), Some("the terminal is busy"));
+
+    inbox.fail("hc-bot", 100);
+    let doomed = client
+        .publish(&PublishRequest {
+            title: "doomed".into(),
+            recipients: vec![Address::new(AddressKind::Bot, "gone")],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let delivered = inbox.delivered(&doomed.id, 4).await;
+    assert_eq!(delivered.len(), 4);
+    assert_eq!(delivered[3], ("bot:gone".into(), false, false, 4, false));
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        inbox.calls("hc-bot").len(),
+        4,
+        "given up after the attempts"
+    );
+
+    inbox.stop().await;
+}
+
+#[derive(Default)]
+struct Receiver {
+    status: AtomicU16,
+    received: Mutex<Vec<(HeaderMap, String)>>,
+}
+
+async fn receive(
+    State(receiver): State<Arc<Receiver>>,
+    headers: HeaderMap,
+    body: String,
+) -> StatusCode {
+    receiver.received.lock().unwrap().push((headers, body));
+    StatusCode::from_u16(receiver.status.load(Ordering::SeqCst)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_deliveries_are_signed_and_a_refusal_is_final() {
+    let receiver = Arc::new(Receiver {
+        status: AtomicU16::new(204),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route("/hook", post(receive))
+        .with_state(receiver.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let inbox = Inbox::start("").await;
+    let client = inbox.client();
+    let message = client
+        .publish(&PublishRequest {
+            title: "hook".into(),
+            recipients: vec![Address::new(AddressKind::Http, &url)],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    inbox.delivered(&message.id, 1).await;
+    {
+        let received = receiver.received.lock().unwrap();
+        let (headers, body) = &received[0];
+        let header = |name: &str| headers.get(name).unwrap().to_str().unwrap().to_owned();
+        let timestamp = header("x-hc-inbox-timestamp");
+        assert_eq!(
+            header("x-hc-inbox-signature"),
+            signature(SECRET, &timestamp, body)
+        );
+        assert_eq!(header("x-hc-inbox-message"), message.id);
+        assert_eq!(header("content-type"), "application/json");
+        assert_eq!(
+            serde_json::from_str::<Message>(body).unwrap().id,
+            message.id
+        );
+    }
+
+    receiver.status.store(400, Ordering::SeqCst);
+    let refused = client
+        .publish(&PublishRequest {
+            title: "refused".into(),
+            recipients: vec![Address::new(AddressKind::Http, &url)],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox.delivered(&refused.id, 1).await,
+        [(format!("http:{url}"), false, false, 1, false)]
+    );
+
+    inbox.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_delivery_survives_a_restart() {
+    let inbox = Inbox::start("").await;
+    inbox.fail("hc", 1);
+    let message = inbox
+        .client()
+        .publish(&PublishRequest {
+            title: "later".into(),
+            recipients: vec![Address::new(AddressKind::Hc, "t5")],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    inbox.delivered(&message.id, 1).await;
+    let dir = inbox.stop().await;
+
+    let inbox = Inbox::start_in(dir, "").await;
+    assert_eq!(
+        inbox.delivered(&message.id, 2).await,
+        [
+            ("hc:t5".into(), false, false, 1, true),
+            ("hc:t5".into(), false, true, 2, false),
+        ]
+    );
+    inbox.stop().await;
+}
+
+/// The TUI's forward: one PATCH that adds the recipient and finishes the message as forwarded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarding_patch_delivers_to_the_added_recipient() {
+    use hc_inbox_proto::{Op, PatchRequest, Resolution};
+
+    let inbox = Inbox::start(TRIAGE_RULE).await;
+    let client = inbox.client();
+    let message = client
+        .publish(&PublishRequest {
+            title: "Look at this".into(),
+            recipients: vec![Address::user()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(message.status, Status::Pending);
+
+    let forwarded = client
+        .patch(
+            &message.id,
+            &PatchRequest {
+                if_version: message.version,
+                ops: vec![
+                    Op::AddRecipient(Address::new(AddressKind::Hc, "t7")),
+                    Op::SetStatus(Status::Done),
+                    Op::SetResolution(Resolution::Forwarded),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let calls = inbox.wait_for_calls("hc", 1).await;
+    assert_eq!(calls[0].args[..4], ["send", "--json", "--", "t7"]);
+    let line = calls[0].args[4].strip_prefix(INBOX_PREFIX).unwrap();
+    let sent: Message = serde_json::from_str(line).unwrap();
+    assert_eq!(sent.id, message.id);
+    assert_eq!(sent.version, forwarded.version);
+    assert_eq!(sent.resolution, Some(Resolution::Forwarded));
+    assert_eq!(
+        inbox.delivered(&message.id, 1).await,
+        [("hc:t7".into(), false, true, 1, false)]
+    );
+
+    client
+        .patch(
+            &message.id,
+            &PatchRequest {
+                if_version: forwarded.version,
+                ops: vec![
+                    Op::AddRecipient(Address::new(AddressKind::Bot, "notes")),
+                    Op::SetStatus(Status::Pending),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(300)).await;
+    assert!(
+        inbox.calls("hc-bot").is_empty(),
+        "adding a recipient without forwarding delivers nothing"
+    );
+    inbox.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_message_is_typed_without_its_payload() {
+    let inbox = Inbox::start("").await;
+    let payload = format!(r#"{{"blob":"{}"}}"#, "x".repeat(200 * 1024));
+    let message = inbox
+        .client()
+        .publish(&PublishRequest {
+            title: "big".into(),
+            recipients: vec![Address::new(AddressKind::Hc, "t5")],
+            payload: Some(hc_inbox_proto::Payload::from_json(payload).unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let calls = inbox.wait_for_calls("hc", 1).await;
+    let line = calls[0].args[4].strip_prefix(INBOX_PREFIX).unwrap();
+    assert!(line.len() < 20 * 1024, "{} bytes typed", line.len());
+    let typed: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(typed["id"], message.id.as_str());
+    assert_eq!(typed["truncated"], true);
+    assert!(typed.get("payload").is_none());
+    inbox.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_fails_the_delivery_and_is_not_followed() {
+    let followed = Arc::new(Receiver {
+        status: AtomicU16::new(200),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route(
+            "/moved",
+            post(|| async {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, "/elsewhere")],
+                )
+            }),
+        )
+        .route(
+            "/gone",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/elsewhere")],
+                )
+            }),
+        )
+        .route("/elsewhere", post(receive).get(receive))
+        .with_state(followed.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let inbox = Inbox::start("").await;
+    for path in ["moved", "gone"] {
+        let url = format!("{base}/{path}");
+        let message = inbox
+            .client()
+            .publish(&PublishRequest {
+                title: path.into(),
+                recipients: vec![Address::new(AddressKind::Http, &url)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox.delivered(&message.id, 1).await,
+            [(format!("http:{url}"), false, false, 1, false)],
+            "a redirect is a failure, and final"
+        );
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        followed.received.lock().unwrap().is_empty(),
+        "the redirect's destination is never contacted"
+    );
+    inbox.stop().await;
+}

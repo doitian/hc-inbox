@@ -17,18 +17,21 @@ axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hmac = "0.12"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = { version = "1", features = ["serde"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 redb = "4.3.0"
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_urlencoded = "0.7"
+sha2 = "0.10"
 shell-words = "1"
 subtle = "2"
 tempfile = "3"

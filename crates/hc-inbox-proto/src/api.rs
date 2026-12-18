@@ -31,6 +31,9 @@ pub struct PublishRequest {
     /// A retry with the same key returns the message the first request created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Checks the forward rules even though `recipients` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rules: bool,
 }
 
 /// The query of `GET /v1/messages`. Results are the most recently updated first.

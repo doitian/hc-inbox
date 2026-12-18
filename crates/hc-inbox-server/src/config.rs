@@ -6,6 +6,11 @@ use anyhow::{Context as _, Result, bail};
 use hc_inbox_proto::endpoint;
 use serde::Deserialize;
 
+pub use crate::forward::{ForwardConfig, MatchConfig};
+
+/// The variable that names the hc program, which hc-bot reads too.
+pub const HC_ENV: &str = "HC_INBOX_HC";
+
 /// `~/.config/hc-inbox/server.toml`. Every field is optional.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -23,7 +28,22 @@ pub struct Config {
     /// The `[[feed]]` tables.
     #[serde(rename = "feed")]
     pub feeds: Vec<FeedConfig>,
+    /// The `[[forward]]` rules, checked in order.
+    #[serde(rename = "forward")]
+    pub forwards: Vec<ForwardConfig>,
+    /// The hc program that delivers to `hc` addresses. Defaults to `$HC_INBOX_HC`, else `hc` on the `PATH`.
+    pub hc: Option<PathBuf>,
+    /// The hc-bot program that delivers to `bot` addresses. Defaults to `hc-bot` on the `PATH`.
+    pub hc_bot: Option<PathBuf>,
+    /// The environment variable holding the key that signs `http` deliveries. Defaults to
+    /// `HC_INBOX_HTTP_SECRET`.
+    pub http_secret_env: Option<String>,
+    /// A file holding that key; takes precedence over `http_secret_env`.
+    pub http_secret_file: Option<PathBuf>,
 }
+
+/// The variable holding the key that signs `http` deliveries, unless `http_secret_env` names another.
+pub const HTTP_SECRET_ENV: &str = "HC_INBOX_HTTP_SECRET";
 
 /// One `[[feed]]`: a stream the server subscribes to, each item becoming a message with
 /// source `feed:<name>`.
@@ -111,6 +131,29 @@ impl Config {
     pub fn token(&self) -> Result<Option<String>> {
         let name = self.token_env.as_deref().unwrap_or(endpoint::TOKEN_ENV);
         read_secret(self.token_file.as_deref(), Some(name), env_var)
+    }
+
+    /// The key that signs `http` deliveries, from `http_secret_file` or the `http_secret_env` variable.
+    pub fn http_secret(&self) -> Result<Option<String>> {
+        let name = self.http_secret_env.as_deref().unwrap_or(HTTP_SECRET_ENV);
+        read_secret(self.http_secret_file.as_deref(), Some(name), env_var)
+    }
+
+    /// `hc`, else `$HC_INBOX_HC`, else `hc` on the `PATH`.
+    pub fn hc_program(&self) -> Result<PathBuf> {
+        match &self.hc {
+            Some(path) => expand_home(path),
+            None => Ok(std::env::var_os(HC_ENV)
+                .filter(|path| !path.is_empty())
+                .map_or_else(|| PathBuf::from("hc"), PathBuf::from)),
+        }
+    }
+
+    pub fn hc_bot_program(&self) -> Result<PathBuf> {
+        match &self.hc_bot {
+            Some(path) => expand_home(path),
+            None => Ok(PathBuf::from("hc-bot")),
+        }
     }
 
     /// Checks that feed names are unique and each feed is complete.
@@ -313,6 +356,39 @@ mod tests {
         assert_eq!(
             config.feeds[1].cursor_pointer().as_deref(),
             Some("/meta/seq")
+        );
+    }
+
+    #[test]
+    fn parses_the_design_example_forward_rule_and_delivery_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "k3y\n").unwrap();
+        let config: Config = toml::from_str(&format!(
+            r#"
+            hc = "/opt/bin/hc"
+            hc_bot = "/opt/bin/hc-bot"
+            http_secret_file = {:?}
+
+            [[forward]]
+            name = "triage-webhooks"
+            match = {{ source = "feed:*", status = "new" }}
+            to = "bot:triage"
+            set_status = "triage"
+            "#,
+            secret.display().to_string()
+        ))
+        .unwrap();
+        assert_eq!(config.forwards[0].when.source.as_deref(), Some("feed:*"));
+        assert_eq!(config.hc_program().unwrap(), PathBuf::from("/opt/bin/hc"));
+        assert_eq!(
+            config.hc_bot_program().unwrap(),
+            PathBuf::from("/opt/bin/hc-bot")
+        );
+        assert_eq!(config.http_secret().unwrap().as_deref(), Some("k3y"));
+        assert_eq!(
+            Config::default().hc_bot_program().unwrap(),
+            PathBuf::from("hc-bot")
         );
     }
 
