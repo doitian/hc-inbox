@@ -292,7 +292,7 @@ async fn bind_unix(path: &Path) -> Result<(UnixListener, File)> {
 }
 
 /// Creates the missing folders of `dir` as 0700; existing ones keep their mode.
-pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
+pub fn create_private_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
         std::fs::DirBuilder::new()
             .recursive(true)
