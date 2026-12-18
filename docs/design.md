@@ -66,7 +66,9 @@ stream.
 | `GET /v1/health`                 | Version and counts                                                     |
 
 Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 415 (no JSON content type) or 422
-(invalid values). A 409 also
+(invalid values). A publish body with a key it doesn't know, or a list with an unknown query parameter, is malformed
+(400) rather than having the key dropped, so an obsolete or misspelled `subscribers` can't send the message through the
+forward rules instead. A 409 also
 carries `current`, the message as it is now, so a client can show what changed and retry. A publish that creates a
 message answers 201; a retry with a known `idempotency_key` answers 200 with the message the first one created.
 Lists (most recently updated first, `limit` 100 by default) and events carry messages without their history.

@@ -603,3 +603,71 @@ async fn a_redirect_fails_the_delivery_and_is_not_followed() {
     );
     inbox.stop().await;
 }
+
+/// An old client's `publish --to user` sends `recipients`. Dropping the key would leave the message without
+/// subscribers, so a catch-all rule would deliver it to the bot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publish_with_the_old_recipients_key_is_refused_and_routes_nowhere() {
+    let inbox = Inbox::start(
+        r#"
+[[forward]]
+name = "everything"
+to = "bot:triage"
+"#,
+    )
+    .await;
+    let body = r#"{"title":"old client","recipients":[{"kind":"user"}]}"#;
+    let response = raw_unix(
+        &inbox.socket,
+        &format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(
+        response.contains("unknown field `recipients`"),
+        "{response}"
+    );
+
+    let response = raw_unix(
+        &inbox.socket,
+        "GET /v1/messages?recipient=user HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.contains("unknown field `recipient`"), "{response}");
+
+    let client = inbox.client();
+    assert!(client.list(&Default::default()).await.unwrap().is_empty());
+    sleep(Duration::from_millis(300)).await;
+    assert!(inbox.calls("hc-bot").is_empty(), "nothing was delivered");
+
+    let routed = client
+        .publish(&PublishRequest {
+            title: "no subscribers".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.subscribers,
+        [Address::new(AddressKind::Bot, "triage")]
+    );
+    inbox.wait_for_calls("hc-bot", 1).await;
+    inbox.stop().await;
+}
+
+async fn raw_unix(socket: &Path, request: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}

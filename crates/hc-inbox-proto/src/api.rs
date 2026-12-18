@@ -4,8 +4,10 @@ use crate::model::{
 use crate::ops::Op;
 use serde::{Deserialize, Serialize};
 
-/// `POST /v1/messages`.
+/// `POST /v1/messages`. An unknown key is refused rather than dropped: a misspelled or obsolete `subscribers` would
+/// otherwise publish to the forward rules' targets instead.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublishRequest {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -36,8 +38,10 @@ pub struct PublishRequest {
     pub rules: bool,
 }
 
-/// The query of `GET /v1/messages`. Results are the most recently updated first.
+/// The query of `GET /v1/messages`. Results are the most recently updated first. An unknown parameter is refused, so
+/// a misspelled filter doesn't list everything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
