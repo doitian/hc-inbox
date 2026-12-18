@@ -11,6 +11,29 @@ pub const RETENTION_SECONDS: i64 = 14 * 24 * 60 * 60;
 /// The largest sequence number SQLite storage hands to JavaScript exactly.
 pub const MAX_SEQ: i64 = (1 << 53) - 1;
 
+/// At most this many items are sent to a subscriber and not yet acknowledged; the rest follow
+/// as acknowledgements arrive, so a reconnect after a long outage queues a bounded amount.
+pub const WINDOW_ITEMS: usize = 64;
+
+/// And at most this many body bytes, unless a single item is larger.
+pub const WINDOW_BYTES: usize = 4 * MAX_BODY;
+
+/// How many of the next unsent items, given by their body sizes in order, fit in a
+/// subscriber's window beside the `in_flight` items of `in_flight_bytes` already sent.
+pub fn window(in_flight: usize, in_flight_bytes: usize, next: &[usize]) -> usize {
+    let (mut items, mut bytes) = (in_flight, in_flight_bytes);
+    let mut count = 0;
+    for &size in next {
+        if items >= WINDOW_ITEMS || (items > 0 && bytes + size > WINDOW_BYTES) {
+            break;
+        }
+        items += 1;
+        bytes += size;
+        count += 1;
+    }
+    count
+}
+
 /// One queued webhook, as stored and as sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
@@ -124,6 +147,19 @@ mod tests {
         assert_eq!(parse_ack(r#"{"ack":"3"}"#), None);
         assert_eq!(parse_ack("ping"), None);
         assert_eq!(parse_ack(r#"{"seq":3}"#), None);
+    }
+
+    #[test]
+    fn the_window_bounds_items_and_bytes_in_flight() {
+        assert_eq!(window(0, 0, &[1; 100]), WINDOW_ITEMS);
+        assert_eq!(window(WINDOW_ITEMS - 3, 0, &[1; 10]), 3);
+        assert_eq!(window(WINDOW_ITEMS, 0, &[1]), 0);
+        assert_eq!(window(0, 0, &[MAX_BODY; 6]), 4);
+        assert_eq!(window(1, 3 * MAX_BODY + 1, &[MAX_BODY]), 0);
+        assert_eq!(window(1, 3 * MAX_BODY, &[MAX_BODY, 1]), 1);
+        assert_eq!(window(1, 3 * MAX_BODY, &[MAX_BODY - 1, 1]), 2);
+        assert_eq!(window(0, 0, &[WINDOW_BYTES + 1, 1]), 1);
+        assert_eq!(window(0, 0, &[]), 0);
     }
 
     #[test]

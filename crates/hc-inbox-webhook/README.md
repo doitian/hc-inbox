@@ -8,8 +8,9 @@ server, subscribed over a hibernating WebSocket, acknowledges it. The server nee
   at most 512 KiB. Answers `202 {"id": "…"}` once stored.
 - `GET /subscribe` with `Authorization: Bearer <SUBSCRIBE_TOKEN>`: the WebSocket the server's
   `websocket` feed connects to. It replays everything unacknowledged, in order, then sends new
-  items as they arrive. `{"ack": n}` deletes everything up to `n`; `ping` is answered `pong`
-  without waking the object.
+  items as they arrive, with at most 64 items (and 2 MiB of bodies) awaiting acknowledgement at a
+  time. `{"ack": n}` deletes everything up to `n` that was sent; `ping` is answered `pong` without
+  waking the object.
 
 Items nobody acknowledges are deleted after 14 days. See
 [the design](../../docs/design.md#hc-inbox-webhook-and-its-protocol) for the frames.
@@ -91,7 +92,7 @@ curl -X POST https://hc-inbox-webhook.<account>.workers.dev/hook/deploys \
 | 401    | Missing or wrong token, signature or timestamp               |
 | 404    | No such channel                                              |
 | 405    | Not a POST                                                   |
-| 413    | Body over 512 KiB                                            |
+| 413    | Body over 512 KiB, with or without `Content-Length`          |
 | 500    | The channel's secret or `CHANNELS` is unset or invalid; see `wrangler tail` |
 
 ## Developing
@@ -106,8 +107,9 @@ scripts/e2e.sh                                     # every test, against wrangle
 npx wrangler@4.176.0 dev --env-file tests/test.env # the worker on :8787, test channels
 ```
 
-`scripts/e2e.sh` starts `wrangler dev` (workerd, as Miniflare runs it) with the channels and secrets
-in `tests/test.env`, then runs the tests in `tests/worker.rs` against it: verification, the size
-limit, replay and acks, `ping`, and hc-inbox-server's websocket feed saving and acknowledging
-webhooks across a restart. Set `$WRANGLER` to use another wrangler command. The 14-day expiry is
+`scripts/e2e.sh` starts `wrangler dev` (workerd, as Miniflare runs it) with `CHANNELS` unset and
+checks that a hook answers 500. Then it starts it with the channels and secrets in `tests/test.env`
+and runs the tests in `tests/worker.rs` against it: verification, the size limit, replay in windows
+and acks, `ping`, and hc-inbox-server's websocket feed saving and acknowledging webhooks, including
+a backlog of several windows, across a restart. Set `$WRANGLER` to use another wrangler command. The 14-day expiry is
 tested as arithmetic; its alarm firing isn't exercised.

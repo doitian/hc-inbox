@@ -41,6 +41,28 @@ impl Channels {
     }
 }
 
+/// The `CHANNELS` binding as the Worker finds it.
+pub enum Binding {
+    Unset,
+    Json(String),
+    /// An object from `[vars]`, already deserialized.
+    Object(Result<Channels, String>),
+}
+
+impl Binding {
+    pub fn channels(self) -> Result<Channels, String> {
+        match self {
+            Self::Unset => Err("CHANNELS is not set".to_string()),
+            Self::Json(json) => Channels::parse(&json),
+            Self::Object(channels) => {
+                let channels = channels?;
+                channels.check()?;
+                Ok(channels)
+            }
+        }
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -269,6 +291,29 @@ mod tests {
         ] {
             assert!(Channels::parse(json).is_err(), "{json}");
         }
+    }
+
+    #[test]
+    fn an_unset_or_invalid_binding_is_an_error_not_an_empty_map() {
+        assert!(Binding::Unset.channels().is_err());
+        assert!(Binding::Json("{".into()).channels().is_err());
+        assert!(
+            Binding::Object(Err("missing field `secret`".into()))
+                .channels()
+                .is_err()
+        );
+        let bad_name = Channels::parse(r#"{"a": {"verify": "bearer", "secret": "S"}}"#).map(
+            |Channels(map)| Channels(map.into_values().map(|c| ("a b".to_string(), c)).collect()),
+        );
+        assert!(Binding::Object(bad_name).channels().is_err());
+        let empty = Binding::Json("{}".into()).channels().unwrap();
+        assert_eq!(empty.get("ci"), None);
+        let ok = Binding::Object(Channels::parse(
+            r#"{"ci": {"verify": "bearer", "secret": "S"}}"#,
+        ))
+        .channels()
+        .unwrap();
+        assert_eq!(ok.get("ci").unwrap().secret_name(), "S");
     }
 
     #[test]

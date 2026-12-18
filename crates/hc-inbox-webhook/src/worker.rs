@@ -1,6 +1,7 @@
-use serde::Deserialize;
+use futures_util::StreamExt as _;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
-use worker::js_sys::{Date as JsDate, Uint8Array};
+use worker::js_sys::{Date as JsDate, Reflect, Uint8Array};
 use worker::worker_sys::WebSocketRequestResponsePair;
 use worker::{
     Context, DurableObject, Env, Error, Headers, Method, Request, RequestInit, Response, Result,
@@ -8,9 +9,10 @@ use worker::{
     console_warn, durable_object, event,
 };
 
-use crate::channel::{Channels, bearer, same_secret};
+use crate::channel::{Binding, Channel, Channels, bearer, same_secret};
 use crate::protocol::{
-    Item, MAX_BODY, OPEN_FRAME, expiry_cutoff, item_id, message_frame, next_alarm_ms, parse_ack,
+    Item, MAX_BODY, OPEN_FRAME, WINDOW_ITEMS, expiry_cutoff, item_id, message_frame, next_alarm_ms,
+    parse_ack, window,
 };
 
 const INBOX: &str = "INBOX";
@@ -53,25 +55,30 @@ async fn hook(mut req: Request, env: &Env, name: &str) -> Result<Response> {
         );
         return Response::error("the worker is misconfigured", 500);
     };
-    let declared = req
-        .headers()
+    let headers = req.headers().clone();
+    let verify = |body: &[u8]| {
+        channel.verify(
+            &secret,
+            |name| headers.get(name).ok().flatten(),
+            body,
+            now_seconds(),
+        )
+    };
+    // A bearer token doesn't depend on the body, so it is checked before reading any.
+    let early = matches!(channel, Channel::Bearer { .. });
+    if early && let Err(refusal) = verify(&[]) {
+        return Response::error(refusal.as_str(), 401);
+    }
+    let declared = headers
         .get("Content-Length")?
         .and_then(|length| length.trim().parse::<u64>().ok());
     if declared.is_some_and(|length| length > MAX_BODY as u64) {
         return Response::error("body too large", 413);
     }
-    let body = req.bytes().await?;
-    if body.len() > MAX_BODY {
+    let Some(body) = read_body(&mut req).await? else {
         return Response::error("body too large", 413);
-    }
-    let headers = req.headers();
-    let verified = channel.verify(
-        &secret,
-        |name| headers.get(name).ok().flatten(),
-        &body,
-        now_seconds(),
-    );
-    if let Err(refusal) = verified {
+    };
+    if !early && let Err(refusal) = verify(&body) {
         return Response::error(refusal.as_str(), 401);
     }
     let mut init = RequestInit::new();
@@ -97,16 +104,38 @@ async fn subscribe(req: Request, env: &Env) -> Result<Response> {
     inbox(env)?.fetch_with_request(req).await
 }
 
+/// The body, read until it ends or passes [`MAX_BODY`]: `None` then.
+async fn read_body(req: &mut Request) -> Result<Option<Vec<u8>>> {
+    if req.inner().body().is_none() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut stream = req.stream()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len() + chunk.len() > MAX_BODY {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
 /// `CHANNELS` may be an object in `[vars]`, or a JSON string in a var or a secret.
 fn channels(env: &Env) -> std::result::Result<Channels, String> {
-    if let Ok(channels) = env.object_var::<Channels>(CHANNELS) {
-        channels.check()?;
-        return Ok(channels);
-    }
-    match env.var(CHANNELS) {
-        Ok(json) => Channels::parse(&json.to_string()),
-        Err(_) => Ok(Channels::default()),
-    }
+    let value = Reflect::get(env.as_ref(), &JsValue::from_str(CHANNELS))
+        .map_err(|err| format!("reading {CHANNELS}: {err:?}"))?;
+    let binding = if value.is_undefined() || value.is_null() {
+        Binding::Unset
+    } else if let Some(json) = value.as_string() {
+        Binding::Json(json)
+    } else {
+        Binding::Object(
+            env.object_var::<Channels>(CHANNELS)
+                .map_err(|err| err.to_string()),
+        )
+    };
+    binding.channels()
 }
 
 fn secret(env: &Env, name: &str) -> Option<String> {
@@ -124,6 +153,19 @@ fn now_ms() -> i64 {
 
 fn now_seconds() -> i64 {
     now_ms() / 1000
+}
+
+/// What a subscriber socket keeps across hibernation.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Subscription {
+    /// The highest sequence number sent on this socket.
+    sent: i64,
+}
+
+impl Subscription {
+    fn of(socket: &WebSocket) -> Result<Self> {
+        Ok(socket.deserialize_attachment()?.unwrap_or_default())
+    }
 }
 
 /// Every channel's queue, in one object, so a single subscription and one sequence of acks
@@ -170,16 +212,19 @@ impl DurableObject for Inbox {
 
     async fn websocket_message(
         &self,
-        _ws: WebSocket,
+        ws: WebSocket,
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
         if let WebSocketIncomingMessage::String(text) = message
             && let Some(seq) = parse_ack(&text)
         {
+            // An ack covers only what this subscriber was sent.
+            let seq = seq.min(Subscription::of(&ws)?.sent);
             self.state
                 .storage()
                 .sql()
                 .exec("DELETE FROM items WHERE seq <= ?", vec![seq.into()])?;
+            self.pump(&ws)?;
         }
         Ok(())
     }
@@ -254,9 +299,8 @@ impl Inbox {
             )?
             .one()?;
         item.seq = inserted.seq;
-        let frame = message_frame(&item);
         for socket in self.state.get_websockets() {
-            if let Err(err) = socket.send_with_str(&frame) {
+            if let Err(err) = self.pump(&socket) {
                 console_warn!("sending item {} live: {err}", item.seq);
             }
         }
@@ -266,24 +310,81 @@ impl Inbox {
         Ok(item.id)
     }
 
-    /// Accepts a hibernating subscriber and replays everything unacknowledged, in order.
+    /// Accepts a hibernating subscriber and starts replaying everything unacknowledged.
     fn subscribe(&self) -> Result<Response> {
         let pair = WebSocketPair::new()?;
         self.state.accept_web_socket(&pair.server);
+        pair.server.serialize_attachment(Subscription { sent: 0 })?;
         pair.server.send_with_str(OPEN_FRAME)?;
-        let items = self
-            .state
-            .storage()
-            .sql()
+        self.pump(&pair.server)?;
+        Response::from_websocket(pair.client)
+    }
+
+    /// Sends `socket` the next items after those it was sent, in order, as far as its window
+    /// allows. Called on connect, on every ack and on every new item, so new items never pass
+    /// older ones still waiting for room.
+    fn pump(&self, socket: &WebSocket) -> Result<()> {
+        let mut subscription = Subscription::of(socket)?;
+        let sql = self.state.storage().sql();
+        #[derive(Deserialize)]
+        struct InFlight {
+            items: i64,
+            bytes: Option<i64>,
+        }
+        let in_flight: InFlight = sql
             .exec(
-                "SELECT seq, id, time, channel, body FROM items ORDER BY seq",
-                None,
+                "SELECT COUNT(*) AS items, SUM(length(CAST(body AS BLOB))) AS bytes
+                 FROM items WHERE seq <= ?",
+                vec![subscription.sent.into()],
+            )?
+            .one()?;
+        let in_flight_items = usize::try_from(in_flight.items).unwrap_or(0);
+        let room = WINDOW_ITEMS.saturating_sub(in_flight_items);
+        if room == 0 {
+            return Ok(());
+        }
+        #[derive(Deserialize)]
+        struct Next {
+            seq: i64,
+            size: i64,
+        }
+        let next: Vec<Next> = sql
+            .exec(
+                "SELECT seq, length(CAST(body AS BLOB)) AS size FROM items
+                 WHERE seq > ? ORDER BY seq LIMIT ?",
+                vec![subscription.sent.into(), (room as i64).into()],
+            )?
+            .to_array()?;
+        let sizes: Vec<usize> = next
+            .iter()
+            .map(|n| usize::try_from(n.size).unwrap_or(0))
+            .collect();
+        let count = window(
+            in_flight_items,
+            usize::try_from(in_flight.bytes.unwrap_or(0)).unwrap_or(0),
+            &sizes,
+        );
+        let Some(last) = count.checked_sub(1).map(|i| next[i].seq) else {
+            return Ok(());
+        };
+        let items = sql
+            .exec(
+                "SELECT seq, id, time, channel, body FROM items
+                 WHERE seq > ? AND seq <= ? ORDER BY seq",
+                vec![subscription.sent.into(), last.into()],
             )?
             .next::<Item>();
+        let mut result = Ok(());
         for item in items {
-            pair.server.send_with_str(message_frame(&item?))?;
+            let item = item?;
+            if let Err(err) = socket.send_with_str(message_frame(&item)) {
+                result = Err(err);
+                break;
+            }
+            subscription.sent = item.seq;
         }
-        Response::from_websocket(pair.client)
+        socket.serialize_attachment(&subscription)?;
+        result
     }
 
     async fn set_alarm(&self, oldest: i64) -> Result<()> {

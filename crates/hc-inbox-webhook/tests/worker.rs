@@ -14,7 +14,7 @@ use hc_inbox_proto::{Client, Endpoint, ListQuery, Message};
 use hc_inbox_server::config::FeedConfig;
 use hc_inbox_server::{Config, FeedTiming, Server};
 use hc_inbox_webhook::channel::sign;
-use hc_inbox_webhook::protocol::MAX_BODY;
+use hc_inbox_webhook::protocol::{MAX_BODY, WINDOW_ITEMS};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, MutexGuard, oneshot};
@@ -191,6 +191,24 @@ async fn post(url: &str, channel: &str, headers: &[(&str, &str)], body: &[u8]) -
     (response.status().as_u16(), response.text().await.unwrap())
 }
 
+/// Posts `chunks` with chunked transfer encoding: no `Content-Length`.
+async fn post_chunked(
+    url: &str,
+    channel: &str,
+    headers: &[(&str, &str)],
+    chunks: Vec<Vec<u8>>,
+) -> (u16, String) {
+    let stream = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+    let mut request = reqwest::Client::new()
+        .post(format!("{url}/hook/{channel}"))
+        .body(reqwest::Body::wrap_stream(stream));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
 async fn post_ci(url: &str, body: &str) -> String {
     let (status, text) = post(
         url,
@@ -308,6 +326,19 @@ async fn bodies_up_to_512_kib_are_kept_whole() {
     let headers = [("Authorization", auth.as_str())];
     let (status, _) = post(&url, "ci", &headers, &vec![b'a'; MAX_BODY + 1]).await;
     assert_eq!(status, 413);
+    let chunks = || vec![vec![b'a'; 64 << 10]; 8];
+    let mut over = chunks();
+    over.push(b"a".to_vec());
+    let (status, text) = post_chunked(&url, "ci", &headers, over).await;
+    assert_eq!(status, 413, "{text}");
+    let bad = [("Authorization", "Bearer wrong")];
+    let (status, _) = post_chunked(&url, "ci", &bad, chunks()).await;
+    assert_eq!(status, 401);
+    let (status, text) = post_chunked(&url, "ci", &headers, chunks()).await;
+    assert_eq!(status, 202, "{text}");
+    let frames = replayed(&url, 1).await;
+    assert_eq!(frames[0]["message"], "a".repeat(MAX_BODY));
+    drain(&url).await;
 
     let escaped = vec![1u8; MAX_BODY];
     let (status, text) = post(&url, "ci", &headers, &escaped).await;
@@ -354,6 +385,69 @@ async fn subscribers_get_unacknowledged_items_until_acknowledged() {
     subscriber.send(r#"{"ack":"3"}"#).await;
     subscriber.close().await;
     until_replayed(&url, &[&ids[2], &live]).await;
+}
+
+#[tokio::test]
+async fn a_backlog_is_replayed_in_windows_as_acks_arrive() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    let mut ids = Vec::new();
+    for n in 0..WINDOW_ITEMS * 2 + 5 {
+        ids.push(post_ci(&url, &n.to_string()).await);
+    }
+
+    let mut subscriber = Subscriber::connect(&url).await;
+    let mut frames = subscriber.messages(WINDOW_ITEMS).await;
+    let live = post_ci(&url, "live").await;
+    assert_eq!(subscriber.next(QUIET).await, None, "the window is full");
+
+    subscriber.ack(seqs(&frames)[9]).await;
+    frames.extend(subscriber.messages(10).await);
+    subscriber.ack(*seqs(&frames).last().unwrap()).await;
+    ids.push(live);
+    frames.extend(subscriber.messages(ids.len() - frames.len()).await);
+    let got: Vec<_> = frames.iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert_eq!(got, ids);
+    let seq = seqs(&frames);
+    assert!(seq.windows(2).all(|w| w[0] < w[1]), "{seq:?}");
+
+    subscriber.ack(u64::MAX).await;
+    subscriber.close().await;
+    until_replayed(&url, &[]).await;
+}
+
+#[tokio::test]
+async fn large_items_share_a_byte_window() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    for _ in 0..6 {
+        post_ci(&url, &"b".repeat(MAX_BODY)).await;
+    }
+    let mut subscriber = Subscriber::connect(&url).await;
+    let frames = subscriber.messages(4).await;
+    subscriber.ack(seqs(&frames)[1]).await;
+    let more = subscriber.messages(2).await;
+    assert_eq!(seqs(&more)[0], seqs(&frames)[3] + 1);
+    subscriber.close().await;
+}
+
+#[tokio::test]
+async fn an_ack_covers_only_what_was_sent() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    for n in 0..=WINDOW_ITEMS {
+        post_ci(&url, &n.to_string()).await;
+    }
+    let mut subscriber = Subscriber::connect(&url).await;
+    let frames = subscriber.messages(WINDOW_ITEMS).await;
+    subscriber.ack(u64::MAX).await;
+    let unsent = subscriber.messages(1).await;
+    assert_eq!(seqs(&unsent)[0], seqs(&frames).last().unwrap() + 1);
+    subscriber.close().await;
+    until_replayed(&url, &[unsent[0]["id"].as_str().unwrap()]).await;
 }
 
 #[tokio::test]
@@ -420,6 +514,7 @@ impl Inbox {
         let mut messages = Client::new(Endpoint::Unix(self.socket.clone()))
             .list(&ListQuery {
                 source: Some("feed:hooks".into()),
+                limit: Some(1000),
                 ..Default::default()
             })
             .await
@@ -483,12 +578,19 @@ async fn the_server_websocket_feed_saves_and_acknowledges_webhooks() {
     inbox.stop().await;
     until_replayed(&url, &[]).await;
 
-    post_ci(&url, r#"{"title":"While the server was away"}"#).await;
+    let away: Vec<String> = (0..WINDOW_ITEMS * 2 + 3)
+        .map(|n| format!("While the server was away {n}"))
+        .collect();
+    for title in &away {
+        post_ci(&url, &json!({ "title": title }).to_string()).await;
+    }
     let inbox = Inbox::start(&dir, &url).await;
-    let messages = inbox.wait_for(3).await;
-    assert_eq!(messages[2].title, "While the server was away");
+    let count = 2 + away.len();
+    let messages = inbox.wait_for(count).await;
+    let titles: Vec<_> = messages[2..].iter().map(|m| m.title.clone()).collect();
+    assert_eq!(titles, away);
     sleep(QUIET).await;
-    assert_eq!(inbox.messages().await.len(), 3);
+    assert_eq!(inbox.messages().await.len(), count);
     inbox.stop().await;
     until_replayed(&url, &[]).await;
 }
