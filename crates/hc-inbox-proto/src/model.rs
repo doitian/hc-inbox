@@ -392,7 +392,8 @@ impl HistoryEvent {
 pub struct Message {
     /// `msg_` followed by a ULID.
     pub id: String,
-    /// Bumped on every change; `PATCH` checks it.
+    /// Bumped on every change; `PATCH` checks it. A `delivered` entry records what happened without changing the
+    /// message, so it keeps the version.
     pub version: u64,
     pub status: Status,
     /// Where it came in: `feed:<name>`, `cli`, `bot:<name>` or `api`.

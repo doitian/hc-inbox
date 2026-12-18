@@ -83,7 +83,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
 ```jsonc
 {
   "id": "msg_01J…",               // ULID
-  "version": 7,                   // bumped on every change
+  "version": 7,                   // bumped on every change; delivery records don't change it
   "status": "pending",            // new | triage | pending | done
   "source": "feed:github",         // where it came in: feed:<name>, cli, bot:<name>, api
   "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
@@ -390,9 +390,9 @@ retried after 5 seconds, doubling up to 10 minutes, for 10 attempts in all. Some
 and 429), and an `http` address that is not a URL or has no secret to sign it.
 
 Every attempt adds a `delivered` entry to the message's history: `to`, `reply` (true for a reply), `ok`, `attempt`,
-`error`, and `retry_at` when it will be tried again. These entries keep the message's version, so a bot reading the
-message it was just sent and updating it with `--if-version` doesn't get a conflict from the record of that delivery;
-they do appear on the event stream.
+`error`, and `retry_at` when it will be tried again. A delivery entry records what happened without changing the
+message: it keeps the message's version and its `updated` time, so a bot that reads the message it was just sent and
+updates it with `--if-version` gets no conflict from the record of that delivery. Each entry still goes out as an event.
 
 ## Service
 
