@@ -24,7 +24,7 @@ reviews in plannotator-tui when it is installed.
 With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which downloads the release binaries:
 
 ```sh
-cargo binstall --git https://github.com/doitian/hc-inbox hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
+cargo binstall hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
 ```
 
 The archives are also on the [releases page](https://github.com/doitian/hc-inbox/releases), one per binary and
@@ -32,7 +32,7 @@ target: Linux and macOS on x86_64 and aarch64, and `hc-bot` for Windows, the onl
 source instead:
 
 ```sh
-cargo install --git https://github.com/doitian/hc-inbox hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
+cargo install hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
 ```
 
 ## Quick start

@@ -497,8 +497,14 @@ A `v<version>` tag that matches the crates' version (they share one) runs the te
 them in a GitHub release, one archive per binary and target with its SHA-256, and release notes from git-cliff. Each
 archive holds the binary, `LICENSE` and `SOURCE.txt`, and is `<bin>-<target>-v<version>.tgz` (`.zip` on Windows), the
 name each binary crate's `[package.metadata.binstall]` points at. The targets are `x86_64` and `aarch64` Linux (gnu)
-and macOS; the server and the clients use Unix sockets, so only `hc-bot` builds for Windows. The crates are not
-published to crates.io, so cargo-binstall installs with `--git`. A pull request that changes the release workflow or
+and macOS; the server and the clients use Unix sockets, so only `hc-bot` builds for Windows.
+
+After the GitHub release is created, the workflow publishes the workspace crates to crates.io with trusted publishing
+(OIDC through `rust-lang/crates-io-auth-action`) in the GitHub environment `release`, skipping versions crates.io
+already has. cargo-binstall reads the binstall metadata from crates.io and downloads the archives from the GitHub
+release. crates.io only lets a crate configure trusted publishing after it is published once, so the first version of
+a crate is published by hand with an API token before the tag; the trusted publisher is the repository
+`doitian/hc-inbox`, workflow `release.yml`, environment `release`. A pull request that changes the release workflow or
 its scripts builds and packages the binaries without releasing them.
 
 ## Security
