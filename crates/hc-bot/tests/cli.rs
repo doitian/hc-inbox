@@ -5,7 +5,8 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 
@@ -14,6 +15,11 @@ dir=$FAKE_HC
 n=$(ls "$dir/calls" | wc -l | tr -d ' ')
 printf '%s\0' "$@" > "$dir/calls/$(printf %03d "$n")"
 cmd=$1
+if [ "$cmd" = run ] && [ -f "$dir/run.pause" ]; then
+  : > "$dir/run.started"
+  while [ ! -f "$dir/run.release" ]; do sleep 0.05; done
+  echo '{"terminals":[{"address":"t9"}]}' > "$dir/ls.json"
+fi
 if [ "$cmd" = run ] && [ -f "$dir/run-named.err" ]; then
   for arg; do
     if [ "$arg" = --name ]; then cat "$dir/run-named.err" >&2; exit 1; fi
@@ -473,6 +479,56 @@ fn rm_stops_the_bot_and_deletes_its_folder() {
     env.ok(&["rm", "triage"]);
     assert!(!env.bot_dir("triage").exists());
     assert_eq!(env.calls()[1], strings(&["kill", "--json", "t5"]));
+}
+
+#[test]
+fn rm_waits_for_a_send_that_is_starting_the_bot() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("run.pause", "");
+    let mut send = env
+        .command(&["send", "triage", "hi"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !env.path("fake/run.started").exists() {
+        assert!(Instant::now() < deadline, "hc run never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut rm = env
+        .command(&["rm", "triage"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        rm.try_wait().unwrap().is_none(),
+        "rm ran while send held the bot"
+    );
+    env.fixture("run.release", "");
+
+    assert!(send.wait().unwrap().success());
+    assert!(rm.wait().unwrap().success());
+    assert!(!env.bot_dir("triage").exists());
+    let calls = env.calls();
+    assert_eq!(calls.last().unwrap(), &strings(&["kill", "--json", "t9"]));
+}
+
+#[test]
+fn a_send_after_rm_finds_no_bot() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.ok(&["rm", "triage"]);
+    assert!(
+        env.fails(&["send", "triage", "hi"])
+            .contains("no bot named triage")
+    );
+    assert!(env.calls().iter().all(|call| call[0] != "run"));
+    assert_eq!(env.ok(&["list"]), "");
 }
 
 #[test]

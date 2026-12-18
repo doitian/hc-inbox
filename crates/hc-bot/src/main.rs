@@ -94,7 +94,7 @@ fn run(args: Args) -> Result<()> {
         Cmd::List => list(&hc, json),
         Cmd::Show { name } => show(&hc, &name, json),
         Cmd::Rm { name } => {
-            let bot = Bot::open(&name)?;
+            let (bot, _lock) = bot::open_locked(&name)?;
             let stopped = stop(&hc, &bot)?;
             bot.remove()?;
             report(
@@ -104,11 +104,11 @@ fn run(args: Args) -> Result<()> {
             )
         }
         Cmd::Send { name, text } => {
-            let bot = Bot::open(&name)?;
             let text = match text.as_str() {
                 "-" => read_stdin()?.trim_end_matches('\n').to_owned(),
                 _ => text,
             };
+            let (bot, _lock) = bot::open_locked(&name)?;
             let typed = hc_inbox_proto::terminal::text(&text);
             let (address, started) = deliver(&hc, &bot, Some(&typed))?;
             report(
@@ -121,7 +121,7 @@ fn run(args: Args) -> Result<()> {
             )
         }
         Cmd::Start { name } => {
-            let bot = Bot::open(&name)?;
+            let (bot, _lock) = bot::open_locked(&name)?;
             let (address, started) = deliver(&hc, &bot, None)?;
             report(
                 json,
@@ -133,7 +133,7 @@ fn run(args: Args) -> Result<()> {
             )
         }
         Cmd::Stop { name } => {
-            let bot = Bot::open(&name)?;
+            let (bot, _lock) = bot::open_locked(&name)?;
             let stopped = stop(&hc, &bot)?;
             report(json, json!({ "stopped": stopped }), || {
                 match stopped.is_empty() {
@@ -290,10 +290,9 @@ fn describe(terminal: &Listed) -> String {
 }
 
 /// The address of the bot's terminal, and whether this call started it. A running bot gets `typed` with `hc send`;
-/// a new one gets it in its first prompt.
+/// a new one gets it in its first prompt. The caller holds the bot's lock.
 fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     let config = bot.config()?;
-    let _lock = bot.lock()?;
     if let Some((address, terminal)) = running(hc, bot)? {
         if let Some(typed) = typed {
             if let Some(left) = terminal.booting(BOOT_SECS, now_ms()) {

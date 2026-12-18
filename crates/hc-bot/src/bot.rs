@@ -168,15 +168,25 @@ impl Bot {
             Some(cwd) => Ok(self.dir.join(expand_home(cwd)?)),
         }
     }
+}
 
-    /// Held while a command finds or starts the bot, so two sends at once start one bot.
-    pub fn lock(&self) -> Result<File> {
-        let path = self.config_path();
-        let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        file.lock()
-            .with_context(|| format!("locking {}", path.display()))?;
-        Ok(file)
-    }
+/// A bot that exists, with a lock on its name held until the file is dropped. Commands that start, stop or remove
+/// the bot hold it, so a removal can't slip in while a send starts the bot. The lock file sits beside the bot's
+/// folder, so it outlives a removal and a waiting command finds the bot gone.
+pub fn open_locked(name: &str) -> Result<(Bot, File)> {
+    let bot = Bot::open(name)?;
+    let parent = bot.dir.parent().expect("a bot folder has a parent");
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let path = parent.join(format!("{name}.lock"));
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok((Bot::open(name)?, file))
 }
 
 pub fn expand_home(path: &Path) -> Result<PathBuf> {
