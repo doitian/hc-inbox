@@ -4,8 +4,11 @@ pub mod api;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod endpoint;
+pub mod json;
 pub mod model;
 pub mod ops;
+pub mod sse;
+pub mod terminal;
 
 pub use api::*;
 #[cfg(feature = "client")]

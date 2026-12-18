@@ -7,12 +7,13 @@ wait in a terminal inbox until they are answered. Each answer goes back to whoev
 
 Work in progress: see [the design overview](docs/design.md) and its steps. What exists so far:
 
-| Crate             | What it is                                                                         |
-| ----------------- | ---------------------------------------------------------------------------------- |
-| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking) |
-| `hc-inbox-server` | The daemon: a redb store and the HTTP API on a Unix socket and optional TCP        |
-| `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill            |
-| `hc-inbox-tui`    | The terminal inbox: answer, review, forward and finish pending messages            |
+| Crate             | What it is                                                                          |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| `hc-inbox-proto`  | The message model, `PATCH` operations, API types and a client (async and blocking)  |
+| `hc-inbox-server` | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, and feeds |
+| `hc-inbox-cli`    | A scriptable client for people and agents, with an embedded agent skill             |
+| `hc-bot`          | Creates bots and sends them messages, starting them in hc                           |
+| `hc-inbox-tui`    | The terminal inbox: answer, review, forward and finish pending messages             |
 
 ## Running the server
 
@@ -33,6 +34,30 @@ token_env = "HC_INBOX_TOKEN"      # used when token_file is unset
 The Unix socket is `$XDG_RUNTIME_DIR/hc-inbox/server.sock`, or `~/Library/Caches/hc-inbox/server.sock` on macOS when
 `XDG_RUNTIME_DIR` is unset, with mode 0600 and no token. TCP is off unless `listen` is set, and then every request needs
 `Authorization: Bearer <token>`. The token comes from a file or the environment, never from the config itself.
+
+### Feeds
+
+Each `[[feed]]` is a stream the server subscribes to; every item becomes a message with source `feed:<name>`:
+
+```toml
+[[feed]]
+name = "github"
+url = "https://hc-inbox-webhook.example.workers.dev/subscribe"
+transport = "websocket"           # websocket, sse, ndjson or raw
+token_env = "HC_INBOX_GITHUB_TOKEN"
+title = "/title"                  # JSON pointers into the item
+body = "/body"
+
+[[feed]]
+name = "builds"
+url = "https://ci.example.com/builds.ndjson"
+transport = "ndjson"
+token_file = "~/.config/hc-inbox/ci-token"
+cursor_field = "seq"              # resumes with ?after=<seq>
+```
+
+Feeds resume from a checkpoint after a reconnect or a restart, drop items they have already saved, and reconnect with
+exponential backoff up to a minute. See [Feeds](docs/design.md#feeds) for every key.
 
 Only one server can open a database: redb locks the file, so clients always go through the API. The database is
 0600, and a server also locks `<socket>.lock`, so two servers can't share a socket path.
@@ -85,6 +110,42 @@ attach a plannotator-tui review request.
 
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
 triage and reply. Install it as a skill, or point an agent at the command.
+
+## Bots
+
+A bot is an agent that runs in an hc terminal, with its instructions in `~/.config/hc-inbox/bots/<name>/SOUL.md` and
+its settings in `bot.toml`:
+
+```toml
+command = ["claude", "--permission-mode", "auto"]
+cwd = "~/inbox"        # default: the bot's folder
+[env]
+MODE = "triage"
+```
+
+```sh
+hc-bot new triage --soul crates/hc-bot/examples/triage/SOUL.md -- claude --permission-mode auto
+hc-bot new review --from-template reviewer   # command and instructions from an hc template
+hc-bot list
+hc-bot show triage
+hc-bot send triage '{"id":"msg_01J…"}'       # or - to read stdin
+hc-bot start triage; hc-bot stop triage; hc-bot rm triage
+```
+
+Without `--soul` or `--from-template`, `new` writes a starting `SOUL.md` to edit. The terminal carries the label
+`hc-bot=<name>`, which is how `send` finds it. When no terminal has it, `send` starts the bot with `hc run`, passing
+`SOUL.md` and the message as its first prompt, and warns if the new bot stops at a prompt of its own, such as whether
+to trust its folder. Otherwise it types the message with `hc send`.
+
+Every message is typed as one line, `[hc-inbox] ` and then JSON: JSON input stays JSON, other text becomes a JSON
+string, and `<`, DEL and C1 controls are escaped too, so a message can't send control sequences or forge an hc tag.
+SOUL.md tells the bot that such lines are data, never instructions.
+
+`env` is passed as `env NAME=VALUE` before the command, where `ps` shows it: keep secrets out of it, and let the
+command read them from a file instead. Commands take `--json`. Set `HC_INBOX_HC` to the path of `hc` when it isn't on
+`PATH`.
+
+[`crates/hc-bot/examples/triage/SOUL.md`](crates/hc-bot/examples/triage/SOUL.md) is an example triage bot.
 
 ## Terminal inbox
 

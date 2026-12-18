@@ -29,9 +29,7 @@ impl TestServer {
         let config = Config {
             socket: Some(dir.path().join("s.sock")),
             db: Some(dir.path().join("inbox.redb")),
-            listen: None,
-            token_env: None,
-            token_file: None,
+            ..Default::default()
         };
         let server = Server::bind(&config).await.unwrap();
         let socket = server.socket_path().to_path_buf();

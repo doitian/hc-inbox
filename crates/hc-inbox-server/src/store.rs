@@ -24,6 +24,10 @@ const BY_STATUS: TableDefinition<(&str, i128, &str), ()> = TableDefinition::new(
 const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("events");
 /// Publish idempotency key → message id.
 const IDEMPOTENCY: TableDefinition<&str, &str> = TableDefinition::new("idempotency");
+/// Feed name → checkpoint.
+const FEEDS: TableDefinition<&str, &str> = TableDefinition::new("feeds");
+/// (feed name, item id) → message id, so a feed's replays are dropped.
+const FEED_ITEMS: TableDefinition<(&str, &str), &str> = TableDefinition::new("feed_items");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 
 const META_SCHEMA: &str = "schema_version";
@@ -118,14 +122,70 @@ impl Store {
     /// Returns the message and whether it was created; a known idempotency key returns the
     /// message it created before.
     pub fn publish(&self, request: PublishRequest) -> Result<(Message, bool)> {
+        if request.idempotency_key.as_deref() == Some("") {
+            return Err(StoreError::Invalid("the idempotency key is empty".into()));
+        }
+        let key = request.idempotency_key.clone();
+        let (message, entry) = self.new_message(request)?;
+
+        let txn = self.db.begin_write()?;
+        if let Some(key) = &key {
+            let existing = {
+                let keys = txn.open_table(IDEMPOTENCY)?;
+                keys.get(key.as_str())?.map(|id| id.value().to_string())
+            };
+            if let Some(id) = existing {
+                let messages = txn.open_table(MESSAGES)?;
+                let message = read_message(&messages, &id)?.ok_or(StoreError::NotFound(id))?;
+                return Ok((message, false));
+            }
+            txn.open_table(IDEMPOTENCY)?
+                .insert(key.as_str(), message.id.as_str())?;
+        }
+        self.commit(txn, None, &message, entry)?;
+        Ok((message, true))
+    }
+
+    /// Stores a feed item's message, its item id and the feed's new checkpoint in one
+    /// transaction. An item id the feed delivered before is a replay: only the checkpoint is
+    /// stored, and the result is `None`.
+    pub fn publish_feed_item(
+        &self,
+        feed: &str,
+        item_id: Option<&str>,
+        checkpoint: Option<&str>,
+        request: PublishRequest,
+    ) -> Result<Option<Message>> {
+        let (message, entry) = self.new_message(request)?;
+        let txn = self.db.begin_write()?;
+        if let Some(checkpoint) = checkpoint {
+            txn.open_table(FEEDS)?.insert(feed, checkpoint)?;
+        }
+        if let Some(item_id) = item_id {
+            let mut items = txn.open_table(FEED_ITEMS)?;
+            if items.get((feed, item_id))?.is_some() {
+                drop(items);
+                txn.commit()?;
+                return Ok(None);
+            }
+            items.insert((feed, item_id), message.id.as_str())?;
+        }
+        self.commit(txn, None, &message, entry)?;
+        Ok(Some(message))
+    }
+
+    pub fn feed_checkpoint(&self, feed: &str) -> Result<Option<String>> {
+        let txn = self.db.begin_read()?;
+        let feeds = txn.open_table(FEEDS)?;
+        Ok(feeds.get(feed)?.map(|value| value.value().to_string()))
+    }
+
+    fn new_message(&self, request: PublishRequest) -> Result<(Message, HistoryEntry)> {
         if request.title.trim().is_empty() {
             return Err(StoreError::Invalid("the title is empty".into()));
         }
         if let Some(sender) = &request.sender {
             sender.validate().map_err(StoreError::Invalid)?;
-        }
-        if request.idempotency_key.as_deref() == Some("") {
-            return Err(StoreError::Invalid("the idempotency key is empty".into()));
         }
 
         let now = (self.now)();
@@ -163,23 +223,7 @@ impl Store {
             event: HistoryEvent::Created,
         };
         message.history.push(entry.clone());
-
-        let txn = self.db.begin_write()?;
-        if let Some(key) = &request.idempotency_key {
-            let existing = {
-                let keys = txn.open_table(IDEMPOTENCY)?;
-                keys.get(key.as_str())?.map(|id| id.value().to_string())
-            };
-            if let Some(id) = existing {
-                let messages = txn.open_table(MESSAGES)?;
-                let message = read_message(&messages, &id)?.ok_or(StoreError::NotFound(id))?;
-                return Ok((message, false));
-            }
-            txn.open_table(IDEMPOTENCY)?
-                .insert(key.as_str(), message.id.as_str())?;
-        }
-        self.commit(txn, None, &message, entry)?;
-        Ok((message, true))
+        Ok((message, entry))
     }
 
     pub fn get(&self, id: &str) -> Result<Message> {
@@ -422,6 +466,8 @@ fn init(db: &Database) -> Result<u64> {
         txn.open_table(MESSAGES)?;
         txn.open_table(BY_STATUS)?;
         txn.open_table(IDEMPOTENCY)?;
+        txn.open_table(FEEDS)?;
+        txn.open_table(FEED_ITEMS)?;
         let events = txn.open_table(EVENTS)?;
         last_key(&events)?
     };
@@ -658,6 +704,69 @@ mod tests {
             }),
             Err(StoreError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn feed_replays_are_dropped_and_checkpoints_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.redb");
+        let item = |title: &str| PublishRequest {
+            title: title.into(),
+            source: Some("feed:hooks".into()),
+            ..Default::default()
+        };
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.feed_checkpoint("hooks").unwrap(), None);
+            let first = store
+                .publish_feed_item("hooks", Some("a"), Some("1"), item("first"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.source, "feed:hooks");
+            assert_eq!(
+                store.feed_checkpoint("hooks").unwrap().as_deref(),
+                Some("1")
+            );
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.feed_checkpoint("hooks").unwrap().as_deref(),
+            Some("1")
+        );
+        let replay = store
+            .publish_feed_item("hooks", Some("a"), Some("2"), item("again"))
+            .unwrap();
+        assert!(replay.is_none());
+        assert_eq!(
+            store.feed_checkpoint("hooks").unwrap().as_deref(),
+            Some("2")
+        );
+        assert_eq!(store.last_seq(), 1);
+
+        assert!(
+            store
+                .publish_feed_item("other", Some("a"), None, item("same id, other feed"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .publish_feed_item("hooks", None, None, item("no id"))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(store.feed_checkpoint("other").unwrap(), None);
+        assert_eq!(store.list(&ListQuery::default()).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_rejected_feed_item_keeps_the_checkpoint() {
+        let (_dir, store) = store();
+        let err = store
+            .publish_feed_item("hooks", Some("a"), Some("1"), PublishRequest::default())
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Invalid(_)));
+        assert_eq!(store.feed_checkpoint("hooks").unwrap(), None);
     }
 
     #[test]

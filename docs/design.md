@@ -37,8 +37,10 @@ redb 4.3). So clients never read the file. Every client goes through the server'
 to them, which the TUI needs anyway.
 
 Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `events` (seq → event), `idempotency`
-(publish key → message id), `feeds` (feed name → checkpoint), `deliveries` (id → delivery state, for retries), `meta`
-(schema version). A change writes the message, its `by_status` entry and its event in one transaction.
+(publish key → message id), `feeds` (feed name → checkpoint), `feed_items` ((feed name, item id) → message id, for
+replay protection), `deliveries` (id → delivery state, for retries), `meta` (schema version). A change writes the
+message, its `by_status` entry and its event in one transaction; a feed item also writes its item id and the feed's
+checkpoint in that transaction.
 
 ## API
 
@@ -203,6 +205,30 @@ Each item becomes a message with `source = feed:<name>`, the item in `payload`, 
 configurable JSON pointers (default: the whole item, pretty-printed). Reconnects back off exponentially up to a
 minute; the server saves each item before it advances the checkpoint, and drops replays by the feed's item id.
 
+The keys of a `[[feed]]` table:
+
+| Key                       | Meaning                                                                                         |
+| ------------------------- | ----------------------------------------------------------------------------------------------- |
+| `name`, `url`, `transport` | Required. A websocket `url` may be `http(s)://`, which becomes `ws(s)://`                      |
+| `token_file`, `token_env` | The bearer token, from a file or an environment variable (the file wins); none when both unset |
+| `title`, `body`           | JSON pointers into the item; a string is taken as it is, anything else pretty-printed. A blank title becomes `feed:<name>` |
+| `id`                      | A JSON pointer to the item id, for transports without one of their own                          |
+| `cursor_field`            | `ndjson`: a JSON pointer (or top-level field name) to the cursor; also the item id unless `id` is set. It replaces any `after` already in the `url` |
+| `split`                   | `raw`: `line` (default) or `chunk`                                                              |
+| `ack`                     | `websocket`: the hc-inbox-webhook protocol (default `true`); `false` makes each text frame an item |
+
+The item id comes from the transport where it has one: the webhook frame's `id`, or an SSE event's own `id:` line (an
+event without one is not deduplicated, since the last event ID carries over to it). The checkpoint is the webhook's
+`seq` (the worker itself keeps what is unacknowledged), the SSE last event ID, or the NDJSON cursor; raw feeds have
+none. Ids and cursors are read from the item's text, so large numbers keep every digit, also inside an array or
+object. An over-long SSE comment or unknown field is dropped without affecting its event. A payload that isn't JSON (a
+text frame, a raw line, a non-JSON webhook body) is kept as a JSON string. A webhook frame's `channel` becomes a
+label. Lines and SSE events over 1 MiB are skipped; webhook frames may be up to six times the worker's 512 KiB body
+limit, which a fully escaped body needs. Nothing is acknowledged before it is saved: a webhook frame that can't be
+decoded is saved whole, and an item whose message the store refuses is saved again with the feed's source as its title
+and its text as its body. Connecting times out after 30 seconds. Websocket feeds are pinged every 30 seconds (text
+`ping` with `ack`, a ping frame without) and reconnected after 75 seconds of silence.
+
 ## hc-inbox-webhook and its protocol
 
 The worker accepts `POST /hook/{channel}` and keeps each body in a SQLite-backed Durable Object until the server
@@ -244,8 +270,14 @@ bot.toml     command = ["claude", "--permission-mode", "auto"], cwd = "…", env
 
 `send` finds the bot by its hc label `hc-bot=<name>` (a terminal's name stays taken by terminals it outlived, so the
 label is the identity). If none is live, it runs
-`hc run --bg --json --outlive-parent --name hc-bot-<name> --label hc-bot=<name> --cwd <cwd> -- <cmd…> "<SOUL.md + first message>"`
-and checks `first_message.sent`. A live but busy bot gets the message through `hc send`, which waits for its turn.
+`hc run --bg --json --outlive-parent --name hc-bot-<name> --label hc-bot=<name> --cwd <cwd> -- <cmd…> "<SOUL.md + first message>"`.
+The prompt is the program's own argument, so it arrives with the program: `send` fails only if `hc run` fails (hc
+reports `first_message` only for template runs). It then checks the bot's hc status and warns, without failing, if the
+bot is blocked, such as at a prompt to trust its folder. A live but busy bot gets the message through `hc send`, which
+waits for its turn.
+
+Each message is typed as one line, `[hc-inbox] ` followed by the message as JSON, escaped as the Security section
+says. The prefix tells a bot that the line is inbox input, not something a person typed.
 
 hc templates are similar (name, instructions, command). hc-bot keeps its own folder because a bot also needs a stable
 label, its own working folder and environment, and lifecycle commands. `hc-bot new --from-template <t>` can import one.
@@ -312,7 +344,8 @@ has neither.
 - A server holds an exclusive lock on `<socket>.lock` from startup until it has removed its socket, so two servers
   can't share a socket path even with different databases. A leftover socket is replaced only when connecting to it is
   refused.
-- Feed and webhook payloads are untrusted. Bots get them as data in a fenced block, and SOUL.md templates say so.
+- Feed and webhook payloads are untrusted. Bots get each message as one escaped JSON line starting with `[hc-inbox] `,
+  and SOUL.md templates say that such lines are inbox input, to be treated as data.
 - Text typed into a terminal with `hc send` is escaped (as JSON, plus DEL, C1 controls and `<`), so payloads can't inject
   control sequences or close an hc tag.
 - Secrets come from the environment or files named in the config, never from the config itself.
