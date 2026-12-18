@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,12 @@ printf '%s\0' "$@" > "$dir/calls/$(printf %03d "$n")"
 cmd=$1
 if [ "$cmd" = run ] && [ -f "$dir/run.pause" ]; then
   : > "$dir/run.started"
-  while [ ! -f "$dir/run.release" ]; do sleep 0.05; done
+  waited=0
+  while [ ! -f "$dir/run.release" ]; do
+    if [ ! -d "$dir" ] || [ "$waited" -ge 600 ]; then exit 1; fi
+    sleep 0.05
+    waited=$((waited + 1))
+  done
   echo '{"terminals":[{"address":"t9"}]}' > "$dir/ls.json"
 fi
 if [ "$cmd" = run ] && [ -f "$dir/run-named.err" ]; then
@@ -37,6 +42,18 @@ esac
 
 struct Env {
     root: TempDir,
+}
+
+/// Kills the child if the test fails before waiting for it, so a failed test leaves no process behind.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 }
 
 impl Env {
@@ -499,33 +516,35 @@ fn rm_waits_for_a_send_that_is_starting_the_bot() {
     let env = Env::new();
     env.new_bot("triage", "Triage.\n");
     env.fixture("run.pause", "");
-    let mut send = env
-        .command(&["send", "triage", "hi"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut send = Reaped(
+        env.command(&["send", "triage", "hi"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     while !env.path("fake/run.started").exists() {
         assert!(Instant::now() < deadline, "hc run never started");
         thread::sleep(Duration::from_millis(20));
     }
 
-    let mut rm = env
-        .command(&["rm", "triage"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut rm = Reaped(
+        env.command(&["rm", "triage"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     thread::sleep(Duration::from_millis(300));
     assert!(
-        rm.try_wait().unwrap().is_none(),
+        rm.0.try_wait().unwrap().is_none(),
         "rm ran while send held the bot"
     );
     env.fixture("run.release", "");
 
-    assert!(send.wait().unwrap().success());
-    assert!(rm.wait().unwrap().success());
+    assert!(send.0.wait().unwrap().success());
+    assert!(rm.0.wait().unwrap().success());
     assert!(!env.bot_dir("triage").exists());
     let calls = env.calls();
     assert_eq!(calls.last().unwrap(), &strings(&["kill", "--json", "t9"]));
