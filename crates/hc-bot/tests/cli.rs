@@ -707,6 +707,31 @@ fn new_from_refuses_a_folder_that_is_not_a_bot() {
 }
 
 #[test]
+fn a_failed_copy_installs_nothing() {
+    let env = Env::new();
+    let source = env.path("source");
+    fs::create_dir_all(source.join("assets")).unwrap();
+    fs::write(source.join("SOUL.md"), "Sort mail.\n").unwrap();
+    fs::write(source.join("bot.toml"), "command = [\"claude\"]\n").unwrap();
+    fs::write(source.join("assets/a.txt"), "a\n").unwrap();
+    std::os::unix::fs::symlink(source.join("SOUL.md"), source.join("assets/link")).unwrap();
+
+    let err = env.fails(&["new", "mail", "--from", source.to_str().unwrap()]);
+    assert!(err.contains("only files and folders are copied"), "{err}");
+    let left: Vec<_> = fs::read_dir(env.path("config/hc-inbox/bots"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !name.ends_with(".lock"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(env.ok(&["list"]), "");
+
+    fs::remove_file(source.join("assets/link")).unwrap();
+    env.ok(&["new", "mail", "--from", source.to_str().unwrap()]);
+    assert!(env.bot_dir("mail").join("assets/a.txt").is_file());
+}
+
+#[test]
 fn the_slack_triage_example_is_a_bot() {
     let env = Env::new();
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/bots/slack-triage");
@@ -727,6 +752,8 @@ fn the_slack_triage_example_is_a_bot() {
         "--status pending",
         "--resolution dismissed",
         "Ignore",
+        "slack-triage-question:",
+        "publish --to user --status pending",
     ] {
         assert!(soul.contains(needed), "SOUL.md should mention {needed}");
     }

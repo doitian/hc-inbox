@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use hc_inbox_proto::endpoint;
@@ -119,6 +121,7 @@ impl Bot {
 
     pub fn create(&self, config: &Config, soul: &str) -> Result<()> {
         config.validate()?;
+        let _lock = self.lock()?;
         self.create_dir()?;
         fs::write(self.soul_path(), soul)
             .with_context(|| format!("writing {}", self.soul_path().display()))?;
@@ -127,6 +130,8 @@ impl Bot {
     }
 
     /// Creates the bot as a copy of `source`, a folder with SOUL.md and a valid bot.toml, and everything else in it.
+    /// The copy is made in a hidden folder beside the bots, which `list` and the bot commands pass over, and renamed to
+    /// the bot's name only once it is complete, so nobody can start a half-copied bot.
     pub fn copy_from(&self, source: &Path) -> Result<()> {
         if !source.is_dir() {
             bail!("{} is not a folder", source.display());
@@ -158,25 +163,66 @@ impl Bot {
                 source.display()
             );
         }
-        self.create_dir()?;
-        copy_dir(&source, &self.dir).inspect_err(|_| {
-            let _ = fs::remove_dir_all(&self.dir);
-        })
+        let _lock = self.lock()?;
+        self.check_free()?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let staging = parent.join(format!(".{}.{}.{stamp}.new", self.name, process::id()));
+        fs::create_dir(&staging).with_context(|| format!("creating {}", staging.display()))?;
+        let copied = copy_dir(&source, &staging).and_then(|()| {
+            self.check_free()?;
+            fs::rename(&staging, &self.dir).with_context(|| {
+                format!("renaming {} to {}", staging.display(), self.dir.display())
+            })
+        });
+        if copied.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        copied
+    }
+
+    fn check_free(&self) -> Result<()> {
+        match fs::symlink_metadata(&self.dir) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("reading {}", self.dir.display())),
+            Ok(_) => self.exists_error(),
+        }
+    }
+
+    fn exists_error(&self) -> Result<()> {
+        match missing_file(&self.dir) {
+            None => bail!("bot {} already exists in {}", self.name, self.dir.display()),
+            Some(_) => bail!(
+                "{} already exists and is not a bot: move it away first",
+                self.dir.display()
+            ),
+        }
     }
 
     fn create_dir(&self) -> Result<()> {
-        let parent = self.dir.parent().expect("a bot folder has a parent");
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         match fs::create_dir(&self.dir) {
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => match missing_file(&self.dir) {
-                None => bail!("bot {} already exists in {}", self.name, self.dir.display()),
-                Some(_) => bail!(
-                    "{} already exists and is not a bot: move it away first",
-                    self.dir.display()
-                ),
-            },
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => self.exists_error(),
             result => result.with_context(|| format!("creating {}", self.dir.display())),
         }
+    }
+
+    /// A lock on the bot's name, held until the file is dropped. Commands that create, start, stop or remove the bot
+    /// hold it, so a removal can't slip in while a send starts the bot, and two creations can't race for one name. The
+    /// lock file sits beside the bot's folder, so it outlives a removal and a waiting command finds the bot gone.
+    fn lock(&self) -> Result<File> {
+        let parent = self.dir.parent().expect("a bot folder has a parent");
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        let path = parent.join(format!("{}.lock", self.name));
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("locking {}", path.display()))?;
+        Ok(file)
     }
 
     pub fn remove(&self) -> Result<()> {
@@ -248,22 +294,9 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A bot that exists, with a lock on its name held until the file is dropped. Commands that start, stop or remove
-/// the bot hold it, so a removal can't slip in while a send starts the bot. The lock file sits beside the bot's
-/// folder, so it outlives a removal and a waiting command finds the bot gone.
+/// A bot that exists, with the lock on its name.
 pub fn open_locked(name: &str) -> Result<(Bot, File)> {
-    let bot = Bot::open(name)?;
-    let parent = bot.dir.parent().expect("a bot folder has a parent");
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let path = parent.join(format!("{name}.lock"));
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("locking {}", path.display()))?;
+    let file = Bot::open(name)?.lock()?;
     Ok((Bot::open(name)?, file))
 }
 
