@@ -9,8 +9,13 @@
   (a Cloudflare Worker built to Wasm) is excluded from the workspace so `cargo test` stays
   native.
 - Before pushing, run `mise run check`, or by hand: `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings` and `cargo test`. Add tests for what a change
-  adds.
+  `cargo clippy --all-targets -- -D warnings` and `cargo test`, in the workspace and with
+  `--manifest-path crates/hc-inbox-webhook/Cargo.toml`. A change to the worker also needs
+  `mise run webhook:check` (wasm32 clippy) and `mise run webhook:e2e` (its tests under
+  `wrangler dev`, which needs Node). Add tests for what a change adds.
+- The worker has its own `Cargo.lock`, which also locks `hc-inbox-server` and `hc-inbox-proto`
+  (path dev-dependencies of its tests). When their dependencies change, `mise run check`
+  updates it; commit the change, or CI's `--locked` build of the worker fails.
 - No comments that only restate what the code or its name already says.
 
 ## Commit messages
