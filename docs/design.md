@@ -376,7 +376,7 @@ An inbox line typed into a terminal (`hc` and `bot`) is kept to 16 KiB, measured
 is limited (128 KiB on Linux) and an agent can read the rest with `hc-inbox-cli show`. A longer one is marked
 `"truncated": true`: first it loses its `payload`, and `body` and `text` keep their first 2000 characters; if it is
 still too long (a long title, question or answer), only `id`, `version`, `status`, `in_reply_to` and `reply_to` are
-left. An `http` delivery always carries the whole JSON.
+left. The message's id (`in_reply_to` for a reply) is always kept, even when the payload holds JSON only kept raw. An `http` delivery always carries the whole JSON.
 
 The programs are the config's `hc` (default `$HC_INBOX_HC`, else `hc` on `PATH`) and `hc_bot` (default `hc-bot`
 on `PATH`); a configured `hc` is passed on to hc-bot as `HC_INBOX_HC`. An `http` delivery carries

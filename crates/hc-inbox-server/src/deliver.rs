@@ -3,7 +3,7 @@
 //! The queue is the `deliveries` table, so nothing is lost across a restart. Deliveries to one address go one at a
 //! time and in order, so a bot hears of a message before the user's reply to it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
@@ -15,6 +15,7 @@ use anyhow::{Context as _, Result};
 use hc_inbox_proto::{AddressKind, terminal};
 use hmac::{Hmac, Mac};
 use jiff::Timestamp;
+use serde_json::value::RawValue;
 use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -145,7 +146,8 @@ impl Deliverer {
         let address = delivery.to.address.as_deref().unwrap_or_default();
         match delivery.to.kind {
             AddressKind::Hc => {
-                let text = terminal::inbox_line(&typed(&delivery.body));
+                let text =
+                    terminal::inbox_line(&typed(&delivery.body, &delivery.message, delivery.reply));
                 let mut command = Command::new(&self.hc);
                 command.args(["send", "--json", "--", address, &text]);
                 run(command, None).await
@@ -156,7 +158,11 @@ impl Deliverer {
                 if let Some(hc) = &self.hc_for_bot {
                     command.env(HC_ENV, hc);
                 }
-                run(command, Some(&typed(&delivery.body))).await
+                run(
+                    command,
+                    Some(&typed(&delivery.body, &delivery.message, delivery.reply)),
+                )
+                .await
             }
             AddressKind::Http => self.post(address, delivery).await.map(|()| None),
             AddressKind::User => Ok(None),
@@ -295,36 +301,50 @@ fn fits(json: &str) -> bool {
 
 /// The JSON to type into a terminal, so its inbox line fits in [`MAX_TYPED`]. `body` itself when it fits; else marked
 /// `"truncated": true`, first without its `payload` and with `body` and `text` cut, and if that is still too long
-/// (a long title, question or answer), only the keys that identify it: the recipient fetches the rest.
-fn typed(body: &str) -> String {
+/// (a long title, question or answer), only the keys that identify it: the recipient fetches the rest. The keys are
+/// read as raw JSON, so a payload that only decodes as raw JSON (a number beyond `f64`) can't lose them, and the
+/// message's id (`in_reply_to` for a reply) is always kept.
+fn typed(body: &str, message: &str, reply: bool) -> String {
     if fits(body) {
         return body.to_owned();
     }
-    let fields = match serde_json::from_str(body) {
-        Ok(serde_json::Value::Object(fields)) => fields,
-        _ => serde_json::Map::new(),
-    };
+    let mut fields: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_str(body).unwrap_or_default();
+    fields.remove("payload");
+    let id = if reply { "in_reply_to" } else { "id" };
+    fields
+        .entry(id.into())
+        .or_insert_with(|| serde_json::value::to_raw_value(message).expect("a string serializes"));
+    let truncated = || raw("true");
     let mut shortened = fields.clone();
-    shortened.remove("payload");
     for key in ["body", "text"] {
-        if let Some(serde_json::Value::String(text)) = shortened.get_mut(key)
+        if let Some(value) = shortened.get_mut(key)
+            && let Ok(mut text) = serde_json::from_str::<String>(value.get())
             && let Some((cut, _)) = text.char_indices().nth(MAX_TYPED_FIELD)
         {
             text.truncate(cut);
             text.push('…');
+            *value = serde_json::value::to_raw_value(&text).expect("a string serializes");
         }
     }
-    shortened.insert("truncated".into(), serde_json::Value::Bool(true));
-    let shortened = serde_json::Value::Object(shortened).to_string();
+    shortened.insert("truncated".into(), truncated());
+    let shortened = serde_json::to_string(&shortened).expect("raw JSON serializes");
     if fits(&shortened) {
         return shortened;
     }
-    let mut envelope: serde_json::Map<String, serde_json::Value> = fields
+    let mut envelope: BTreeMap<String, Box<RawValue>> = fields
         .into_iter()
-        .filter(|(key, value)| ENVELOPE_KEYS.contains(&key.as_str()) && fits(&value.to_string()))
+        .filter(|(key, value)| ENVELOPE_KEYS.contains(&key.as_str()) && fits(value.get()))
         .collect();
-    envelope.insert("truncated".into(), serde_json::Value::Bool(true));
-    serde_json::Value::Object(envelope).to_string()
+    envelope
+        .entry(id.into())
+        .or_insert_with(|| serde_json::value::to_raw_value(message).expect("a string serializes"));
+    envelope.insert("truncated".into(), truncated());
+    serde_json::to_string(&envelope).expect("raw JSON serializes")
+}
+
+fn raw(json: &str) -> Box<RawValue> {
+    RawValue::from_string(json.to_owned()).expect("valid JSON")
 }
 
 fn truncate(mut text: String) -> String {
@@ -543,7 +563,7 @@ mod tests {
     #[test]
     fn long_typed_messages_lose_their_payload_and_long_text() {
         let short = r#"{"id":"msg_1","payload":{"a":1}}"#;
-        assert_eq!(typed(short), short);
+        assert_eq!(typed(short, "msg_1", false), short);
 
         let long = serde_json::json!({
             "id": "msg_1",
@@ -553,7 +573,7 @@ mod tests {
             "payload": { "blob": "x".repeat(MAX_TYPED) },
         })
         .to_string();
-        let typed: serde_json::Value = serde_json::from_str(&typed(&long)).unwrap();
+        let typed: serde_json::Value = serde_json::from_str(&typed(&long, "msg_1", false)).unwrap();
         assert_eq!(typed["id"], "msg_1");
         assert_eq!(typed["version"], 3);
         assert_eq!(typed["truncated"], true);
@@ -574,7 +594,7 @@ mod tests {
             "questions": [{ "id": "q1", "prompt": "p".repeat(10) }],
         })
         .to_string();
-        let line = terminal::inbox_line(&typed(&message));
+        let line = terminal::inbox_line(&typed(&message, "msg_1", false));
         assert!(line.len() <= MAX_TYPED, "{} bytes", line.len());
         let shown: serde_json::Value =
             serde_json::from_str(line.strip_prefix(terminal::INBOX_PREFIX).unwrap()).unwrap();
@@ -590,7 +610,7 @@ mod tests {
             "reply_to": "hc-inbox-cli reply msg_1 --text …",
         })
         .to_string();
-        let line = terminal::inbox_line(&typed(&reply));
+        let line = terminal::inbox_line(&typed(&reply, "msg_1", true));
         assert!(line.len() <= MAX_TYPED, "{} bytes", line.len());
         let shown: serde_json::Value =
             serde_json::from_str(line.strip_prefix(terminal::INBOX_PREFIX).unwrap()).unwrap();
@@ -598,6 +618,39 @@ mod tests {
         assert_eq!(shown["reply_to"], "hc-inbox-cli reply msg_1 --text …");
         assert_eq!(shown["truncated"], true);
         assert!(shown.get("answers").is_none());
+    }
+
+    #[test]
+    fn a_payload_only_raw_json_decodes_keeps_what_identifies_the_message() {
+        let payload = format!("{{\"huge\":1e400,\"pad\":\"{}\"}}", "p".repeat(20 * 1024));
+        assert!(serde_json::from_str::<serde_json::Value>(&payload).is_err());
+        let title = "t".repeat(20 * 1024);
+        let message = format!(
+            "{{\"id\":\"msg_1\",\"version\":2,\"title\":\"{title}\",\"payload\":{payload}}}"
+        );
+        let shown = |line: String| -> serde_json::Value {
+            assert!(line.len() <= MAX_TYPED, "{} bytes", line.len());
+            serde_json::from_str(line.strip_prefix(terminal::INBOX_PREFIX).unwrap()).unwrap()
+        };
+        assert_eq!(
+            shown(terminal::inbox_line(&typed(&message, "msg_1", false))),
+            serde_json::json!({ "id": "msg_1", "version": 2, "truncated": true })
+        );
+
+        let small = format!("{{\"id\":\"msg_1\",\"body\":\"b\",\"payload\":{payload}}}");
+        assert_eq!(
+            shown(terminal::inbox_line(&typed(&small, "msg_1", false))),
+            serde_json::json!({ "id": "msg_1", "body": "b", "truncated": true })
+        );
+
+        assert_eq!(
+            shown(terminal::inbox_line(&typed(
+                &"x".repeat(MAX_TYPED),
+                "msg_9",
+                true
+            ))),
+            serde_json::json!({ "in_reply_to": "msg_9", "truncated": true })
+        );
     }
 
     #[tokio::test]
