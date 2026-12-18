@@ -1,0 +1,39 @@
+[package]
+name = "hc-inbox-webhook"
+description = "A Cloudflare Worker that turns webhook POSTs into a stream hc-inbox-server subscribes to"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/doitian/hc-inbox"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hmac = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+wasm-bindgen = "0.2"
+worker = "0.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hc-inbox-proto = { path = "../hc-inbox-proto", features = ["client"] }
+hc-inbox-server = { path = "../hc-inbox-server" }
+reqwest = { version = "0.13", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "0.29"
+toml = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"

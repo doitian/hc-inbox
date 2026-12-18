@@ -1,0 +1,472 @@
+//! Tests against a running worker: `wrangler dev --env-file tests/test.env`, at the URL in
+//! `HC_INBOX_WEBHOOK_URL`. `scripts/e2e.sh` starts one and runs them. Without the variable they
+//! pass without checking anything, so CI sets `HC_INBOX_WEBHOOK_REQUIRED` to make that fail.
+//!
+//! Every test shares the worker's one queue, so they take turns and start by draining it.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use hc_inbox_proto::{Client, Endpoint, ListQuery, Message};
+use hc_inbox_server::config::FeedConfig;
+use hc_inbox_server::{Config, FeedTiming, Server};
+use hc_inbox_webhook::channel::sign;
+use hc_inbox_webhook::protocol::MAX_BODY;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, MutexGuard, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, timeout};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{self, Message as Frame};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+const SUBSCRIBE_TOKEN: &str = "test-subscribe-token";
+const CI_TOKEN: &str = "test-ci-token";
+const FORGE_TOKEN: &str = "test-forge-token";
+const DEPLOY_KEY: &str = "test-deploy-key";
+
+/// How long a subscriber waits before deciding nothing more is coming.
+const QUIET: Duration = Duration::from_millis(400);
+
+static TURN: Mutex<()> = Mutex::const_new(());
+
+/// The worker's URL and this test's turn, or `None` to skip.
+async fn worker() -> Option<(String, MutexGuard<'static, ()>)> {
+    let Ok(url) = std::env::var("HC_INBOX_WEBHOOK_URL") else {
+        assert!(
+            std::env::var_os("HC_INBOX_WEBHOOK_REQUIRED").is_none(),
+            "HC_INBOX_WEBHOOK_URL is not set"
+        );
+        eprintln!("skipped: HC_INBOX_WEBHOOK_URL is not set");
+        return None;
+    };
+    let turn = TURN.lock().await;
+    let url = url.trim_end_matches('/').to_string();
+    drain(&url).await;
+    Some((url, turn))
+}
+
+struct Subscriber {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl Subscriber {
+    async fn connect(url: &str) -> Self {
+        Self::try_connect(url, SUBSCRIBE_TOKEN).await.unwrap()
+    }
+
+    async fn try_connect(url: &str, token: &str) -> Result<Self, tungstenite::Error> {
+        let mut request = format!("{}/subscribe", url.replacen("http", "ws", 1))
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_BODY * 6 + (64 << 10)))
+            .max_frame_size(Some(MAX_BODY * 6 + (64 << 10)));
+        let (socket, _) =
+            tokio_tungstenite::connect_async_with_config(request, Some(config), false).await?;
+        let mut subscriber = Self { socket };
+        let open = subscriber.next().await.expect("an open frame");
+        assert_eq!(open["event"], "open", "{open}");
+        Ok(subscriber)
+    }
+
+    /// The next text frame, as JSON when it is, or `None` after [`QUIET`].
+    async fn next_text(&mut self, wait: Duration) -> Option<String> {
+        loop {
+            let frame = timeout(wait, self.socket.next()).await.ok()??.unwrap();
+            match frame {
+                Frame::Text(text) => return Some(text.as_str().to_string()),
+                Frame::Close(_) => return None,
+                _ => continue,
+            }
+        }
+    }
+
+    async fn next(&mut self) -> Option<Value> {
+        let text = self.next_text(QUIET).await?;
+        Some(serde_json::from_str(&text).unwrap_or_else(|_| panic!("a JSON frame: {text}")))
+    }
+
+    /// Every message frame until the worker goes quiet.
+    async fn messages(&mut self) -> Vec<Value> {
+        let mut frames = Vec::new();
+        while let Some(frame) = self.next().await {
+            assert_eq!(frame["event"], "message", "{frame}");
+            frames.push(frame);
+        }
+        frames
+    }
+
+    async fn send(&mut self, text: &str) {
+        self.socket.send(Frame::text(text)).await.unwrap();
+    }
+
+    async fn ack(&mut self, seq: u64) {
+        self.send(&json!({ "ack": seq }).to_string()).await;
+    }
+
+    async fn close(mut self) {
+        let _ = self.socket.close(None).await;
+    }
+}
+
+fn seqs(frames: &[Value]) -> Vec<u64> {
+    frames.iter().map(|f| f["seq"].as_u64().unwrap()).collect()
+}
+
+/// Acknowledges everything earlier tests left behind.
+async fn drain(url: &str) {
+    let mut subscriber = Subscriber::connect(url).await;
+    if let Some(last) = seqs(&subscriber.messages().await).last() {
+        subscriber.ack(*last).await;
+        sleep(QUIET).await;
+    }
+    subscriber.close().await;
+}
+
+/// The message frames a fresh subscriber is replayed, once they stop changing.
+async fn replayed(url: &str) -> Vec<Value> {
+    let mut subscriber = Subscriber::connect(url).await;
+    let frames = subscriber.messages().await;
+    subscriber.close().await;
+    frames
+}
+
+async fn post(url: &str, channel: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, String) {
+    let mut request = reqwest::Client::new()
+        .post(format!("{url}/hook/{channel}"))
+        .body(body.to_vec());
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+async fn post_ci(url: &str, body: &str) -> String {
+    let (status, text) = post(
+        url,
+        "ci",
+        &[("Authorization", &format!("Bearer {CI_TOKEN}"))],
+        body.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 202, "{text}");
+    serde_json::from_str::<Value>(&text).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn post_signed(url: &str, time: i64, signature: &str, body: &[u8]) -> (u16, String) {
+    post(
+        url,
+        "deploys",
+        &[
+            ("X-Webhook-Timestamp", &time.to_string()),
+            ("X-Webhook-Signature", signature),
+        ],
+        body,
+    )
+    .await
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+#[tokio::test]
+async fn bearer_channels_check_their_token() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    let bearer = format!("Bearer {CI_TOKEN}");
+    type Headers<'a> = &'a [(&'a str, &'a str)];
+    let cases: &[(&str, Headers, u16)] = &[
+        ("ci", &[("Authorization", &bearer)], 202),
+        ("ci", &[("Authorization", "Bearer wrong")], 401),
+        ("ci", &[("Authorization", CI_TOKEN)], 401),
+        ("ci", &[], 401),
+        ("ci", &[("X-Forge-Token", FORGE_TOKEN)], 401),
+        ("forge", &[("X-Forge-Token", FORGE_TOKEN)], 202),
+        ("forge", &[("Authorization", &bearer)], 401),
+        ("nope", &[("Authorization", &bearer)], 404),
+        ("unset", &[("Authorization", "Bearer ")], 500),
+    ];
+    for (channel, headers, status) in cases {
+        let (got, text) = post(&url, channel, headers, b"{}").await;
+        assert_eq!(got, *status, "{channel} {headers:?}: {text}");
+    }
+    let response = reqwest::get(format!("{url}/hook/ci")).await.unwrap();
+    assert_eq!(response.status().as_u16(), 405);
+    let response = reqwest::get(format!("{url}/other")).await.unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+
+    let frames = replayed(&url).await;
+    let channels: Vec<_> = frames.iter().map(|f| f["channel"].clone()).collect();
+    assert_eq!(channels, ["ci", "forge"]);
+}
+
+#[tokio::test]
+async fn hmac_channels_check_signature_and_clock_skew() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    let body = br#"{"deploy":"failed"}"#;
+    let signed = |time: i64| sign(DEPLOY_KEY, &time.to_string(), body);
+    let now = now();
+    assert_eq!(post_signed(&url, now, &signed(now), body).await.0, 202);
+    let prefixed = format!("v1={}", signed(now - 60));
+    assert_eq!(post_signed(&url, now - 60, &prefixed, body).await.0, 202);
+
+    let refused = [
+        (now, sign("wrong key", &now.to_string(), body)),
+        (now, signed(now - 1)),
+        (now - 400, signed(now - 400)),
+        (now + 400, signed(now + 400)),
+        (now, "not hex".to_string()),
+    ];
+    for (time, signature) in refused {
+        let (status, text) = post_signed(&url, time, &signature, body).await;
+        assert_eq!(status, 401, "{time} {signature}: {text}");
+    }
+    let (status, _) = post(
+        &url,
+        "deploys",
+        &[("X-Webhook-Signature", &signed(now))],
+        body,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let frames = replayed(&url).await;
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().all(|f| f["channel"] == "deploys"));
+    assert!(
+        frames
+            .iter()
+            .all(|f| f["message"] == r#"{"deploy":"failed"}"#)
+    );
+}
+
+#[tokio::test]
+async fn bodies_up_to_512_kib_are_kept_whole() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    let auth = format!("Bearer {CI_TOKEN}");
+    let headers = [("Authorization", auth.as_str())];
+    let (status, _) = post(&url, "ci", &headers, &vec![b'a'; MAX_BODY + 1]).await;
+    assert_eq!(status, 413);
+
+    let escaped = vec![1u8; MAX_BODY];
+    let (status, text) = post(&url, "ci", &headers, &escaped).await;
+    assert_eq!(status, 202, "{text}");
+    let invalid = vec![0xffu8; MAX_BODY];
+    let (status, text) = post(&url, "ci", &headers, &invalid).await;
+    assert_eq!(status, 202, "{text}");
+
+    let frames = replayed(&url).await;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["message"], "\u{1}".repeat(MAX_BODY));
+    assert_eq!(frames[1]["message"], "\u{fffd}".repeat(MAX_BODY));
+}
+
+#[tokio::test]
+async fn subscribers_get_unacknowledged_items_until_acknowledged() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    let ids = [
+        post_ci(&url, r#"{"n":1}"#).await,
+        post_ci(&url, "two").await,
+        post_ci(&url, r#"{"n":3}"#).await,
+    ];
+
+    let mut subscriber = Subscriber::connect(&url).await;
+    let frames = subscriber.messages().await;
+    let got_ids: Vec<_> = frames.iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert_eq!(got_ids, ids);
+    let seq = seqs(&frames);
+    assert!(seq.windows(2).all(|w| w[0] < w[1]), "{seq:?}");
+    assert_eq!(frames[1]["message"], "two");
+    assert!(frames[0]["time"].as_i64().unwrap() >= now() - 60);
+
+    subscriber.send("ping").await;
+    assert_eq!(subscriber.next_text(QUIET).await.as_deref(), Some("pong"));
+
+    let live = post_ci(&url, "live").await;
+    let frame = subscriber.next().await.unwrap();
+    assert_eq!(frame["id"], live.as_str());
+    assert_eq!(frame["message"], "live");
+
+    subscriber.ack(seq[1]).await;
+    subscriber.send("not an ack").await;
+    subscriber.send(r#"{"ack":"3"}"#).await;
+    sleep(QUIET).await;
+    subscriber.close().await;
+
+    let frames = replayed(&url).await;
+    let left: Vec<_> = frames.iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert_eq!(left, [ids[2].as_str(), live.as_str()]);
+}
+
+#[tokio::test]
+async fn subscribing_needs_the_token_and_a_websocket() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    match Subscriber::try_connect(&url, "wrong").await {
+        Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 401),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("subscribed with a wrong token"),
+    }
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("{url}/subscribe"))
+        .bearer_auth(SUBSCRIBE_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 426);
+    let response = client.get(format!("{url}/subscribe")).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+}
+
+struct Inbox {
+    socket: PathBuf,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl Inbox {
+    async fn start(dir: &tempfile::TempDir, url: &str) -> Self {
+        let token_file = dir.path().join("subscribe-token");
+        std::fs::write(&token_file, SUBSCRIBE_TOKEN).unwrap();
+        let feed: FeedConfig = toml::from_str(&format!(
+            "name = \"hooks\"\nurl = \"{url}/subscribe\"\ntransport = \"websocket\"\n\
+             title = \"/title\"\ntoken_file = {:?}",
+            token_file.display().to_string()
+        ))
+        .unwrap();
+        let config = Config {
+            socket: Some(dir.path().join("s.sock")),
+            db: Some(dir.path().join("inbox.redb")),
+            feeds: vec![feed],
+            ..Default::default()
+        };
+        let mut server = Server::bind(&config).await.unwrap();
+        server.set_shutdown_grace(Duration::from_millis(300));
+        server.set_feed_timing(FeedTiming {
+            backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(400),
+            ping: Duration::from_millis(200),
+            silence: Duration::from_secs(1),
+        });
+        let socket = server.socket_path().to_path_buf();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.run(async {
+            let _ = stopped.await;
+        }));
+        Self { socket, stop, task }
+    }
+
+    async fn messages(&self) -> Vec<Message> {
+        let mut messages = Client::new(Endpoint::Unix(self.socket.clone()))
+            .list(&ListQuery {
+                source: Some("feed:hooks".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        messages.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+        messages
+    }
+
+    async fn wait_for(&self, count: usize) -> Vec<Message> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let messages = self.messages().await;
+            if messages.len() >= count {
+                return messages;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {count}");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        timeout(Duration::from_secs(5), self.task)
+            .await
+            .expect("the server stops")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// Polls until a fresh subscriber is replayed nothing: the server acknowledged everything.
+async fn until_all_acknowledged(url: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = replayed(url).await;
+        if left.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "still unacknowledged: {left:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_server_websocket_feed_saves_and_acknowledges_webhooks() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    let dir = tempfile::Builder::new().prefix("hcw").tempdir().unwrap();
+    post_ci(
+        &url,
+        r#"{"title":"Deploy failed","n":18446744073709551617}"#,
+    )
+    .await;
+
+    let inbox = Inbox::start(&dir, &url).await;
+    let messages = inbox.wait_for(1).await;
+    assert_eq!(messages[0].title, "Deploy failed");
+    assert_eq!(messages[0].labels, ["ci"]);
+    assert_eq!(
+        messages[0].payload.as_ref().unwrap().get(),
+        r#"{"title":"Deploy failed","n":18446744073709551617}"#
+    );
+
+    let time = now();
+    let signature = sign(DEPLOY_KEY, &time.to_string(), b"plain text");
+    assert_eq!(
+        post_signed(&url, time, &signature, b"plain text").await.0,
+        202
+    );
+    let messages = inbox.wait_for(2).await;
+    assert_eq!(messages[1].title, "plain text");
+    assert_eq!(messages[1].labels, ["deploys"]);
+    inbox.stop().await;
+    until_all_acknowledged(&url).await;
+
+    post_ci(&url, r#"{"title":"While the server was away"}"#).await;
+    let inbox = Inbox::start(&dir, &url).await;
+    let messages = inbox.wait_for(3).await;
+    assert_eq!(messages[2].title, "While the server was away");
+    sleep(QUIET).await;
+    assert_eq!(inbox.messages().await.len(), 3);
+    inbox.stop().await;
+    until_all_acknowledged(&url).await;
+}
