@@ -1,0 +1,444 @@
+//! Delivers queued messages and replies to their `hc`, `bot` and `http` recipients, retrying failures with backoff.
+//!
+//! The queue is the `deliveries` table, so nothing is lost across a restart. Deliveries to one address go one at a
+//! time and in order, so a bot hears of a message before the user's reply to it.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use hc_inbox_proto::{AddressKind, terminal};
+use hmac::{Hmac, Mac};
+use jiff::Timestamp;
+use sha2::Sha256;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use crate::config::{Config, HC_ENV};
+use crate::store::{Delivery, Outcome, Store};
+
+/// Signs an `http` delivery: `sha256=` and the hex HMAC-SHA256 of `timestamp + "." + body`.
+pub const SIGNATURE_HEADER: &str = "x-hc-inbox-signature";
+/// The Unix time in seconds at which the delivery was signed.
+pub const TIMESTAMP_HEADER: &str = "x-hc-inbox-timestamp";
+/// The id of the message the delivery is about.
+pub const MESSAGE_HEADER: &str = "x-hc-inbox-message";
+
+/// Errors are cut to this many characters in the history.
+const MAX_ERROR: usize = 500;
+
+/// How deliveries are retried.
+#[derive(Debug, Clone, Copy)]
+pub struct DeliveryTiming {
+    /// The wait after the first failure, doubled after each further one.
+    pub backoff: Duration,
+    pub max_backoff: Duration,
+    /// Attempts before a delivery is given up.
+    pub attempts: u32,
+    /// How long one attempt may take. `hc send` waits up to a minute for a person's unfinished draft, and
+    /// `hc-bot send` may start the bot.
+    pub timeout: Duration,
+}
+
+impl Default for DeliveryTiming {
+    fn default() -> Self {
+        Self {
+            backoff: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(600),
+            attempts: 10,
+            timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+impl DeliveryTiming {
+    /// The wait after `failures` failed attempts.
+    fn delay(&self, failures: u32) -> Duration {
+        let doublings = failures.saturating_sub(1).min(30);
+        self.backoff
+            .saturating_mul(1 << doublings)
+            .min(self.max_backoff)
+    }
+}
+
+/// What delivers: the programs and the HTTP client.
+pub(crate) struct Deliverer {
+    hc: PathBuf,
+    hc_bot: PathBuf,
+    /// Passed on to hc-bot when the configuration names the hc program.
+    hc_for_bot: Option<OsString>,
+    http: reqwest::Client,
+    secret: Option<String>,
+    timing: DeliveryTiming,
+}
+
+/// Why an attempt failed, and whether trying again could help.
+#[derive(Debug)]
+struct Failure {
+    error: String,
+    permanent: bool,
+}
+
+impl Failure {
+    fn retry(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            permanent: false,
+        }
+    }
+
+    fn permanent(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            permanent: true,
+        }
+    }
+}
+
+impl Deliverer {
+    pub(crate) fn new(config: &Config) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
+            .user_agent(concat!("hc-inbox-server/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("build the deliveries' HTTP client")?;
+        let hc = config.hc_program()?;
+        Ok(Self {
+            hc_for_bot: config.hc.is_some().then(|| hc.clone().into_os_string()),
+            hc,
+            hc_bot: config.hc_bot_program()?,
+            http,
+            secret: config.http_secret()?,
+            timing: DeliveryTiming::default(),
+        })
+    }
+
+    pub(crate) fn set_timing(&mut self, timing: DeliveryTiming) {
+        self.timing = timing;
+    }
+
+    async fn send(&self, delivery: &Delivery) -> Result<(), Failure> {
+        let address = delivery.to.address.as_deref().unwrap_or_default();
+        match delivery.to.kind {
+            AddressKind::Hc => {
+                let text = terminal::inbox_line(&delivery.body);
+                let mut command = Command::new(&self.hc);
+                command.args(["send", "--json", "--", address, &text]);
+                run(command, None).await
+            }
+            AddressKind::Bot => {
+                let mut command = Command::new(&self.hc_bot);
+                command.args(["send", address, "-"]);
+                if let Some(hc) = &self.hc_for_bot {
+                    command.env(HC_ENV, hc);
+                }
+                run(command, Some(&delivery.body)).await
+            }
+            AddressKind::Http => self.post(address, delivery).await,
+            AddressKind::User => Ok(()),
+        }
+    }
+
+    async fn post(&self, url: &str, delivery: &Delivery) -> Result<(), Failure> {
+        let url = reqwest::Url::parse(url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .ok_or_else(|| Failure::permanent(format!("{url:?} is not an http(s) URL")))?;
+        let secret = self.secret.as_deref().ok_or_else(|| {
+            Failure::permanent(
+                "no key to sign http deliveries: set http_secret_file, or the variable named by http_secret_env",
+            )
+        })?;
+        let timestamp = Timestamp::now().as_second().to_string();
+        let response = self
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(TIMESTAMP_HEADER, &timestamp)
+            .header(
+                SIGNATURE_HEADER,
+                signature(secret, &timestamp, &delivery.body),
+            )
+            .header(MESSAGE_HEADER, &delivery.message)
+            .body(delivery.body.clone())
+            .send()
+            .await
+            .map_err(|err| Failure::retry(format!("POST: {err}")))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let error = format!("POST answered {status}");
+        if status.is_client_error() && !matches!(status.as_u16(), 408 | 425 | 429) {
+            Err(Failure::permanent(error))
+        } else {
+            Err(Failure::retry(error))
+        }
+    }
+}
+
+/// `sha256=` and the hex HMAC-SHA256, keyed by `secret`, of `timestamp + "." + body`.
+pub fn signature(secret: &str, timestamp: &str, body: &str) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes a key of any length");
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(body.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(7 + digest.len() * 2);
+    hex.push_str("sha256=");
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Runs a delivery program, writing `stdin` to it; it fails with what the program printed.
+async fn run(mut command: Command, stdin: Option<&str>) -> Result<(), Failure> {
+    let program = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|err| Failure::retry(format!("cannot run {program}: {err}")))?;
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        pipe.write_all(text.as_bytes())
+            .await
+            .map_err(|err| Failure::retry(format!("{program}: writing the message: {err}")))?;
+    }
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|err| Failure::retry(format!("{program}: {err}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = error_message(stderr.trim())
+        .unwrap_or_else(|| format!("{program} failed: {}", output.status));
+    Err(Failure::retry(detail))
+}
+
+/// The message of hc's JSON error (`{"error": {"message": …}}`), else the text as it is.
+fn error_message(stderr: &str) -> Option<String> {
+    if stderr.is_empty() {
+        return None;
+    }
+    let message = serde_json::from_str::<serde_json::Value>(stderr)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .and_then(|message| message.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| stderr.to_owned());
+    Some(truncate(message))
+}
+
+fn truncate(mut text: String) -> String {
+    if let Some((cut, _)) = text.char_indices().nth(MAX_ERROR) {
+        text.truncate(cut);
+        text.push('…');
+    }
+    text
+}
+
+/// Delivers until `stopped` turns true. It reads the queue again after every commit, so new deliveries start at once;
+/// an attempt in progress when the server stops ends without a record and is retried after the next start.
+pub(crate) async fn run_queue(
+    deliverer: Arc<Deliverer>,
+    store: Arc<Store>,
+    mut stopped: watch::Receiver<bool>,
+) {
+    let mut committed = store.subscribe();
+    let mut busy: HashSet<String> = HashSet::new();
+    let mut attempts: JoinSet<String> = JoinSet::new();
+    loop {
+        committed.borrow_and_update();
+        let queue = {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || store.deliveries()).await
+        };
+        let queue = match queue {
+            Ok(Ok(queue)) => queue,
+            Ok(Err(err)) => {
+                tracing::error!("read the delivery queue: {err}");
+                Vec::new()
+            }
+            Err(err) => {
+                tracing::error!("delivery queue task failed: {err}");
+                Vec::new()
+            }
+        };
+        let now = Timestamp::now();
+        let mut next_due: Option<Timestamp> = None;
+        for delivery in heads(queue) {
+            let target = delivery.to.to_string();
+            if busy.contains(&target) {
+                continue;
+            }
+            if delivery.due > now {
+                next_due = Some(next_due.map_or(delivery.due, |next| next.min(delivery.due)));
+                continue;
+            }
+            busy.insert(target.clone());
+            attempts.spawn(attempt(
+                deliverer.clone(),
+                store.clone(),
+                delivery,
+                target,
+                stopped.clone(),
+            ));
+        }
+        let wait = next_due.map(|due| {
+            let left = due.duration_since(now);
+            Duration::try_from(left).unwrap_or_default()
+        });
+        tokio::select! {
+            Some(done) = attempts.join_next(), if !attempts.is_empty() => {
+                if let Ok(target) = done {
+                    busy.remove(&target);
+                }
+            }
+            changed = committed.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            _ = sleep(wait) => {}
+            _ = stopped.wait_for(|stop| *stop) => break,
+        }
+    }
+    while attempts.join_next().await.is_some() {}
+}
+
+async fn sleep(wait: Option<Duration>) {
+    match wait {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The oldest delivery of each address.
+fn heads(queue: Vec<Delivery>) -> Vec<Delivery> {
+    let mut seen = HashSet::new();
+    queue
+        .into_iter()
+        .filter(|delivery| seen.insert(delivery.to.to_string()))
+        .collect()
+}
+
+async fn attempt(
+    deliverer: Arc<Deliverer>,
+    store: Arc<Store>,
+    delivery: Delivery,
+    target: String,
+    mut stopped: watch::Receiver<bool>,
+) -> String {
+    let timing = deliverer.timing;
+    let result = tokio::select! {
+        result = tokio::time::timeout(timing.timeout, deliverer.send(&delivery)) => result,
+        _ = stopped.wait_for(|stop| *stop) => return target,
+    };
+    let outcome = match result {
+        Ok(Ok(())) => {
+            tracing::info!(message = delivery.message, to = target, "delivered");
+            Outcome::Delivered
+        }
+        Ok(Err(failure)) => failed(&delivery, &target, failure, &timing),
+        Err(_) => failed(
+            &delivery,
+            &target,
+            Failure::retry(format!("no answer in {:?}", timing.timeout)),
+            &timing,
+        ),
+    };
+    let seq = delivery.seq;
+    let recorded = tokio::task::spawn_blocking(move || store.record_attempt(seq, outcome)).await;
+    match recorded {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::error!("record a delivery: {err}"),
+        Err(err) => tracing::error!("delivery record task failed: {err}"),
+    }
+    target
+}
+
+fn failed(delivery: &Delivery, target: &str, failure: Failure, timing: &DeliveryTiming) -> Outcome {
+    let attempt = delivery.attempt + 1;
+    let retry_at = (!failure.permanent && attempt < timing.attempts).then(|| {
+        Timestamp::now()
+            .checked_add(timing.delay(attempt))
+            .unwrap_or(Timestamp::MAX)
+    });
+    match retry_at {
+        Some(at) => tracing::warn!(
+            message = delivery.message,
+            to = target,
+            attempt,
+            "{}; retrying at {at}",
+            failure.error
+        ),
+        None => tracing::warn!(
+            message = delivery.message,
+            to = target,
+            attempt,
+            "{}; giving up",
+            failure.error
+        ),
+    }
+    Outcome::Failed {
+        error: failure.error,
+        retry_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_up_to_the_cap() {
+        let timing = DeliveryTiming::default();
+        let delays: Vec<u64> = (1..=9).map(|n| timing.delay(n).as_secs()).collect();
+        assert_eq!(delays, [5, 10, 20, 40, 80, 160, 320, 600, 600]);
+        assert_eq!(timing.delay(200).as_secs(), 600);
+    }
+
+    #[test]
+    fn signature_is_the_hmac_of_timestamp_dot_body() {
+        assert_eq!(
+            signature("Jefe", "1700000000", r#"{"a":1}"#),
+            "sha256=fa5f6481efc59da48b19c9dc10196c9953e5651f8304b3a318b6b87d70272e0a"
+        );
+    }
+
+    #[test]
+    fn hc_errors_are_read_from_json() {
+        assert_eq!(
+            error_message(r#"{"error":{"kind":"not_found","message":"no terminal t9"}}"#),
+            Some("no terminal t9".into())
+        );
+        assert_eq!(error_message("plain"), Some("plain".into()));
+        assert_eq!(error_message(""), None);
+        assert_eq!(truncate("é".repeat(600)).chars().count(), MAX_ERROR + 1);
+    }
+}
