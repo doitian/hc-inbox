@@ -9,8 +9,10 @@
   (a Cloudflare Worker built to Wasm) is excluded from the workspace so `cargo test` stays
   native.
 - Before pushing, run `mise run check`, or by hand: `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings` and `cargo test`. Add tests for what a change
-  adds.
+  `cargo clippy --all-targets -- -D warnings` and `cargo test`, in the workspace and with
+  `--manifest-path crates/hc-inbox-webhook/Cargo.toml`. A change to the worker also needs
+  `mise run webhook:check` (wasm32 clippy) and `mise run webhook:e2e` (its tests under
+  `wrangler dev`, which needs Node). Add tests for what a change adds.
 - No comments that only restate what the code or its name already says.
 
 ## Commit messages
