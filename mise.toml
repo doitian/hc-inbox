@@ -38,12 +38,12 @@ run = "scripts/e2e.sh"
 [tasks."webhook:dev"]
 description = "Run the worker locally with wrangler dev"
 dir = "crates/hc-inbox-webhook"
-run = "npx --yes wrangler@4 dev"
+run = "npx --yes wrangler@4.176.0 dev"
 
 [tasks."webhook:deploy"]
 description = "Deploy the worker to Cloudflare"
 dir = "crates/hc-inbox-webhook"
-run = "npx --yes wrangler@4 deploy"
+run = "npx --yes wrangler@4.176.0 deploy"
 
 [tasks.server]
 description = "Run the server in the foreground with the default config"
