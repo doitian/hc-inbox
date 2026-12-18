@@ -64,6 +64,11 @@ pub struct Terminal {
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
+    pub created_ms: Option<u64>,
+    /// Whether the program ever reported a status; an agent does once it is up.
+    #[serde(default)]
+    pub reported: Option<bool>,
+    #[serde(default)]
     pub status: Option<serde_json::Value>,
     #[serde(default)]
     pub foreground: Option<Foreground>,
@@ -99,6 +104,16 @@ pub struct Launch<'a> {
 }
 
 impl Terminal {
+    /// Seconds left of `boot_secs` after the start of a program that hasn't reported a status yet: an agent that is
+    /// still starting can drop what is typed into it.
+    pub fn booting(&self, boot_secs: u64, now_ms: u64) -> Option<u64> {
+        if self.reported != Some(false) {
+            return None;
+        }
+        let age_secs = now_ms.saturating_sub(self.created_ms?) / 1000;
+        boot_secs.checked_sub(age_secs).filter(|left| *left > 0)
+    }
+
     /// Only a shell is left: the bot's program ended and the terminal was revived as a shell.
     pub fn is_bare_shell(&self) -> bool {
         let (Some(foreground), None) = (&self.foreground, &self.status) else {
@@ -171,6 +186,11 @@ impl Hc {
         self.run(&["send", "--json", "--", address, text]).map(drop)
     }
 
+    /// Until the program stops working or `seconds` pass. Best effort: the caller sends either way.
+    pub fn wait(&self, address: &str, seconds: u64) {
+        let _ = self.run(&["wait", "--json", "--timeout", &seconds.to_string(), address]);
+    }
+
     pub fn kill(&self, address: &str) -> Result<()> {
         self.run(&["kill", "--json", address]).map(drop)
     }
@@ -228,6 +248,16 @@ mod tests {
 
     fn terminal(json: &str) -> Terminal {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn only_a_young_silent_program_is_booting() {
+        let silent = terminal(r#"{"created_ms":100000,"reported":false}"#);
+        assert_eq!(silent.booting(60, 110_500), Some(50));
+        assert_eq!(silent.booting(60, 160_000), None);
+        let reported = terminal(r#"{"created_ms":100000,"reported":true}"#);
+        assert_eq!(reported.booting(60, 101_000), None);
+        assert_eq!(terminal("{}").booting(60, 101_000), None);
     }
 
     #[test]

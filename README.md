@@ -84,7 +84,8 @@ Without `--soul` or `--from-template`, `new` writes a starting `SOUL.md` to edit
 `hc-bot=<name>`, which is how `send` finds it. When no terminal has it, `send` starts the bot with `hc run`, passing
 `SOUL.md` and the message as its first prompt; otherwise it types the message with `hc send`. Every message is typed
 as one line of JSON: JSON input stays JSON, other text becomes a JSON string, and `<`, DEL and C1 controls are escaped
-too, so a message can't send control sequences or forge an hc tag. Commands take `--json`. Set `HC_INBOX_HC` to the
+too, so a message can't send control sequences or forge an hc tag. `env` is passed as `env NAME=VALUE` before the command, where
+`ps` shows it: keep secrets out of it, and let the command read them from a file instead. Commands take `--json`. Set `HC_INBOX_HC` to the
 path of `hc` when it isn't on `PATH`.
 
 [`crates/hc-bot/examples/triage/SOUL.md`](crates/hc-bot/examples/triage/SOUL.md) is an example triage bot.

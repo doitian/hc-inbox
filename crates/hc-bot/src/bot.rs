@@ -47,9 +47,15 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The name goes before the command as `env NAME=VALUE`, so it must not look like an option of `env`.
 pub fn validate_env(key: &str) -> Result<()> {
-    if key.is_empty() || key.contains('=') || key.contains('\0') {
-        bail!("invalid environment variable name {key:?}");
+    let mut chars = key.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid {
+        bail!("invalid environment variable name {key:?}: use letters, digits and _");
     }
     Ok(())
 }
@@ -230,6 +236,16 @@ mod tests {
             "command = [\"claude\", \"--permission-mode\", \"auto\"]\n"
         );
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn env_names_cannot_pass_for_env_options() {
+        for key in ["PATH", "_X", "a1"] {
+            validate_env(key).unwrap();
+        }
+        for key in ["", "-i", "1A", "A=B", "A B"] {
+            assert!(validate_env(key).is_err(), "{key:?} should be refused");
+        }
     }
 
     #[test]

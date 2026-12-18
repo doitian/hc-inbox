@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 
@@ -302,6 +303,32 @@ fn send_types_into_a_live_bot() {
     assert_eq!(calls.len(), 3, "{calls:?}");
     assert_eq!(calls[1], strings(&["get", "--json", "t5"]));
     assert_eq!(calls[2], strings(&["send", "--json", "--", "t5", "-5"]));
+}
+
+#[test]
+fn send_waits_for_a_bot_that_is_still_starting() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    env.fixture(
+        "get.json",
+        &format!(
+            r#"{{"pid":4,"created_ms":{},"reported":false,"status":null}}"#,
+            now_ms - 5000
+        ),
+    );
+    env.ok(&["send", "triage", "hi"]);
+    let calls = env.calls();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls[2][..3], strings(&["wait", "--json", "--timeout"]));
+    assert_eq!(calls[2].last().unwrap(), "t5");
+    let left: u64 = calls[2][3].parse().unwrap();
+    assert!((50..=55).contains(&left), "{left}");
+    assert_eq!(calls[3][0], "send");
 }
 
 #[test]

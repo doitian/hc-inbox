@@ -5,13 +5,17 @@ mod template;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use crate::bot::{Bot, Config};
-use crate::hc::{Hc, Launch, Listed};
+use crate::hc::{Hc, Launch, Listed, Terminal};
+
+/// How long after its start a bot that hasn't reported a status may still be starting up.
+const BOOT_SECS: u64 = 60;
 
 #[derive(Parser)]
 #[command(
@@ -290,8 +294,11 @@ fn describe(terminal: &Listed) -> String {
 fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     let config = bot.config()?;
     let _lock = bot.lock()?;
-    if let Some(address) = running(hc, bot)? {
+    if let Some((address, terminal)) = running(hc, bot)? {
         if let Some(typed) = typed {
+            if let Some(left) = terminal.booting(BOOT_SECS, now_ms()) {
+                hc.wait(&address, left);
+            }
             hc.send(&address, typed)?;
         }
         return Ok((address, false));
@@ -334,15 +341,22 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
 }
 
 /// A terminal left with only a shell loses the label, so the bot starts afresh.
-fn running(hc: &Hc, bot: &Bot) -> Result<Option<String>> {
-    for terminal in hc.find(&bot.name)? {
-        if hc.get(&terminal.address)?.is_bare_shell() {
-            hc.unlabel(&terminal.address)?;
+fn running(hc: &Hc, bot: &Bot) -> Result<Option<(String, Terminal)>> {
+    for listed in hc.find(&bot.name)? {
+        let terminal = hc.get(&listed.address)?;
+        if terminal.is_bare_shell() {
+            hc.unlabel(&listed.address)?;
             continue;
         }
-        return Ok(Some(terminal.address));
+        return Ok(Some((listed.address, terminal)));
     }
     Ok(None)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 fn stop(hc: &Hc, bot: &Bot) -> Result<Vec<String>> {
