@@ -162,7 +162,7 @@ one of them:
 | `kind`  | Fields                                                     | The TUI runs                                              |
 | ------- | ---------------------------------------------------------- | --------------------------------------------------------- |
 | `file`  | `path` (a file or folder)                                  | `plannotator-tui hc open <path> --gate --result-file <tmp>` |
-| `diff`  | `repo`, and one of `base`, `commit`, `pr`, `staged`, `unstaged` | `plannotator-tui hc review <scope> --gate`, in `repo`  |
+| `diff`  | `repo`, and one of `base`, `commit`, `pr`, `staged`, `unstaged`, `uncommitted` | `plannotator-tui hc review <scope> --gate`, in `repo`; no scope for `uncommitted` |
 | `last`  | `terminal`, optional `session` (a transcript)              | `plannotator-tui hc last --terminal <t> [--session …]`    |
 
 Every kind takes an optional `terminal`: the agent waiting on the review, usually the sender. The TUI passes it as
@@ -172,8 +172,9 @@ answer: approved → done with the annotations as a note; changes requested → 
 annotations, and the message stays pending until they publish a new version.
 
 An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md`,
-`--review-diff [--base main | --commit SHA | --pr N]` or `--review-last`. The last two fill in `repo` and `terminal`
-from the agent's own folder and `$HC_TERMINAL_ID`. A long body with no request opens as a `file` review of the body.
+`--review-diff [--base main | --commit SHA | --pr N | --staged | --unstaged]` or `--review-last`. The last two fill in
+`repo` and `terminal` from the agent's own folder and `$HC_TERMINAL_ID`. A bare `--review-diff` asks for the
+`uncommitted` scope, what plannotator-tui reviews when given none. A long body with no request opens as a `file` review of the body.
 
 Still to confirm in step 7: what `hc review --gate` and `hc last` return to the program that started them (the usage
 text shows `--result-file` only for `open`). If they return nothing, the TUI marks the message done when
@@ -245,7 +246,8 @@ label, its own working folder and environment, and lifecycle commands. `hc-bot n
 
 ```
 hc-inbox-cli publish --title T [--body - | --file F] [--to bot:triage] [--question "…" --choice A --choice B]
-                     [--review-file F | --review-diff [--base B | --commit C | --pr N] | --review-last]
+                     [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]
+                      | --review-last]
 hc-inbox-cli list [--status pending] [--json]       hc-inbox-cli show <id> [--json]
 hc-inbox-cli update <id> --status pending --add-recipient bot:me --add-question …
 hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done]
