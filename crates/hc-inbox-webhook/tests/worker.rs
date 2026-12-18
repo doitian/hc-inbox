@@ -355,10 +355,21 @@ async fn utf8_bodies_up_to_512_kib_are_kept_whole() {
     let multibyte = "é✓🦀".repeat(1000);
     let (status, text) = post(&url, "ci", &headers, multibyte.as_bytes()).await;
     assert_eq!(status, 202, "{text}");
+    let bom = "\u{feff}{\"a\":1}";
+    let (status, text) = post(&url, "ci", &headers, bom.as_bytes()).await;
+    assert_eq!(status, 202, "{text}");
+    let time = now();
+    let signature = sign(DEPLOY_KEY, &time.to_string(), bom.as_bytes());
+    assert_eq!(
+        post_signed(&url, time, &signature, bom.as_bytes()).await.0,
+        202
+    );
 
-    let frames = replayed(&url, 2).await;
+    let frames = replayed(&url, 4).await;
     assert_eq!(frames[0]["message"], "\u{1}".repeat(MAX_BODY));
     assert_eq!(frames[1]["message"], multibyte.as_str());
+    assert_eq!(frames[2]["message"], bom);
+    assert_eq!(frames[3]["message"], bom);
 }
 
 #[tokio::test]

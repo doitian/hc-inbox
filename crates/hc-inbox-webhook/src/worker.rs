@@ -203,7 +203,10 @@ impl DurableObject for Inbox {
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         let path = req.path();
         if let Some(channel) = path.strip_prefix("/push/") {
-            let body = req.text().await?;
+            // `text()` would drop a leading byte order mark; the body is kept exactly.
+            let Ok(body) = String::from_utf8(req.bytes().await?) else {
+                return Response::error("the body must be UTF-8 text", 415);
+            };
             let id = self.push(channel, body).await?;
             return Ok(Response::from_json(&serde_json::json!({ "id": id }))?.with_status(202));
         }
