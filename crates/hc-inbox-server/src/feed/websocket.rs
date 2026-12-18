@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, bail};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -32,10 +33,11 @@ enum Frame {
     Open,
     Message {
         seq: u64,
-        id: String,
+        #[serde(default)]
+        id: Option<String>,
         #[serde(default)]
         channel: Option<String>,
-        message: String,
+        message: Value,
     },
     #[serde(other)]
     Other,
@@ -113,8 +115,18 @@ impl Connection {
             if text == "pong" {
                 continue;
             }
-            let frame: Frame = serde_json::from_str(&text)
-                .with_context(|| format!("unexpected frame {:?}", truncate(&text)))?;
+            let frame = match serde_json::from_str::<Frame>(&text) {
+                Ok(frame) => frame,
+                Err(err) => match seq_of(&text) {
+                    // Undecodable for good: acknowledging it keeps it from blocking the rest.
+                    Some(seq) => {
+                        tracing::warn!("skipped frame {}: {err}", truncate(&text));
+                        self.ack(seq).await?;
+                        continue;
+                    }
+                    None => bail!("unexpected frame {:?}: {err}", truncate(&text)),
+                },
+            };
             match frame {
                 Frame::Open => tracing::debug!("the webhook feed is open"),
                 Frame::Message {
@@ -123,9 +135,13 @@ impl Connection {
                     channel,
                     message,
                 } => {
+                    let text = match message {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    };
                     return Ok(Some(Item {
-                        text: message,
-                        id: Some(id),
+                        text,
+                        id: id.filter(|id| !id.is_empty()),
                         checkpoint: Some(seq.to_string()),
                         labels: channel.into_iter().filter(|c| !c.is_empty()).collect(),
                         ack: Some(seq),
@@ -141,6 +157,11 @@ impl Connection {
         self.socket.send(Message::text(ack)).await?;
         Ok(())
     }
+}
+
+fn seq_of(text: &str) -> Option<u64> {
+    let frame: Value = serde_json::from_str(text).ok()?;
+    (frame["event"] == "message").then(|| frame["seq"].as_u64())?
 }
 
 /// A failed handshake's HTTP answer says why, where the error alone doesn't.

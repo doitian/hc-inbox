@@ -16,15 +16,18 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::config::{FeedConfig, Split, Transport};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 
 /// Lines and SSE events longer than this are refused.
 const MAX_ITEM: usize = 1 << 20;
 
+/// How long connecting may take, up to the response headers or the websocket upgrade.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How feeds reconnect and notice a dead websocket.
 #[derive(Debug, Clone, Copy)]
 pub struct FeedTiming {
-    /// The first reconnect delay, doubled after each connection that delivered nothing.
+    /// The first reconnect delay, doubled after each connection that saved no new message.
     pub backoff: Duration,
     pub max_backoff: Duration,
     /// How often an idle websocket is pinged.
@@ -256,9 +259,13 @@ async fn session(
         let name = feed.name.clone();
         move |store| store.feed_checkpoint(&name)
     })
-    .await?;
+    .await??;
+    let open = tokio::time::timeout(
+        OPEN_TIMEOUT,
+        Connection::open(feed, net, checkpoint, timing),
+    );
     let mut connection = tokio::select! {
-        connection = Connection::open(feed, net, checkpoint, timing) => connection?,
+        connection = open => connection.map_err(|_| anyhow::anyhow!("no answer in {OPEN_TIMEOUT:?}"))??,
         _ = stopped.wait_for(|stop| *stop) => return Ok(Ended::Stopped),
     };
     tracing::info!(feed = feed.name, url = %feed.url, "connected");
@@ -281,20 +288,30 @@ async fn session(
         })
         .await?;
         match saved {
-            Some(message) => tracing::debug!(feed = feed.name, id = message.id, "saved"),
-            None => tracing::debug!(feed = feed.name, "dropped a replay"),
+            Ok(Some(message)) => {
+                tracing::debug!(feed = feed.name, id = message.id, "saved");
+                *delivered = true;
+            }
+            Ok(None) => tracing::debug!(feed = feed.name, "dropped a replay"),
+            // Refused for good: acknowledging it keeps it from blocking the items behind it.
+            Err(StoreError::Invalid(reason)) => {
+                tracing::warn!(feed = feed.name, "skipped an item: {reason}");
+            }
+            Err(err) => return Err(err.into()),
         }
-        *delivered = true;
-        connection.saved(&item).await?;
+        tokio::select! {
+            saved = connection.saved(&item) => saved?,
+            _ = stopped.wait_for(|stop| *stop) => return Ok(Ended::Stopped),
+        }
     }
 }
 
 async fn blocking<T: Send + 'static>(
     store: &Arc<Store>,
     call: impl FnOnce(&Store) -> crate::store::Result<T> + Send + 'static,
-) -> Result<T> {
+) -> Result<crate::store::Result<T>> {
     let store = store.clone();
-    Ok(tokio::task::spawn_blocking(move || call(&store)).await??)
+    Ok(tokio::task::spawn_blocking(move || call(&store)).await?)
 }
 
 #[derive(Debug)]

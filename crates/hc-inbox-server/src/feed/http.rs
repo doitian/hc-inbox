@@ -18,6 +18,8 @@ pub(super) struct Connection {
     body: BoxStream<'static, reqwest::Result<Bytes>>,
     framing: Framing,
     ready: VecDeque<Item>,
+    /// The body ended; a last line without a newline has been taken.
+    ended: bool,
 }
 
 enum Framing {
@@ -43,7 +45,10 @@ impl Connection {
             Kind::Sse => {
                 request = request.header(ACCEPT, "text/event-stream");
                 if let Some(id) = checkpoint.filter(|id| !id.is_empty()) {
-                    request = request.header("Last-Event-ID", HeaderValue::from_str(&id)?);
+                    match HeaderValue::from_bytes(id.as_bytes()) {
+                        Ok(id) => request = request.header("Last-Event-ID", id),
+                        Err(_) => tracing::warn!(id, "the last event ID can't be sent"),
+                    }
                 }
                 Framing::Sse(SseParser::default())
             }
@@ -81,6 +86,7 @@ impl Connection {
             body: response.bytes_stream().boxed(),
             framing,
             ready: VecDeque::new(),
+            ended: false,
         })
     }
 
@@ -89,10 +95,16 @@ impl Connection {
             if let Some(item) = self.ready.pop_front() {
                 return Ok(Some(item));
             }
-            let Some(chunk) = self.body.next().await else {
-                return Ok(None);
-            };
-            self.framing.push(&chunk?, &mut self.ready)?;
+            match self.body.next().await {
+                Some(chunk) => self.framing.push(&chunk?, &mut self.ready)?,
+                None if self.ended => return Ok(None),
+                None => {
+                    self.ended = true;
+                    if matches!(self.framing, Framing::Ndjson { .. } | Framing::Lines(_)) {
+                        self.framing.push(b"\n", &mut self.ready)?;
+                    }
+                }
+            }
         }
     }
 }

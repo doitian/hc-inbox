@@ -157,6 +157,10 @@ impl Worker {
         }));
     }
 
+    fn push_frame(&self, frame: Value) {
+        self.unacked.lock().unwrap().push(frame);
+    }
+
     fn unacked(&self) -> usize {
         self.unacked.lock().unwrap().len()
     }
@@ -257,6 +261,20 @@ async fn websocket_feed_acknowledges_saved_items_and_drops_replays() {
     assert_eq!(
         inbox.titles("hooks").await,
         ["Deploy failed", "plain text body", "Next"]
+    );
+
+    worker.push_frame(json!({ "event": "message", "seq": 5, "id": "d", "message": 7 }));
+    worker.push_frame(json!({ "event": "message", "seq": 6, "id": "e" }));
+    worker.push(7, "", "no id, first");
+    worker.push(8, "", "no id, second");
+    worker.kick.notify_one();
+    until("the odd frames acknowledged", || async {
+        worker.unacked() == 0
+    })
+    .await;
+    assert_eq!(
+        inbox.titles("hooks").await[3..],
+        ["7", "no id, first", "no id, second"]
     );
 
     until("a ping", || async {
@@ -418,7 +436,7 @@ async fn raw_feed_takes_each_line_or_each_chunk() {
             "/lines",
             get(|State(requests): State<Arc<AtomicUsize>>| async move {
                 match requests.fetch_add(1, Ordering::SeqCst) {
-                    0 => "line one\r\n\nline two\n",
+                    0 => "line one\r\n\nline two",
                     _ => "",
                 }
             }),

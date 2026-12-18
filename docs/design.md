@@ -193,8 +193,9 @@ The server subscribes to feeds listed in its config. Each feed has a name, a URL
 | `raw`       | each chunk, or each line, is a message | none                                          |
 
 Each item becomes a message with `source = feed:<name>`, the item in `payload`, and title and body taken from
-configurable JSON pointers (default: the whole item, pretty-printed). Reconnects back off exponentially up to a
-minute; the server saves each item before it advances the checkpoint, and drops replays by the feed's item id.
+configurable JSON pointers (default: the body is the whole item, pretty-printed, and the title its first line).
+Reconnects back off exponentially up to a minute; the server saves each item before it advances the checkpoint, and
+drops replays by the feed's item id.
 
 The keys of a `[[feed]]` table:
 
@@ -212,8 +213,10 @@ The item id comes from the transport where it has one: the webhook frame's `id`,
 event without one is not deduplicated, since the last event ID carries over to it). The checkpoint is the webhook's
 `seq` (the worker itself keeps what is unacknowledged), the SSE last event ID, or the NDJSON cursor; raw feeds have
 none. A payload that isn't JSON (a text frame, a raw line, a non-JSON webhook body) is kept as a JSON string. A
-webhook frame's `channel` becomes a label. Items over 1 MiB are refused. Websocket feeds are pinged every 30 seconds
-(text `ping` with `ack`, a ping frame without) and reconnected after 75 seconds of silence.
+webhook frame's `channel` becomes a label. Items over 1 MiB are refused. A webhook frame that can't be decoded, or an
+item the store refuses, is logged and still acknowledged, so it can't block the items behind it. Connecting times out
+after 30 seconds. Websocket feeds are pinged every 30 seconds (text `ping` with `ack`, a ping frame without) and
+reconnected after 75 seconds of silence.
 
 ## hc-inbox-webhook and its protocol
 
