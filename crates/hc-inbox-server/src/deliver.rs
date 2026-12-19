@@ -96,8 +96,8 @@ pub(crate) struct Deliverer {
 
 /// Why an attempt failed, and whether trying again could help.
 #[derive(Debug)]
-struct Failure {
-    error: String,
+pub(crate) struct Failure {
+    pub(crate) error: String,
     permanent: bool,
 }
 
@@ -135,6 +135,10 @@ impl Deliverer {
             secret: config.http_secret()?,
             timing: DeliveryTiming::default(),
         })
+    }
+
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub(crate) fn set_timing(&mut self, timing: DeliveryTiming) {
@@ -230,7 +234,10 @@ pub fn signature(secret: &str, timestamp: &str, body: &str) -> String {
 
 /// Runs a delivery program, writing `stdin` to it. It fails with what the program printed, and succeeds with what the
 /// program printed on stderr anyway.
-async fn run(mut command: Command, stdin: Option<&str>) -> Result<Option<String>, Failure> {
+pub(crate) async fn run(
+    mut command: Command,
+    stdin: Option<&str>,
+) -> Result<Option<String>, Failure> {
     let program = command
         .as_std()
         .get_program()
@@ -252,15 +259,21 @@ async fn run(mut command: Command, stdin: Option<&str>) -> Result<Option<String>
             _ => Failure::retry(error),
         }
     })?;
-    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(text.as_bytes())
-            .await
-            .map_err(|err| Failure::retry(format!("{program}: writing the message: {err}")))?;
-    }
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|err| Failure::retry(format!("{program}: {err}")))?;
+    let pipe = child.stdin.take();
+    let write = async move {
+        let (Some(text), Some(mut pipe)) = (stdin, pipe) else {
+            return Ok(());
+        };
+        match pipe.write_all(text.as_bytes()).await {
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            written => written,
+        }
+    };
+    // The input is written while the output is read, so a program that writes before it reads doesn't block, and one
+    // that closes its stdin without reading it is judged by its exit status.
+    let (written, output) = tokio::join!(write, child.wait_with_output());
+    let output = output.map_err(|err| Failure::retry(format!("{program}: {err}")))?;
+    written.map_err(|err| Failure::retry(format!("{program}: writing the message: {err}")))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
         let warning = stderr.trim();
@@ -667,6 +680,23 @@ mod tests {
         let mut fails = Command::new("/bin/sh");
         fails.args(["-c", "echo nope >&2; exit 1"]);
         assert_eq!(run(fails, None).await.unwrap_err().error, "nope");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ignores_or_answers_before_reading_its_input_is_judged_by_its_exit() {
+        let large = "x".repeat(1024 * 1024);
+        let mut closes = Command::new("/bin/sh");
+        closes.args(["-c", "exec 0<&-; sleep 0.1; echo done"]);
+        assert_eq!(run(closes, Some(&large)).await.unwrap(), None);
+        let mut chatty = Command::new("/bin/sh");
+        chatty.args(["-c", "head -c 300000 /dev/zero >&2; cat >/dev/null"]);
+        assert!(run(chatty, Some(&large)).await.unwrap().is_some());
+        let mut closes_and_fails = Command::new("/bin/sh");
+        closes_and_fails.args(["-c", "exec 0<&-; echo nope >&2; exit 1"]);
+        assert_eq!(
+            run(closes_and_fails, Some(&large)).await.unwrap_err().error,
+            "nope"
+        );
     }
 
     #[tokio::test]
