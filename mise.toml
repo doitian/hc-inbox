@@ -1,5 +1,6 @@
 [tools]
 git-cliff = "2.14.2"
+wrangler = "4.176.0"
 
 [tasks.default]
 run = "cargo build"
@@ -43,17 +44,17 @@ run = "cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings"
 [tasks."webhook:e2e"]
 description = "Run the worker under wrangler dev and test it, with the server's websocket feed"
 dir = "crates/hc-inbox-webhook"
-run = "scripts/e2e.sh"
+run = "WRANGLER=wrangler scripts/e2e.sh"
 
 [tasks."webhook:dev"]
 description = "Run the worker locally with wrangler dev"
 dir = "crates/hc-inbox-webhook"
-run = "npx --yes wrangler@4.176.0 dev"
+run = "wrangler dev"
 
 [tasks."webhook:deploy"]
 description = "Deploy the worker to Cloudflare"
 dir = "crates/hc-inbox-webhook"
-run = "npx --yes wrangler@4.176.0 deploy"
+run = "wrangler deploy"
 
 [tasks.server]
 description = "Run the server in the foreground with the default config"
