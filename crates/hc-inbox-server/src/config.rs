@@ -10,6 +10,8 @@ pub use crate::forward::{ForwardConfig, MatchConfig};
 
 /// The variable that names the hc program, which hc-bot reads too.
 pub const HC_ENV: &str = "HC_INBOX_HC";
+/// A path to `herdr-app`, which hc-bot uses to name the Herdr tabs of bots.
+pub const HERDR_APP_ENV: &str = "HC_INBOX_HERDR_APP";
 
 /// `~/.config/hc-inbox/server.toml`. Every field is optional.
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -1,5 +1,6 @@
 mod bot;
 mod hc;
+mod herdr;
 mod template;
 
 use std::collections::BTreeMap;
@@ -13,6 +14,7 @@ use serde_json::json;
 
 use crate::bot::{Bot, Config};
 use crate::hc::{Hc, Launch, Listed, Terminal};
+use crate::herdr::HerdrApp;
 
 /// How long after its start a bot that hasn't reported a status may still be starting up.
 const BOOT_SECS: u64 = 60;
@@ -25,8 +27,9 @@ const BLOCKED_CHECK_SECS: u64 = 10;
     about = "Create hc-inbox bots and send them messages, starting them in herdr-core (hc)",
     after_help = "Bots live in ~/.config/hc-inbox/bots/<name>/: SOUL.md, sent as the bot's first prompt, and bot.toml.\n\
                   A folder there that lacks either file is not a bot.\n\
-                  A bot runs in an hc terminal labeled hc-bot=<name>, shown in Herdr's hc-bots space.\n\
-                  Set HC_INBOX_HC when hc is not on PATH."
+                  A bot runs in an hc terminal labeled hc-bot=<name>, shown in Herdr's hc-bots space in a tab named after\n\
+                  its folder. Set HC_INBOX_HC when hc is not on PATH, and HC_INBOX_HERDR_APP when herdr-app is neither\n\
+                  on PATH nor next to hc."
 )]
 struct Args {
     /// Print JSON.
@@ -327,7 +330,11 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
             }
             // A send leaves a running bot where it is. A start shows one that isn't in Herdr, such as a bot started
             // before hc-bot showed bots there.
-            None if !terminal.in_herdr() => hc.show(&address, &hc::tab_id(&bot.name, now_ms()))?,
+            None if !terminal.in_herdr() => {
+                let tab = hc::tab_id(&bot.name, now_ms());
+                hc.show(&address, &tab)?;
+                HerdrApp::from_env().name_tab(&tab, &tab_name(bot));
+            }
             None => {}
         }
         return Ok((address, false));
@@ -350,14 +357,23 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     if !prompt.is_empty() {
         argv.push(prompt);
     }
+    let tab = hc::tab_id(&bot.name, now_ms());
     let started = hc.start(&Launch {
         bot: &bot.name,
         cwd: &cwd,
         argv,
-        tab: hc::tab_id(&bot.name, now_ms()),
+        tab: tab.clone(),
     })?;
     warn_if_blocked(hc, bot, &started.address);
+    HerdrApp::from_env().name_tab(&tab, &tab_name(bot));
     Ok((started.address, true))
+}
+
+fn tab_name(bot: &Bot) -> String {
+    bot.dir.file_name().map_or_else(
+        || bot.name.clone(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// The prompt is an argument of the program, so it arrives with it. What can still go wrong is the agent stopping at a

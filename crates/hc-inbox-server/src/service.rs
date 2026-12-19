@@ -14,7 +14,7 @@ use hc_inbox_proto::api::Health;
 use hc_inbox_proto::client::Client;
 use hc_inbox_proto::{Endpoint, endpoint};
 use hc_inbox_server::Config;
-use hc_inbox_server::config::HC_ENV;
+use hc_inbox_server::config::{HC_ENV, HERDR_APP_ENV};
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -42,6 +42,8 @@ pub enum Action {
 const KEPT_ENV: &[&str] = &[
     "HC_SESSION",
     "HC_SOCKET",
+    "HERDR_APP_HOME",
+    HERDR_APP_ENV,
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -55,6 +57,7 @@ const PATH_ENV: &[&str] = &[
     "HOME",
     "HC_INBOX_SOCKET",
     "HC_SOCKET",
+    "HERDR_APP_HOME",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -277,16 +280,11 @@ impl Plan {
             endpoint::SOCKET_ENV.to_string(),
             path_text(&absolute_in(cwd, &endpoint::socket_path()?))?,
         )];
-        for name in KEPT_ENV {
-            let Some(value) = std::env::var(name).ok().filter(|value| !value.is_empty()) else {
-                continue;
-            };
-            let value = match *name {
-                "HC_SESSION" => value,
-                _ => path_text(&absolute_in(cwd, Path::new(&value)))?,
-            };
-            env.push((name.to_string(), value));
-        }
+        env.extend(kept_env(
+            cwd,
+            |name| std::env::var(name).ok(),
+            std::env::var_os("PATH").as_ref(),
+        )?);
         let definition = Definition {
             exe: std::env::current_exe().context("find this program")?,
             config: file.clone(),
@@ -602,6 +600,33 @@ fn with_programs(text: &str, entries: &[(&str, PathBuf)]) -> Result<String> {
         out.push_str(text);
     }
     Ok(out)
+}
+
+/// The `KEPT_ENV` variables that `var` has, with paths made absolute in `cwd`. herdr-app given by name is looked up on
+/// `path`, as the service's `PATH` lacks it.
+fn kept_env(
+    cwd: &Path,
+    var: impl Fn(&str) -> Option<String>,
+    path: Option<&OsString>,
+) -> Result<Vec<(String, String)>> {
+    let mut env = Vec::new();
+    for name in KEPT_ENV {
+        let Some(value) = var(name).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let value = match *name {
+            "HC_SESSION" => value,
+            HERDR_APP_ENV if Path::new(&value).components().count() == 1 => {
+                match find_program(Path::new(&value), path) {
+                    Some(program) => path_text(&program)?,
+                    None => value,
+                }
+            }
+            _ => path_text(&absolute_in(cwd, Path::new(&value)))?,
+        };
+        env.push((name.to_string(), value));
+    }
+    Ok(env)
 }
 
 /// `program` as an absolute path: itself when it has a folder, else the first match on `path`.
@@ -1705,6 +1730,50 @@ to = "bot:triage"
         let mut config = Config::load(&file).unwrap();
         record_programs(&file, &mut config).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn install_keeps_the_herdr_settings_with_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("herdr-app"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            bin.join("herdr-app"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        let kept = |herdr_app: &str| {
+            let vars = [("HERDR_APP_HOME", "herdr"), (HERDR_APP_ENV, herdr_app)];
+            kept_env(
+                dir.path(),
+                |name| {
+                    vars.iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| value.to_string())
+                },
+                Some(&path),
+            )
+            .unwrap()
+        };
+        let home = (
+            "HERDR_APP_HOME".to_string(),
+            path_text(&dir.path().join("herdr")).unwrap(),
+        );
+        let app = |path: PathBuf| (HERDR_APP_ENV.to_string(), path_text(&path).unwrap());
+        assert_eq!(
+            kept("herdr-app"),
+            [home.clone(), app(bin.join("herdr-app"))]
+        );
+        assert_eq!(
+            kept("tools/herdr-app"),
+            [home.clone(), app(dir.path().join("tools/herdr-app"))]
+        );
+        assert_eq!(
+            kept("missing"),
+            [home, (HERDR_APP_ENV.to_string(), "missing".to_string())]
+        );
     }
 
     #[test]
