@@ -369,7 +369,6 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     Ok((started.address, true))
 }
 
-/// The base name of the bot's folder.
 fn tab_name(bot: &Bot) -> String {
     bot.dir.file_name().map_or_else(
         || bot.name.clone(),

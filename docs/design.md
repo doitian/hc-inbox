@@ -337,7 +337,8 @@ on every start. Herdr makes the space and tab a moment after it takes in the ter
 space or tab yet is tried again, up to 10 times 200 ms apart. Naming is best effort: with no `herdr-app` or no open
 window it does nothing, and any other failure is a warning, never a failed delivery. A bot started while no window is
 open shows up unnamed when one opens. `herdr-app` is `$HC_INBOX_HERDR_APP`, else the one next to `$HC_INBOX_HC` (the
-server's configured `hc`, as a service's `PATH` lacks both), else `herdr-app` on `PATH`.
+server's configured `hc`, as a service's `PATH` lacks both), else `herdr-app` on `PATH`. It finds the window
+through `$HERDR_APP_HOME`, else the `XDG_*` config folder, which the service copies from the installing shell.
 
 Each message is typed as one line, `\[hc-inbox] ` followed by the message as JSON, escaped as the Security section
 says. The prefix tells a bot that the line is inbox input, not something a person typed.
