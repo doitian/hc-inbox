@@ -319,8 +319,7 @@ pub struct App {
     reviews: HashMap<String, Waiting>,
     next_token: u64,
     pub detail_scroll: u16,
-    /// The message showing its raw payload in place of its body, so another one selected
-    /// shows its body.
+    /// The selected message, when it shows its raw payload in place of its body.
     payload_shown: Option<String>,
     /// The recipients of the chat box when it was last closed, for when it opens again.
     chat_recipients: Vec<Address>,
@@ -380,6 +379,15 @@ impl App {
 
     pub fn message(&self, id: &str) -> Option<&Message> {
         self.messages.iter().find(|message| message.id == id)
+    }
+
+    /// The payload view lasts while its message stays selected, however the selection moves.
+    fn drop_payload_view_unless_selected(&mut self) {
+        if self.payload_shown.is_some()
+            && self.selected().map(|message| &message.id) != self.payload_shown.as_ref()
+        {
+            self.payload_shown = None;
+        }
     }
 
     pub fn shows_payload(&self, id: &str) -> bool {
@@ -446,6 +454,12 @@ impl App {
     }
 
     pub fn update(&mut self, update: Update) -> Option<Effect> {
+        let effect = self.apply(update);
+        self.drop_payload_view_unless_selected();
+        effect
+    }
+
+    fn apply(&mut self, update: Update) -> Option<Effect> {
         match update {
             Update::Connected(messages) => {
                 self.pin_selection();
@@ -607,6 +621,12 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        let effect = self.on_key(key);
+        self.drop_payload_view_unless_selected();
+        effect
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Effect::Quit);
         }

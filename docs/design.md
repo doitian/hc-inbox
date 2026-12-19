@@ -233,9 +233,11 @@ The keys of a `[[feed]]` table:
 | `ack`                     | `websocket`: the hc-inbox-webhook protocol (default `true`); `false` makes each text frame an item |
 
 A template sees the item's top-level keys as variables, and the whole item as `item`; a key an item lacks, and any
-key below it, renders empty. A template that fails on an item (such as adding a number to a string) is logged and
-the field falls back to its default; one that doesn't compile stops the server at startup. A URL is kept only when it
-is an `http(s)` URL. For example, a Slack message's link, with the workspace's domain written in:
+key below it, renders empty. A number that neither a 64-bit integer nor an `f64` holds exactly is the string of its
+digits as written, so a large id renders whole; values nested more than 128 deep are their compact JSON text. A
+template that fails on an item (such as adding a number to a string) is logged and the field falls back to its
+default; one that doesn't compile stops the server at startup. A URL is kept only when it is an `http(s)` URL, and is
+stored as parsed, escaped where it must be (a space becomes `%20`), so it reads as one link. For example, a Slack message's link, with the workspace's domain written in:
 
 ```toml
 title = "/text"
@@ -397,9 +399,10 @@ ratatui, in the style of agent-berth's TUI. A list of pending messages (and a to
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` answers the current
 question (choices, then an optional note, or free text); `r` opens the message's review request in plannotator-tui; `f` forwards to another
 hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses; `p` shows the message's raw payload,
-pretty-printed with every digit kept, in place of its body, until pressed again or another message is selected. The
-detail shows the message's URL under its sender. A title of several lines shows its first line, marked `…`, in the
-list, and every line in the detail. It follows `/v1/events`, so changes from bots
+pretty-printed with every digit kept (compact instead when indenting would make it more than eight times longer, as
+deep nesting does), in place of its body, until pressed again or the selection moves to another message, however it
+moves; coming back shows the body. The detail shows the message's URL under its sender. A title of several lines (split
+at LF, CRLF or a lone CR) shows its first line, marked `…`, in the list, and every line in the detail. It follows `/v1/events`, so changes from bots
 appear without a refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message
 becomes pending.
 

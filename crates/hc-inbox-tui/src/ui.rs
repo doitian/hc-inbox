@@ -49,12 +49,17 @@ fn lines(text: &str) -> impl Iterator<Item = Line<'static>> + '_ {
         .map(|line| Line::raw(clean(line.strip_suffix('\r').unwrap_or(line))))
 }
 
-/// A title's first line that isn't blank, marked when more follow.
-fn title_line(title: &str) -> String {
-    let mut lines = title
+/// A title's lines that aren't blank, split at LF, CRLF or a lone CR alike.
+fn title_lines(title: &str) -> impl Iterator<Item = &str> {
+    title
         .split(['\n', '\r'])
         .map(str::trim)
-        .filter(|line| !line.is_empty());
+        .filter(|line| !line.is_empty())
+}
+
+/// A title's first line, marked when more follow.
+fn title_line(title: &str) -> String {
+    let mut lines = title_lines(title);
     let first = clean(lines.next().unwrap_or_default());
     match lines.next() {
         Some(_) => format!("{first} …"),
@@ -153,8 +158,8 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
 fn detail_lines(message: &Message, show_payload: bool) -> Vec<Line<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
     let bold = Style::new().add_modifier(Modifier::BOLD);
-    let mut out: Vec<Line> = lines(message.title.trim())
-        .map(|line| line.style(bold))
+    let mut out: Vec<Line> = title_lines(&message.title)
+        .map(|line| Line::styled(clean(line), bold))
         .collect();
     let mut state = vec![Span::styled(
         message.status.as_str(),

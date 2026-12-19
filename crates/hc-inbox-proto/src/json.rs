@@ -26,10 +26,16 @@ pub fn compact(json: &str) -> String {
     compact
 }
 
+/// How many times longer than its compact form [`pretty`] lets JSON grow.
+pub const PRETTY_GROWTH: usize = 8;
+
 /// Indents JSON two spaces a level with a space after each colon, keeping each value as
-/// written, so a number keeps every digit.
+/// written, so a number keeps every digit. Indenting deep nesting grows with its depth, so
+/// JSON that would come out more than [`PRETTY_GROWTH`] times longer (plus 64 KiB) is
+/// returned compact instead.
 pub fn pretty(json: &str) -> String {
     let compact = compact(json);
+    let budget = compact.len().saturating_mul(PRETTY_GROWTH) + (64 << 10);
     let mut pretty = String::with_capacity(compact.len() * 2);
     let mut depth = 0usize;
     let mut in_string = false;
@@ -50,6 +56,9 @@ pub fn pretty(json: &str) -> String {
                 in_string = false;
             }
             continue;
+        }
+        if pretty.len() > budget {
+            return compact;
         }
         match c {
             '"' => {
@@ -105,6 +114,17 @@ mod tests {
 }"#
         );
         assert_eq!(pretty(r#""text""#), r#""text""#);
+    }
+
+    #[test]
+    fn deep_nesting_comes_out_compact() {
+        let depth = 200_000;
+        let deep = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        serde_json::from_str::<&serde_json::value::RawValue>(&deep).unwrap();
+        assert_eq!(pretty(&deep), deep);
+
+        let shallow = format!("{}1{}", "[".repeat(20), "]".repeat(20));
+        assert!(pretty(&shallow).contains("\n                                        1\n"));
     }
 
     #[test]

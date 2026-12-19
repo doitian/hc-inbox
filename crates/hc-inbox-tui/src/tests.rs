@@ -732,7 +732,21 @@ fn p_shows_the_raw_payload_in_place_of_the_body_until_the_selection_moves() {
     assert!(shown.contains("  \"n\": 18446744073709551617,"), "{shown}");
     assert!(shown.contains("  \"s\": \"x\""), "{shown}");
 
-    press(&mut app, "j");
+    let mut changed = app.selected().unwrap().clone();
+    changed.version += 1;
+    app.update(Update::Event(Box::new(event(changed))));
+    assert!(
+        screen(&app).contains("payload (p shows the body)"),
+        "a change to the selected message keeps the view"
+    );
+
+    press(&mut app, "jk");
+    assert!(
+        screen(&app).contains("││the body"),
+        "moving away and back shows the body again"
+    );
+
+    press(&mut app, "pj");
     assert!(screen(&app).contains("other"));
     press(&mut app, "p");
     assert!(screen(&app).contains("no payload (p shows the body)"));
@@ -741,12 +755,18 @@ fn p_shows_the_raw_payload_in_place_of_the_body_until_the_selection_moves() {
 
     press(&mut app, "p");
     let mut done = app.selected().unwrap().clone();
-    done.version += 1;
+    done.version += 2;
     done.status = Status::Done;
     app.update(Update::Event(Box::new(event(done))));
     assert!(
         screen(&app).contains("││other"),
         "the next message shows its body"
+    );
+    press(&mut app, "ak");
+    assert_eq!(app.selected().unwrap().id, "m1");
+    assert!(
+        screen(&app).contains("││the body"),
+        "nor does the first when it shows again"
     );
 }
 
@@ -755,13 +775,14 @@ fn a_title_of_several_lines_shows_its_first_in_the_list_and_all_in_the_detail() 
     let app = app_with(vec![message(
         "m",
         "2026-01-02T03:04:00Z",
-        json!({ "title": "\nDeploy failed\r\nat step 3" }),
+        json!({ "title": "\nDeploy failed\r\nat step 3\rretrying" }),
     )]);
     let shown = screen(&app);
-    assert!(!shown.contains("\\u{a}"), "{shown}");
+    assert!(!shown.contains("\\u{"), "{shown}");
     assert!(shown.contains("│Deploy failed …"), "{shown}");
     assert!(shown.contains("││Deploy failed "), "{shown}");
-    assert!(shown.contains("││at step 3"), "{shown}");
+    assert!(shown.contains("││at step 3 "), "{shown}");
+    assert!(shown.contains("││retrying "), "{shown}");
 }
 
 #[test]
