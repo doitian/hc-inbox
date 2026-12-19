@@ -233,10 +233,9 @@ Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from`
 `--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
 attach a plannotator-tui review request; the last two need `$HC_TERMINAL_ID`, whose agent gets the feedback.
 
-`--on` uses other machines' servers, reached with `hc exec` (`hc machine ls` lists them): `--on d7l` for one,
-`--on local,d7l` for several, and `!NAME` leaves one out, as in `hcs`. With several, `list` and `watch` merge every
-machine's messages and name each one's machine, a command on one message finds the machine that has it, and `publish`
-and `triage` need one machine. Review requests and `$HC_TERMINAL_ID` stay on this machine. See
+`--on d7l` runs the command on that machine instead (one `hc machine ls` lists), with `hc-inbox-cli` there through
+`hc exec`, and hands back its output and exit code once it ends (`hc exec` ends it after ten minutes). Paths, review
+requests and `$HC_TERMINAL_ID` are that machine's; stdin goes along for a `-` value and for `triage`. See
 [Other machines](docs/design.md#other-machines).
 
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
@@ -315,9 +314,10 @@ each kind. A review of a message body, or of a file request without a `terminal`
 terminal, so run `hc-inbox-tui` inside hc for those. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries
 when they aren't on `PATH`.
 
-`--on` follows other machines' servers too, as in the CLI: the list shows every machine's messages with their machine
-in front, each change goes to its message's machine, and forward and chat offer the agents on that machine. A review
-of another machine's message opens only in `hc-inbox-tui` there.
+`--on` follows other machines' servers, through `hc exec` and `hc-inbox-cli` there: comma separated and repeatable,
+`!NAME` leaves one out and `local` is this one, as in `hcs`. The list shows every machine's messages with their
+machine in front, each change goes to its message's machine, and forward and chat offer the agents on that machine.
+A review of another machine's message opens only in `hc-inbox-tui` there.
 
 ## Development
 

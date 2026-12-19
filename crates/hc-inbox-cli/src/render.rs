@@ -58,13 +58,10 @@ fn json<T: serde::Serialize>(value: &T) -> String {
 }
 
 /// One line per message: id, status, last update, source and title.
-/// The messages, one a line. With `machines`, one for each message, each line starts with
-/// the machine its message is on.
-pub fn list(out: &mut impl Write, messages: &[Message], machines: &[&str]) -> io::Result<()> {
+pub fn list(out: &mut impl Write, messages: &[Message]) -> io::Result<()> {
     if messages.is_empty() {
         return put(out, "No messages.");
     }
-    let machine_width = machines.iter().map(|m| m.chars().count()).max();
     let rows: Vec<_> = messages
         .iter()
         .map(|message| (escape(&message.id), escape(&message.source), message))
@@ -79,10 +76,7 @@ pub fn list(out: &mut impl Write, messages: &[Message], machines: &[&str]) -> io
         .map(|row| row.1.chars().count())
         .max()
         .unwrap_or(0);
-    for (index, (id, source, message)) in rows.into_iter().enumerate() {
-        if let Some(width) = machine_width {
-            write!(out, "{:width$}  ", escape(machines[index]))?;
-        }
+    for (id, source, message) in rows {
         put(
             out,
             format_args!(
@@ -424,37 +418,23 @@ fn code(text: &str) -> String {
 }
 
 /// The messages as a Markdown table, with the same columns as [`list`].
-pub fn list_markdown(
-    out: &mut impl Write,
-    messages: &[Message],
-    machines: &[&str],
-) -> io::Result<()> {
+pub fn list_markdown(out: &mut impl Write, messages: &[Message]) -> io::Result<()> {
     if messages.is_empty() {
         return put(out, "_No messages._");
     }
-    let (head, rule) = if machines.is_empty() {
-        ("", "")
-    } else {
-        ("| Machine ", "| --- ")
-    };
-    put(
-        out,
-        format_args!("{head}| ID | Status | Updated | Source | Title |"),
-    )?;
-    put(out, format_args!("{rule}| --- | --- | --- | --- | --- |"))?;
-    for (index, message) in messages.iter().enumerate() {
-        let mut cells = Vec::with_capacity(6);
-        if let Some(machine) = machines.get(index) {
-            cells.push(md(machine));
-        }
-        cells.extend([
-            code(&message.id),
-            md(&status(message)),
-            when(message.updated),
-            md(&message.source),
-            md(&message.title),
-        ]);
-        put(out, row(&cells))?;
+    put(out, "| ID | Status | Updated | Source | Title |")?;
+    put(out, "| --- | --- | --- | --- | --- |")?;
+    for message in messages {
+        put(
+            out,
+            row(&[
+                code(&message.id),
+                md(&status(message)),
+                when(message.updated),
+                md(&message.source),
+                md(&message.title),
+            ]),
+        )?;
     }
     Ok(())
 }
@@ -678,7 +658,7 @@ mod tests {
     fn list_and_show_escape_control_characters() {
         let message = hostile();
         let mut out = Vec::new();
-        list(&mut out, std::slice::from_ref(&message), &[]).unwrap();
+        list(&mut out, std::slice::from_ref(&message)).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_inert(&text);
         assert_eq!(text.lines().count(), 1, "{text}");
@@ -697,7 +677,7 @@ mod tests {
         let mut message = hostile();
         message.title = "a | b `c` *d*\nnext".to_string();
         let mut out = Vec::new();
-        list_markdown(&mut out, &[message], &[]).unwrap();
+        list_markdown(&mut out, &[message]).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 3, "{text}");
@@ -709,7 +689,7 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        list_markdown(&mut out, &[], &[]).unwrap();
+        list_markdown(&mut out, &[]).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "_No messages._\n");
     }
 
@@ -952,7 +932,7 @@ mod tests {
         let message = hostile();
         let md_escaped = ESCAPED.replace('[', "\\[");
         let mut out = Vec::new();
-        list_markdown(&mut out, std::slice::from_ref(&message), &[]).unwrap();
+        list_markdown(&mut out, std::slice::from_ref(&message)).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(
             !text.chars().any(|c| c.is_control() && c != '\n'),

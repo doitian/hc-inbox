@@ -158,7 +158,7 @@ fn exec_blocking(
 
 /// What hc wrote to stderr: its own errors are JSON (`{"error":{"message","hint"}}`), shown
 /// as their message and hint; anything else, such as the program's own stderr, as written.
-fn hc_error(stderr: &str) -> String {
+pub fn hc_error(stderr: &str) -> String {
     #[derive(Deserialize)]
     struct Wrapped {
         error: HcError,

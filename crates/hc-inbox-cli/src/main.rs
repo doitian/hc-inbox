@@ -1,6 +1,6 @@
 mod args;
+mod forward;
 mod render;
-mod servers;
 mod triage;
 mod update;
 mod watch;
@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::remote;
 use hc_inbox_proto::{
     Address, AddressKind, AnswerRequest, ListQuery, Message, Op, Payload, PublishRequest,
@@ -29,7 +30,7 @@ Environment:
   HC_INBOX_URL     use the server's TCP listener instead, as http://host:port
   HC_INBOX_TOKEN   the bearer token for HC_INBOX_URL
   HC_TERMINAL_ID   this agent's hc terminal: the default sender of publish and reply
-  HC_INBOX_HC      the hc that reaches other machines for --on, when it is not on PATH";
+  HC_INBOX_HC      the hc that runs the command on another machine for --on (default: hc)";
 
 /// Publish, read, update and answer hc-inbox messages.
 #[derive(Debug, Parser)]
@@ -47,12 +48,12 @@ struct Cli {
     /// Print JSON instead of text
     #[arg(long, global = true)]
     json: bool,
-    /// The machines whose servers to use, comma separated and repeatable; !NAME leaves one
-    /// out and local is this one (default: local). list and watch merge every machine's
-    /// messages, a command on a message finds the machine that has it, and publish and triage
-    /// need exactly one. Others are reached through hc exec, running hc-inbox-cli there
-    #[arg(long, global = true, value_name = "MACHINES")]
-    on: Vec<String>,
+    /// Run the command on this machine instead, one that `hc machine ls` lists (default:
+    /// local). It runs with hc-inbox-cli there, through hc exec, which hands back its output
+    /// when it ends and ends it after 10 minutes; paths, $HC_TERMINAL_ID and review requests
+    /// are that machine's
+    #[arg(long, global = true, value_name = "MACHINE")]
+    on: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -80,7 +81,7 @@ enum Command {
     /// Work through the messages waiting in triage: show the oldest, then act on it
     #[command(after_help = triage::HELP)]
     Triage(TriageArgs),
-    /// What --on runs on another machine: one API request, or a wait for events
+    /// What hc-inbox-tui --on runs on another machine: one API request, or a wait for events
     #[command(hide = true, subcommand)]
     Api(ApiCommand),
 }
@@ -321,6 +322,26 @@ fn identity(from: Option<Address>, context: &Context) -> Option<Address> {
 fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    if let Some(on) = &cli.on {
+        let triage = matches!(cli.command, Some(Command::Triage(_)));
+        let forwarded = forward::target(on).and_then(|machine| {
+            let Some(machine) = machine else {
+                return Ok(None);
+            };
+            forward::check_triage(triage)?;
+            let args = forward::without_on(std::env::args_os().skip(1));
+            let stdin = forward::reads_stdin(&args, triage);
+            forward::run(&machine, &args, stdin).map(Some)
+        });
+        match forwarded {
+            Ok(Some(code)) => return code,
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("hc-inbox-cli: {}", describe(&err));
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let mut out = Output::new(io::stdout().lock());
     match run(cli, &matches, &mut out) {
         Ok(()) => ExitCode::SUCCESS,
@@ -402,26 +423,14 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
         bail!("--markdown and --json can't be used together");
     }
     let (_, sub) = matches.subcommand().expect("a command was given");
-    let servers = servers::connect(&cli.on)?;
+    let client = Client::from_env()?;
     let context = Context::from_env()?;
-    let several = servers.len() > 1;
     let json = cli.json;
 
     match command {
         Command::Publish(args) => {
-            let server = servers::only(&servers, "publish")?;
-            let chosen_sender = args.from.is_some();
-            let mut request = publish_request(args, sub, &context)?;
-            if server.remote {
-                if request.review.is_some() {
-                    bail!(REMOTE_REVIEW);
-                }
-                // Another machine's server can't reach a terminal here.
-                if !chosen_sender {
-                    request.sender = None;
-                }
-            }
-            let message = server.client.publish(&request)?;
+            let request = publish_request(args, sub, &context)?;
+            let message = client.publish(&request)?;
             if json {
                 print_json(out, &message)
             } else {
@@ -429,40 +438,22 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             }
         }
         Command::List(args) => {
-            let listed = servers::list(
-                &servers,
-                &ListQuery {
-                    status: args.status,
-                    subscriber: args.subscriber.map(|subscriber| subscriber.to_string()),
-                    source: args.source,
-                    limit: args.limit,
-                },
-            )?;
-            let machines: Vec<&str> = if several {
-                listed.iter().map(|(machine, _)| machine.as_str()).collect()
-            } else {
-                Vec::new()
-            };
-            let messages: Vec<Message> = listed.iter().map(|(_, m)| m.clone()).collect();
-            if json && several {
-                let tagged: Vec<_> = listed
-                    .iter()
-                    .map(|(machine, message)| servers::OnMachine {
-                        machine,
-                        value: message,
-                    })
-                    .collect();
-                print_json(out, &tagged)
-            } else if json {
+            let messages = client.list(&ListQuery {
+                status: args.status,
+                subscriber: args.subscriber.map(|subscriber| subscriber.to_string()),
+                source: args.source,
+                limit: args.limit,
+            })?;
+            if json {
                 print_json(out, &messages)
             } else if args.format.markdown {
-                Ok(render::list_markdown(out, &messages, &machines)?)
+                Ok(render::list_markdown(out, &messages)?)
             } else {
-                Ok(render::list(out, &messages, &machines)?)
+                Ok(render::list(out, &messages)?)
             }
         }
         Command::Show { id, format } => {
-            let message = servers::find(&servers, &id)?.client.get(&id)?;
+            let message = client.get(&id)?;
             if json {
                 print_json(out, &message)
             } else if format.markdown {
@@ -475,11 +466,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             let id = args.id.clone();
             let if_version = args.if_version;
             let ops = update_ops(args, sub, &context)?;
-            let server = servers::find(&servers, &id)?;
-            if server.remote && ops.iter().any(|op| matches!(op, Op::SetReview(Some(_)))) {
-                bail!(REMOTE_REVIEW);
-            }
-            let message = update::patch(&server.client, &id, ops, if_version, &mut io::stderr())?;
+            let message = update::patch(&client, &id, ops, if_version, &mut io::stderr())?;
             print_changed(out, &message, json)
         }
         Command::Answer(args) => {
@@ -487,7 +474,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             if answers.is_empty() && !args.done {
                 bail!("give a --question to answer, or --done");
             }
-            let message = servers::find(&servers, &args.id)?.client.answer(
+            let message = client.answer(
                 &args.id,
                 &AnswerRequest {
                     if_version: args.if_version,
@@ -498,15 +485,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             print_changed(out, &message, json)
         }
         Command::Reply(args) => {
-            let server = servers::find(&servers, &args.id)?;
-            if server.remote && args.from.is_none() && context.terminal.is_some() {
-                bail!(
-                    "{}'s server can't reach this terminal, so the reply can't be from it; \
-                     give --from, such as --from user",
-                    server.machine
-                );
-            }
-            let message = server.client.reply(
+            let message = client.reply(
                 &args.id,
                 &ReplyRequest {
                     from: identity(args.from, &context),
@@ -523,10 +502,10 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
                 source: args.source,
                 message: args.message,
             };
-            watch::run(&servers, &filter, args.after, args.count, out)
+            watch::run(&client, &filter, args.after, args.count, out)
         }
         Command::Triage(args) => triage::run(
-            &servers::only(&servers, "triage")?.client,
+            &client,
             args.subscriber.as_ref(),
             &mut io::stdin().lock(),
             out,
@@ -534,7 +513,6 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             json,
         ),
         Command::Api(api) => {
-            let client = &servers::only(&servers, "api")?.client;
             let envelope = match api {
                 ApiCommand::Call {
                     method,
@@ -548,10 +526,10 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
                     } else {
                         None
                     };
-                    remote::serve_call(client, &method, &path, body)?
+                    remote::serve_call(&client, &method, &path, body)?
                 }
                 ApiCommand::Events { after, wait } => {
-                    remote::serve_events(client, after, Duration::from_secs(wait))?
+                    remote::serve_events(&client, after, Duration::from_secs(wait))?
                 }
             };
             serde_json::to_writer(&mut *out, &envelope)?;
@@ -560,9 +538,6 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
         }
     }
 }
-
-const REMOTE_REVIEW: &str = "a review request names files and terminals on this machine, which \
-     another machine's server can't open; run hc-inbox-cli on that machine for it";
 
 fn print_json<T: serde::Serialize>(out: &mut impl Write, value: &T) -> Result<()> {
     serde_json::to_writer_pretty(&mut *out, value)?;

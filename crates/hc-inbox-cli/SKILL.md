@@ -153,8 +153,7 @@ resumes after a `seq` you saw. Filter with `--status`, `--subscriber`, `--source
 
 ## Another machine's inbox
 
-`--on MACHINE` runs any command against the server on another machine that hc reaches
-(`hc machine ls`); `local` is this one and the default. `--on local,d7l` lists or watches
-several at once, with a `machine` field on each message or event. That server can't reach
-your terminal: messages you publish there have no sender, a reply there needs `--from`, and
-review requests are refused (publish them from that machine).
+`--on MACHINE` runs the command on another machine that hc reaches (`hc machine ls`), with its
+own hc-inbox server, and prints what it printed there once it ends. Paths and review requests
+are that machine's, and messages you publish there have no sender, since that server can't
+reach your terminal. `hc exec` ends it after ten minutes, so give `watch` there a `--count`.
