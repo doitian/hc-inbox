@@ -424,10 +424,14 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
         move || {
             let (send, receive) = mpsc::channel();
             let follow = endpoint.clone();
-            std::thread::spawn(move || worker::follow(follow, send));
+            std::thread::spawn(move || worker::follow("local".into(), follow, send));
             let mut app = App::new(false);
             let loaded = receive.recv_timeout(WAIT).unwrap();
-            assert!(matches!(&loaded, Update::Connected(messages) if messages.len() == 2));
+            assert!(matches!(
+                &loaded,
+                Update::On { update, .. }
+                    if matches!(update.as_ref(), Update::Connected(messages) if messages.len() == 2)
+            ));
             app.update(loaded);
             assert_eq!(app.selected().unwrap().title, "Login test is flaky");
 
@@ -435,7 +439,7 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
                 app.handle_key(key(KeyCode::Char('f'))),
                 Some(Effect::LoadAgents)
             ));
-            let agents = worker::agents(&hc, &hc_bot, None).unwrap();
+            let agents = worker::agents(&hc, &hc_bot, None, &["local".into()]).unwrap();
             let bot = agents.iter().find(|agent| agent.address == "t9").unwrap();
             assert_eq!(
                 bot.bot.as_deref(),

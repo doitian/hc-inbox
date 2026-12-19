@@ -107,17 +107,21 @@ async fn follow_loads_the_inbox_then_streams_changes() {
     let first = server.publish(pending("first")).await;
     let (send, receive) = mpsc::channel();
     let endpoint = server.endpoint();
-    std::thread::spawn(move || worker::follow(endpoint, send));
+    std::thread::spawn(move || worker::follow("local".into(), endpoint, send));
     let updates = shared(receive);
 
-    let Update::Connected(messages) = next(&updates).await else {
+    let on_local = |update: Update| match update {
+        Update::On { machine, update } if machine == "local" => *update,
+        other => panic!("expected an update from local, got {other:?}"),
+    };
+    let Update::Connected(messages) = on_local(next(&updates).await) else {
         panic!("the inbox loads first");
     };
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].id, first.id);
 
     let second = server.publish(pending("second")).await;
-    let Update::Event(event) = next(&updates).await else {
+    let Update::Event(event) = on_local(next(&updates).await) else {
         panic!("then changes stream in");
     };
     assert_eq!(event.message.id, second.id);

@@ -3,9 +3,11 @@
 pub mod app;
 pub mod pretty;
 pub mod review;
+pub mod route;
 pub mod ui;
 pub mod worker;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -22,7 +24,8 @@ const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    pub endpoint: Endpoint,
+    /// The servers to follow, by machine (`local` for this one), in the order `--on` named them.
+    pub servers: Vec<(String, Endpoint)>,
     pub plannotator: PathBuf,
     pub hc: PathBuf,
     pub hc_bot: PathBuf,
@@ -31,14 +34,17 @@ pub struct Options {
 
 pub fn run(options: Options) -> Result<()> {
     let (updates, received) = mpsc::channel();
-    let (jobs, queued) = mpsc::channel();
-    {
-        let endpoint = options.endpoint.clone();
-        let updates = updates.clone();
-        std::thread::spawn(move || worker::follow(endpoint, updates));
-    }
-    {
-        let endpoint = options.endpoint.clone();
+    let mut jobs = HashMap::new();
+    for (machine, endpoint) in &options.servers {
+        let (queue, queued) = mpsc::channel();
+        jobs.insert(machine.clone(), queue);
+        {
+            let machine = machine.clone();
+            let endpoint = endpoint.clone();
+            let updates = updates.clone();
+            std::thread::spawn(move || worker::follow(machine, endpoint, updates));
+        }
+        let endpoint = endpoint.clone();
         let updates = updates.clone();
         std::thread::spawn(move || worker::serve_jobs(endpoint, queued, updates));
     }
@@ -53,9 +59,10 @@ fn event_loop(
     options: &Options,
     received: &Receiver<Update>,
     updates: &Sender<Update>,
-    jobs: &Sender<Job>,
+    jobs: &HashMap<String, Sender<Job>>,
 ) -> Result<()> {
-    let mut app = App::new(options.show_all);
+    let machines = options.servers.iter().map(|(machine, _)| machine.clone());
+    let mut app = App::on(options.show_all, machines.collect());
     let mut redraw = true;
     loop {
         while let Ok(update) = received.try_recv() {
@@ -94,12 +101,44 @@ fn carry_out(
     app: &mut App,
     options: &Options,
     updates: &Sender<Update>,
-    jobs: &Sender<Job>,
+    jobs: &HashMap<String, Sender<Job>>,
 ) -> bool {
     match effect {
         Effect::Quit => return false,
         Effect::Job(job) => {
-            if let Err(mpsc::SendError(job)) = jobs.send(job) {
+            let token = match &job.request {
+                worker::Request::Send { token, .. } => Some(*token),
+                _ => None,
+            };
+            let label = job.label.clone();
+            let routed = route::route(job, app.machines(), app.home(), |id| {
+                app.machine_of(id).to_string()
+            });
+            let (machine, job) = match routed {
+                Ok(routed) => routed,
+                Err(error) => {
+                    app.update(match token {
+                        Some(token) => Update::Sent {
+                            token,
+                            result: Err(worker::SendFailed {
+                                error,
+                                published: None,
+                            }),
+                        },
+                        None => Update::Rejected {
+                            label,
+                            error,
+                            current: None,
+                        },
+                    });
+                    return true;
+                }
+            };
+            let sent = match jobs.get(&machine) {
+                Some(queue) => queue.send(job),
+                None => Err(mpsc::SendError(job)),
+            };
+            if let Err(mpsc::SendError(job)) = sent {
                 let error = "the request thread stopped";
                 app.connection = app::Connection::Lost(error.into());
                 if let worker::Request::Send { token, .. } = job.request {
@@ -141,10 +180,11 @@ fn carry_out(
         Effect::LoadAgents => {
             let hc = options.hc.clone();
             let hc_bot = options.hc_bot.clone();
+            let machines = app.machines().to_vec();
             let updates = updates.clone();
             std::thread::spawn(move || {
                 let own = std::env::var("HC_TERMINAL_ID").ok();
-                let agents = worker::agents(&hc, &hc_bot, own.as_deref());
+                let agents = worker::agents(&hc, &hc_bot, own.as_deref(), &machines);
                 let _ = updates.send(Update::Agents(agents));
             });
         }

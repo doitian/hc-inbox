@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use hc_inbox_proto::machine::LOCAL;
 use hc_inbox_proto::{
     Address, AddressKind, Answer, AnswerRequest, Message, Op, PatchRequest, PublishRequest,
     Question, ReplyRequest, Resolution, ReviewRequest, Status,
@@ -330,10 +331,21 @@ pub struct App {
     held: Option<Outgoing>,
     /// Chat messages that failed, oldest first, for `ctrl-r` in the chat box to send again.
     pub unsent: Vec<Outgoing>,
+    /// The machines whose servers it follows, as `--on` named them.
+    machines: Vec<String>,
+    /// The machine of each message not on [`App::home`].
+    origins: HashMap<String, String>,
+    /// Each machine's connection, of which [`App::connection`] is the sum.
+    links: HashMap<String, Connection>,
 }
 
 impl App {
     pub fn new(show_all: bool) -> Self {
+        Self::on(show_all, vec![LOCAL.to_string()])
+    }
+
+    /// Following the servers of `machines`, which must name at least one.
+    pub fn on(show_all: bool, machines: Vec<String>) -> Self {
         Self {
             messages: Vec::new(),
             show_all,
@@ -350,7 +362,63 @@ impl App {
             sending: HashMap::new(),
             held: None,
             unsent: Vec::new(),
+            machines,
+            origins: HashMap::new(),
+            links: HashMap::new(),
         }
+    }
+
+    /// Where an address without a machine is: this one when it is followed, else the first.
+    pub fn home(&self) -> &str {
+        if self.machines.iter().any(|machine| machine == LOCAL) {
+            LOCAL
+        } else {
+            &self.machines[0]
+        }
+    }
+
+    pub fn machines(&self) -> &[String] {
+        &self.machines
+    }
+
+    pub fn several(&self) -> bool {
+        self.machines.len() > 1
+    }
+
+    pub fn machine_of(&self, id: &str) -> &str {
+        match self.origins.get(id) {
+            Some(machine) => machine,
+            None => self.home(),
+        }
+    }
+
+    fn set_origin(&mut self, id: &str, machine: &str) {
+        if machine == self.home() {
+            self.origins.remove(id);
+        } else {
+            self.origins.insert(id.to_string(), machine.to_string());
+        }
+    }
+
+    fn link(&mut self, machine: &str, connection: Connection) {
+        self.links.insert(machine.to_string(), connection);
+        let several = self.several();
+        let mut sum = Connection::Live;
+        for machine in &self.machines {
+            match self.links.get(machine) {
+                Some(Connection::Lost(reason)) => {
+                    sum = Connection::Lost(if several {
+                        format!("{machine}: {reason}")
+                    } else {
+                        reason.clone()
+                    });
+                    break;
+                }
+                Some(Connection::Live) => {}
+                Some(Connection::Connecting) | None => sum = Connection::Connecting,
+            }
+        }
+        self.connection = sum;
     }
 
     pub fn visible(&self) -> Vec<&Message> {
@@ -460,20 +528,24 @@ impl App {
     }
 
     fn apply(&mut self, update: Update) -> Option<Effect> {
+        let home = self.home().to_string();
         match update {
-            Update::Connected(messages) => {
-                self.pin_selection();
-                self.messages.clear();
-                for message in messages {
-                    self.upsert(message);
+            Update::On { machine, update } => match *update {
+                Update::Connected(messages) => self.connected(&machine, messages),
+                Update::Event(event) => {
+                    self.pin_selection();
+                    self.set_origin(&event.message.id, &machine);
+                    self.upsert(event.message);
                 }
-                self.connection = Connection::Live;
+                Update::Disconnected(reason) => self.link(&machine, Connection::Lost(reason)),
+                other => return self.apply(other),
+            },
+            update @ (Update::Connected(_) | Update::Event(_) | Update::Disconnected(_)) => {
+                return self.apply(Update::On {
+                    machine: home,
+                    update: Box::new(update),
+                });
             }
-            Update::Event(event) => {
-                self.pin_selection();
-                self.upsert(event.message);
-            }
-            Update::Disconnected(reason) => self.connection = Connection::Lost(reason),
             Update::Saved { label, message } => {
                 self.pin_selection();
                 self.upsert(*message);
@@ -505,9 +577,19 @@ impl App {
                     }
                     outgoing
                 });
+                let forwarding = match &self.mode {
+                    Mode::Forward(forward) => Some(self.machine_of(&forward.id).to_string()),
+                    _ => None,
+                };
                 match &mut self.mode {
                     Mode::Forward(forward) => {
-                        forward.agents = Some(agents);
+                        let machine = forwarding.unwrap_or_default();
+                        forward.agents = Some(agents.map(|agents| {
+                            agents
+                                .into_iter()
+                                .filter(|agent| agent.machine() == machine)
+                                .collect()
+                        }));
                         forward.cursor = 0;
                     }
                     Mode::Chat(chat) => {
@@ -523,6 +605,26 @@ impl App {
             Update::Sent { token, result } => self.sent(token, result),
         }
         None
+    }
+
+    /// Every message of `machine`, after a (re)connect, in place of those it had.
+    fn connected(&mut self, machine: &str, messages: Vec<Message>) {
+        self.pin_selection();
+        let origins = std::mem::take(&mut self.origins);
+        let home = self.home().to_string();
+        self.messages.retain(|message| {
+            origins
+                .get(&message.id)
+                .map_or(home.as_str(), String::as_str)
+                != machine
+        });
+        self.origins = origins;
+        self.origins.retain(|_, origin| origin != machine);
+        for message in messages {
+            self.set_origin(&message.id, machine);
+            self.upsert(message);
+        }
+        self.link(machine, Connection::Live);
     }
 
     /// The wait the event belongs to, taken out of [`App::reviews`] when `ends`. An event from
@@ -1089,6 +1191,14 @@ impl App {
 
     fn review(&mut self) -> Option<Effect> {
         let message = self.selected()?.clone();
+        let machine = self.machine_of(&message.id);
+        if machine != LOCAL {
+            let text = format!(
+                "Its review would open files and terminals on {machine}; run hc-inbox-tui there to review it"
+            );
+            self.warn(text);
+            return None;
+        }
         if let Some(waiting) = self.reviews.remove(&message.id) {
             waiting.cancel.store(true, Ordering::Relaxed);
             self.say("Stopped waiting for the review");

@@ -110,6 +110,12 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|message| {
             let mut spans = Vec::new();
+            if app.several() {
+                spans.push(Span::styled(
+                    format!("{} ", clean(app.machine_of(&message.id))),
+                    Style::new().fg(Color::DarkGray),
+                ));
+            }
             if app.show_all {
                 spans.push(Span::styled(
                     format!("{:<8}", message.status.as_str()),
@@ -157,8 +163,14 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// With `indent`, JSON bodies and payloads show indented; without, as written (a payload
-/// compact), which wraps to fewer rows.
-fn detail_lines(message: &Message, show_payload: bool, indent: bool) -> Vec<Line<'static>> {
+/// compact), which wraps to fewer rows. `machine` is where the message is, when the inbox
+/// follows several.
+fn detail_lines(
+    message: &Message,
+    machine: Option<&str>,
+    show_payload: bool,
+    indent: bool,
+) -> Vec<Line<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let mut out: Vec<Line> = title_lines(&message.title)
@@ -190,8 +202,9 @@ fn detail_lines(message: &Message, show_payload: bool, indent: bool) -> Vec<Line
         .as_ref()
         .map(address)
         .unwrap_or_else(|| "unknown".into());
+    let on = machine.map_or_else(String::new, |machine| format!(" on {}", clean(machine)));
     out.push(Line::styled(
-        format!("from {from} via {}", clean(&message.source)),
+        format!("from {from} via {}{on}", clean(&message.source)),
         dim,
     ));
     if !message.subscribers.is_empty() {
@@ -328,9 +341,10 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     };
     let show_payload = app.shows_payload(&message.id);
     let width = block.inner(area).width;
-    let mut lines = detail_lines(message, show_payload, true);
+    let machine = app.several().then(|| app.machine_of(&message.id));
+    let mut lines = detail_lines(message, machine, show_payload, true);
     if !scrolls_through(&lines, width) {
-        lines = detail_lines(message, show_payload, false);
+        lines = detail_lines(message, machine, show_payload, false);
     }
     let paragraph = detail_paragraph(lines)
         .block(block)
