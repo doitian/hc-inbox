@@ -306,10 +306,11 @@ missing = "No conversation found with session ID: {session}"   # optional: what 
 ```
 
 The flags go before the command's own `--`, if it has one. A `claude` command that already picks a session, such as
-`claude -c`, keeps doing so; remove the flag to let hc-bot manage it (`reset` refuses such a bot). A resumed bot gets
-the message typed once it is up, so one that ends while resuming hasn't seen it: if it exited with an error and
-printed `missing` (with the id for `{session}`), it starts in a new session with the message; any other end keeps the
-session and fails the delivery.
+`claude -c`, keeps doing so; remove the flag to let hc-bot manage it (`reset` refuses such a bot). `claude -p` takes
+each message as its prompt, so it starts afresh each time. A resumed bot gets the message typed once it is up, so an
+agent that `[session]` resumes must be interactive. One that ends while resuming hasn't seen the message: if it
+exited with an error and printed `missing` (with the id for `{session}`), it starts in a new session with the message;
+any other end, or a shell left in its place, keeps the session and fails the delivery.
 
 `hc-bot reset` stops the bot and starts it in a new session; edits to `SOUL.md` reach a bot only that way, since a
 resumed session already has it.

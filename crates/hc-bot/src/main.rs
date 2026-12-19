@@ -340,6 +340,11 @@ fn show(hc: &Hc, name: &str, json: bool) -> Result<()> {
         println!(
             "session  picked by the command's {flag}: remove it from bot.toml to let hc-bot resume the bot's session"
         );
+    } else if let Some(flag) = config.claude_print_flag() {
+        println!(
+            "session  new for each start, since the command's {flag} takes each message as a prompt; without it \
+             hc-bot resumes the bot's session"
+        );
     }
     println!("\n{}", soul.trim_end());
     Ok(())
@@ -395,18 +400,36 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
             match terminal.booting(BOOT_SECS, now_ms()) {
                 Some(left) => {
                     hc.wait(&address, left);
-                    hc.get(&address).ok()
+                    hc.get(&address)
+                        .inspect_err(|err| {
+                            eprintln!(
+                                "hc-bot: warning: cannot check {} in {address}: {err:#}",
+                                bot.name
+                            )
+                        })
+                        .ok()
                 }
                 None => Some(terminal),
             }
         });
-        if !terminal.as_ref().is_some_and(Terminal::finished) {
+        let Some(terminal) = terminal else {
+            bail!(
+                "cannot tell whether {} in {address} resumed session {id}, so the message was not sent; see it with: \
+                 hc attach {address}",
+                bot.name
+            );
+        };
+        if !terminal.finished() && !terminal.is_bare_shell() {
             if let Some(typed) = typed {
                 hc.send(&address, typed)?;
             }
             return Ok((address, true));
         }
-        let missing = terminal.is_some_and(|terminal| terminal.failed())
+        if terminal.is_bare_shell() {
+            // Takes the label off the shell, so the next delivery starts the bot rather than typing into it.
+            running(hc, bot)?;
+        }
+        let missing = terminal.failed()
             && session
                 .missing(&id)
                 .is_some_and(|missing| screen_has(hc, &address, &missing));

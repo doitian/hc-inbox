@@ -130,17 +130,28 @@ impl Config {
     /// session, such as `-c`, when bot.toml has no `[session]`. Such a bot starts as its command says, as it did before
     /// hc-bot resumed sessions.
     pub fn claude_session_flag(&self) -> Option<&str> {
+        self.claude_flag(CLAUDE_SESSION_FLAGS, &['c', 'r'])
+    }
+
+    /// `-p` or `--print` in a `claude` command without `[session]`: a one-shot agent takes each message as its prompt,
+    /// which a resumed bot, typed into once it is up, can't. Such a bot starts afresh each time, as it did before.
+    pub fn claude_print_flag(&self) -> Option<&str> {
+        self.claude_flag(&["--print"], &['p'])
+    }
+
+    /// The first of the command's options that is one of `long`, or a cluster of short flags with one of `short`.
+    fn claude_flag(&self, long: &[&str], short: &[char]) -> Option<&str> {
         if self.session.is_some() || !self.runs_claude() {
             return None;
         }
         self.options().iter().map(String::as_str).find(|arg| {
-            let long = arg.split_once('=').map_or(*arg, |(flag, _)| flag);
-            CLAUDE_SESSION_FLAGS.contains(&long)
+            let flag = arg.split_once('=').map_or(*arg, |(flag, _)| flag);
+            long.contains(&flag)
                 || (arg.len() > 1
                     && arg.starts_with('-')
                     && !arg.starts_with("--")
                     && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
-                    && arg[1..].contains(['c', 'r']))
+                    && arg[1..].contains(short))
         })
     }
 
@@ -158,7 +169,8 @@ impl Config {
         if let Some(session) = &self.session {
             return (!session.resume.is_empty()).then(|| session.clone());
         }
-        (self.runs_claude() && self.claude_session_flag().is_none()).then(|| Session {
+        let managed = self.claude_session_flag().is_none() && self.claude_print_flag().is_none();
+        (self.runs_claude() && managed).then(|| Session {
             start: vec!["--session-id".into(), SESSION_ID.into()],
             resume: vec!["--resume".into(), SESSION_ID.into()],
             missing: Some(format!(
@@ -567,6 +579,21 @@ mod tests {
             toml::from_str("command = [\"claude\", \"-c\"]\n[session]\nstart = []\nresume = []\n")
                 .unwrap();
         assert_eq!(overridden.claude_session_flag(), None);
+        for print in [
+            &["claude", "-p"][..],
+            &["claude", "--print"],
+            &["claude", "-dp"],
+        ] {
+            let config = Config {
+                command: print.iter().map(|arg| arg.to_string()).collect(),
+                cwd: None,
+                env: BTreeMap::new(),
+                session: None,
+            };
+            assert!(config.claude_print_flag().is_some(), "{print:?}");
+            assert_eq!(config.claude_session_flag(), None, "{print:?}");
+            assert_eq!(config.session(), None, "{print:?}");
+        }
         let prompt: Config = toml::from_str(r#"command = ["claude", "--", "-c"]"#).unwrap();
         assert_eq!(prompt.claude_session_flag(), None);
         assert!(prompt.session().is_some());

@@ -681,6 +681,81 @@ fn session_settings_in_bot_toml_name_and_resume_the_session() {
         runs[1].ends_with(&strings(&["pi", "--session", &named])),
         "{runs:?}"
     );
+
+    // A resumed agent takes messages typed into it, so it must be interactive.
+    env.ok(&["send", "pi", "hi"]);
+    let calls = env.calls();
+    assert!(
+        calls.last().unwrap().ends_with(&strings(&[
+            "send",
+            "--json",
+            "--",
+            "t9",
+            "\\[hc-inbox] \"hi\""
+        ])),
+        "{calls:?}"
+    );
+    assert!(env.runs()[2].ends_with(&strings(&["pi", "--session", &named])));
+}
+
+#[test]
+fn a_resume_that_leaves_a_shell_gets_no_message() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "kept");
+    env.fixture(
+        "get.json",
+        r#"{"state":"live","pid":1,"foreground":{"name":"zsh","pid":1,"argv":["zsh"]}}"#,
+    );
+    let stderr = env.fails(&["send", "triage", "hi"]);
+    assert!(stderr.contains("before it got the message"), "{stderr}");
+    assert!(
+        env.calls().iter().all(|call| call[0] != "send"),
+        "{:?}",
+        env.calls()
+    );
+    assert_eq!(env.runs().len(), 1);
+    assert_eq!(env.session("triage").as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_resume_that_cannot_be_checked_gets_no_message() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "kept");
+    env.fixture("get.err", r#"{"error":{"message":"core unreachable"}}"#);
+    let stderr = env.fails(&["send", "triage", "hi"]);
+    assert!(
+        stderr.contains("cannot tell whether triage in t9 resumed session kept"),
+        "{stderr}"
+    );
+    assert!(
+        env.calls().iter().all(|call| call[0] != "send"),
+        "{:?}",
+        env.calls()
+    );
+    assert_eq!(env.runs().len(), 1);
+    assert_eq!(env.session("triage").as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_claude_print_bot_gets_each_message_as_its_prompt() {
+    let env = Env::new();
+    env.ok(&["new", "oneshot", "--", "claude", "-p"]);
+    env.ok(&["send", "oneshot", "one"]);
+    env.ok(&["send", "oneshot", "two"]);
+    assert_eq!(env.session("oneshot"), None);
+    let runs = env.runs();
+    let dash = runs[1].iter().position(|arg| arg == "--").unwrap();
+    let prompt = runs[1].last().unwrap();
+    assert_eq!(runs[1][dash + 1..], strings(&["claude", "-p", prompt]));
+    assert!(prompt.ends_with("\\[hc-inbox] \"two\""), "{prompt}");
+    assert!(env.calls().iter().all(|call| call[0] != "send"));
+    assert!(
+        env.ok(&["show", "oneshot"])
+            .contains("session  new for each start, since the command's -p"),
+    );
+    env.ok(&["reset", "oneshot"]);
 }
 
 #[test]

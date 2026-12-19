@@ -351,9 +351,11 @@ the bot's folder, like the lock, so `new --from` doesn't copy it; `new` and `rm`
 `session.resume` instead, with no prompt: the session already has SOUL.md. Both go among the command's options: before
 its `--` if it has one, so the agent reads them as flags, with the prompt still after it.
 
-A resumed bot gets the message typed with `hc send`, as a running bot does, once hc-bot has checked it as after any
-start (and waited out its boot, as for a bot still starting). So an agent that ends while resuming has never seen
-the message. If it finished with a non-zero exit code and its screen shows `session.missing` with the id in place of
+A resumed bot gets the message typed with `hc send`, as a running bot does, so its agent must be interactive. hc-bot
+types it only once a check after the start (and after waiting out the agent's boot, as for a bot still starting)
+finds the agent itself running: a lookup that fails, a finished terminal or one revived as a shell fails the delivery
+instead, and such a shell loses the bot's label as in `send`. So an agent that ends while resuming has never seen the
+message. If it finished with a non-zero exit code and its screen shows `session.missing` with the id in place of
 `{session}`, such as Claude Code's "No conversation found with session ID: <id>", the saved id is deleted and the bot
 starts in a new session with SOUL.md and the message. Any other end keeps the session and fails the delivery, which
 the server tries again; the error points to `hc read` and to `reset`. Without `missing`, hc-bot never replaces a
@@ -363,7 +365,9 @@ Without `[session]`, a command whose program is `claude` uses `--session-id {ses
 that message, unless its options already pick a session (`-c`, `--continue`, `-r`, `--resume`, `--session-id`,
 `--fork-session`, `--from-pr`, `--teleport`, alone or among short flags such as `-pc`): Claude Code refuses a second
 choice, so such a bot starts as its command says, `show` says to remove the flag to let hc-bot resume it, and `reset`
-refuses before stopping the bot, since it would start in the same session. Other
+refuses before stopping the bot, since it would start in the same session. Nor does a `claude` command with `-p` or
+`--print`: in print mode each message must be the prompt, so such a bot starts afresh each time with SOUL.md and the
+message, as before. Other
 agents start afresh each time, as does any bot whose `session.resume` is empty. When `resume` is not empty, both lists
 must contain `{session}`.
 
