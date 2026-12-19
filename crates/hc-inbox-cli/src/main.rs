@@ -264,6 +264,9 @@ struct AnswerArgs {
     /// Finish the message: status done, resolution answered
     #[arg(long)]
     done: bool,
+    /// Finish the message without answering it: status done, resolution dismissed
+    #[arg(long, conflicts_with = "done")]
+    dismiss: bool,
     /// Apply only if the message is still at this version, as a number or as `show` prints it
     /// (v3)
     #[arg(long, value_name = "N", value_parser = parse_version)]
@@ -501,8 +504,8 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
         }
         Command::Answer(args) => {
             let answers = args::answers(sub, &args.flags)?;
-            if answers.is_empty() && !args.done {
-                bail!("give a --question to answer, or --done");
+            if answers.is_empty() && !args.done && !args.dismiss {
+                bail!("give a --question to answer, --done or --dismiss");
             }
             let message = client.answer(
                 &args.id,
@@ -510,6 +513,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
                     if_version: args.if_version,
                     answers,
                     done: args.done,
+                    dismiss: args.dismiss,
                 },
             )?;
             print_changed(out, &message, json)

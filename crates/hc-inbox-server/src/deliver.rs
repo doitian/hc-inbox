@@ -38,8 +38,15 @@ const MAX_ERROR: usize = 500;
 /// An inbox line typed into a terminal is kept to this many bytes: a program argument is limited (128 KiB on Linux),
 /// and the receiver reads the whole message with `hc-inbox-cli show`.
 const MAX_TYPED: usize = 16 * 1024;
-/// The keys a delivery too long to type still carries: enough to fetch the rest.
-const ENVELOPE_KEYS: &[&str] = &["id", "version", "status", "in_reply_to", "reply_to"];
+/// The keys a delivery too long to type still carries: enough to fetch the rest, and how a reply finished the message.
+const ENVELOPE_KEYS: &[&str] = &[
+    "id",
+    "version",
+    "status",
+    "resolution",
+    "in_reply_to",
+    "reply_to",
+];
 /// The first wait before trying again to record an attempt the database refused.
 const RECORD_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RECORD_BACKOFF: Duration = Duration::from_secs(60);
@@ -619,6 +626,7 @@ mod tests {
         let reply = serde_json::json!({
             "in_reply_to": "msg_1",
             "from": { "kind": "user" },
+            "resolution": "answered",
             "answers": [{ "question": "q1", "other": "<$".repeat(40 * 1024) }],
             "reply_to": "hc-inbox-cli reply msg_1 --text …",
         })
@@ -629,6 +637,7 @@ mod tests {
             serde_json::from_str(line.strip_prefix(terminal::INBOX_PREFIX).unwrap()).unwrap();
         assert_eq!(shown["in_reply_to"], "msg_1");
         assert_eq!(shown["reply_to"], "hc-inbox-cli reply msg_1 --text …");
+        assert_eq!(shown["resolution"], "answered");
         assert_eq!(shown["truncated"], true);
         assert!(shown.get("answers").is_none());
     }

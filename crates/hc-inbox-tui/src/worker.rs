@@ -229,6 +229,7 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
                     if_version: Some(replied.version),
                     answers: Vec::new(),
                     done: true,
+                    dismiss: false,
                 },
             )
         }

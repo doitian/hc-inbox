@@ -279,6 +279,18 @@ async fn publish_update_answer_and_reply() {
     assert_eq!(entry["event"], "replied");
     assert_eq!(entry["reply"]["from"]["address"], "triage");
     assert_eq!(entry["reply"]["text"], "Waiting until 5pm.");
+
+    let asked = server
+        .ok(&["publish", "--title", "Ship it?", "--to", "user"])
+        .await
+        .trim()
+        .to_string();
+    let line = server.ok(&["answer", &asked, "--dismiss"]).await;
+    assert_eq!(line, format!("{asked} v2 done (dismissed)\n"));
+    let shown = server.ok(&["show", &asked]).await;
+    assert!(shown.contains("answered  [] (dismissed)"), "{shown}");
+    let both = server.run(&["answer", &asked, "--dismiss", "--done"]).await;
+    assert_eq!(both.status.code(), Some(2));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -621,13 +633,27 @@ async fn a_bot_triages_a_forwarded_message_and_the_answer_comes_back() {
     );
 
     let hc_log = std::fs::read_to_string(dir.join("hc.log")).unwrap();
-    let line = hc_log
-        .trim()
-        .strip_prefix(hc_inbox_proto::terminal::INBOX_PREFIX)
-        .unwrap();
-    let reply: Value = serde_json::from_str(line).unwrap();
-    assert_eq!(reply["from"]["address"], "triage");
-    assert_eq!(reply["text"], "Rolled back.");
+    let typed: Vec<Value> = hc_log
+        .lines()
+        .map(|line| {
+            let line = line
+                .strip_prefix(hc_inbox_proto::terminal::INBOX_PREFIX)
+                .unwrap();
+            serde_json::from_str(line).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        typed.len(),
+        2,
+        "the user's answer, then the bot's reply: {hc_log}"
+    );
+    assert_eq!(
+        typed[0], lines[1],
+        "the sender hears the answer as the bot does"
+    );
+    assert_eq!(typed[0]["resolution"], "answered");
+    assert_eq!(typed[1]["from"]["address"], "triage");
+    assert_eq!(typed[1]["text"], "Rolled back.");
 }
 
 /// An `hc` that knows the machines d7l (connected, its server at `remote`, reached with the

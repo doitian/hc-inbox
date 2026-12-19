@@ -338,7 +338,8 @@ impl Store {
     }
 
     pub fn answer(&self, id: &str, request: AnswerRequest) -> Result<Message> {
-        if request.answers.is_empty() && !request.done {
+        let finish = request.resolution();
+        if request.answers.is_empty() && finish.is_none() {
             return Err(StoreError::Invalid("no answers".into()));
         }
         self.update(id, request.if_version, |message| {
@@ -346,18 +347,19 @@ impl Store {
             message
                 .record_answers(&request.answers)
                 .map_err(StoreError::Invalid)?;
-            if request.done {
+            if finish.is_some() {
                 message.status = Status::Done;
-                message.resolution = Some(Resolution::Answered);
+                message.resolution = finish;
             }
             if *message == before {
                 return Ok(None);
             }
-            let send = if request.done {
+            let send = if finish.is_some() {
                 Send::Reply(Reply {
                     in_reply_to: message.id.clone(),
                     from: Address::user(),
                     original_sender: message.sender.clone(),
+                    resolution: finish,
                     answers: message.answers.clone(),
                     text: None,
                     reply_to: reply_command(&message.id),
@@ -368,7 +370,8 @@ impl Store {
             Ok(Some(Change {
                 event: HistoryEvent::Answered {
                     answers: request.answers,
-                    done: request.done,
+                    done: finish.is_some(),
+                    dismissed: request.dismiss,
                 },
                 send,
             }))
@@ -387,6 +390,7 @@ impl Store {
                 in_reply_to: message.id.clone(),
                 from,
                 original_sender: message.sender.clone(),
+                resolution: None,
                 answers: request.answers,
                 text,
                 reply_to: reply_command(&message.id),
@@ -735,13 +739,16 @@ fn message_deliveries(message: &Message, to: &[Address]) -> Result<Vec<Delivery>
         .collect())
 }
 
-/// A reply goes to every subscriber but the user and whoever wrote it. A reply from anyone but the user also goes to
-/// the message's original sender, so a bot that handled the user's answer can report back to it.
+/// A reply goes to the message's sender and its subscribers, except the user and whoever wrote it, so whoever asked
+/// the user hears the answer without subscribing. The sender is left out of a reply that tells it nothing: one
+/// without text or answers that finishes a message it doesn't wait on, such as a notice the user marks done.
 fn reply_deliveries(message: &Message, reply: &Reply) -> Result<Vec<Delivery>> {
-    let sender = message
-        .sender
-        .iter()
-        .filter(|_| reply.from.kind != AddressKind::User);
+    let tells_sender = reply.text.is_some()
+        || !reply.answers.is_empty()
+        || reply
+            .resolution
+            .is_some_and(|resolution| message.sender_awaits(resolution));
+    let sender = message.sender.iter().filter(|_| tells_sender);
     let mut targets: Vec<&Address> = Vec::new();
     for target in sender.chain(&message.subscribers) {
         if target.kind != AddressKind::User
@@ -781,7 +788,7 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 
     use super::*;
-    use hc_inbox_proto::{AddressKind, Answer, Question};
+    use hc_inbox_proto::{AddressKind, Answer, Question, ReviewRequest};
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
@@ -1155,6 +1162,7 @@ mod tests {
                         note: None,
                     }],
                     done: true,
+                    dismiss: false,
                 },
             )
             .unwrap();
@@ -1342,6 +1350,7 @@ mod tests {
                         note: None,
                     }],
                     done: false,
+                    dismiss: false,
                 },
             )
             .unwrap();
@@ -1356,18 +1365,25 @@ mod tests {
             )
             .unwrap();
         let queued = store.deliveries().unwrap();
-        assert_eq!(targets(&store), [("bot:triage".into(), true)]);
+        assert_eq!(
+            targets(&store),
+            [("hc:t12".into(), true), ("bot:triage".into(), true)],
+            "the user's answer reaches the sender too"
+        );
         let reply: Reply = serde_json::from_str(&queued[0].body).unwrap();
         assert_eq!(reply.from, Address::user());
         assert_eq!(reply.original_sender, message.sender);
+        assert_eq!(reply.resolution, Some(Resolution::Answered));
         assert_eq!(reply.answers[0].other.as_deref(), Some("yes"));
         assert_eq!(
             reply.reply_to,
             format!("hc-inbox-cli reply {} --text …", message.id)
         );
-        store
-            .record_attempt(queued[0].seq, Outcome::Delivered)
-            .unwrap();
+        for delivery in queued {
+            store
+                .record_attempt(delivery.seq, Outcome::Delivered)
+                .unwrap();
+        }
 
         store
             .reply(
@@ -1380,6 +1396,257 @@ mod tests {
             )
             .unwrap();
         assert_eq!(targets(&store), [("hc:t12".into(), true)]);
+    }
+
+    fn question() -> Question {
+        Question {
+            id: String::new(),
+            prompt: "Ok?".into(),
+            context: None,
+            choices: vec!["Yes".into(), "No".into()],
+            recommended: None,
+            multi: false,
+        }
+    }
+
+    /// A message from the agent in `t12` for the user alone, as `publish --to user --status pending` sends it.
+    fn from_agent(store: &Store, request: PublishRequest) -> Message {
+        store
+            .publish(PublishRequest {
+                title: "t".into(),
+                sender: Some(Address::new(AddressKind::Hc, "t12")),
+                subscribers: vec![Address::user()],
+                status: Some(Status::Pending),
+                ..request
+            })
+            .unwrap()
+            .0
+    }
+
+    fn finish(store: &Store, id: &str, dismiss: bool) -> Message {
+        store
+            .answer(
+                id,
+                AnswerRequest {
+                    done: !dismiss,
+                    dismiss,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    }
+
+    /// The replies queued, as (to, resolution), dropped from the queue as delivered.
+    fn replies(store: &Store) -> Vec<(String, Option<Resolution>)> {
+        store
+            .deliveries()
+            .unwrap()
+            .into_iter()
+            .map(|delivery| {
+                assert!(delivery.reply);
+                let reply: Reply = serde_json::from_str(&delivery.body).unwrap();
+                store
+                    .record_attempt(delivery.seq, Outcome::Delivered)
+                    .unwrap();
+                (delivery.to.to_string(), reply.resolution)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_users_answer_reaches_a_sender_who_asked_the_user_alone() {
+        let (_dir, store) = store();
+        let message = from_agent(
+            &store,
+            PublishRequest {
+                questions: vec![question(), question()],
+                ..Default::default()
+            },
+        );
+        assert!(targets(&store).is_empty(), "the user is told in the inbox");
+        let answer = |question: &str, done| {
+            store
+                .answer(
+                    &message.id,
+                    AnswerRequest {
+                        if_version: None,
+                        answers: vec![Answer {
+                            question: question.into(),
+                            selected: vec!["Yes".into()],
+                            other: None,
+                            note: None,
+                        }],
+                        done,
+                        dismiss: false,
+                    },
+                )
+                .unwrap()
+        };
+        answer("q1", false);
+        assert!(targets(&store).is_empty(), "the message is still open");
+        let answered = answer("q2", true);
+        assert_eq!(answered.resolution, Some(Resolution::Answered));
+
+        let queued = store.deliveries().unwrap();
+        assert_eq!(targets(&store), [("hc:t12".into(), true)]);
+        let reply: Reply = serde_json::from_str(&queued[0].body).unwrap();
+        assert_eq!(reply.from, Address::user());
+        assert_eq!(reply.resolution, Some(Resolution::Answered));
+        let answers: Vec<_> = reply.answers.iter().map(|a| a.question.as_str()).collect();
+        assert_eq!(answers, ["q1", "q2"], "every answer, not only the last");
+    }
+
+    #[test]
+    fn a_dismissed_question_tells_its_sender_and_the_subscribers() {
+        let (_dir, store) = store();
+        let message = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                sender: Some(Address::new(AddressKind::Hc, "t12")),
+                subscribers: vec![Address::new(AddressKind::Bot, "triage"), Address::user()],
+                status: Some(Status::Pending),
+                questions: vec![question()],
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        store.record_attempt(1, Outcome::Delivered).unwrap();
+
+        let dismissed = finish(&store, &message.id, true);
+        assert_eq!(dismissed.status, Status::Done);
+        assert_eq!(dismissed.resolution, Some(Resolution::Dismissed));
+        assert_eq!(
+            dismissed.history.last().unwrap().event,
+            HistoryEvent::Answered {
+                answers: vec![],
+                done: true,
+                dismissed: true
+            }
+        );
+        let dismissed = Some(Resolution::Dismissed);
+        assert_eq!(
+            replies(&store),
+            [
+                ("hc:t12".into(), dismissed),
+                ("bot:triage".into(), dismissed)
+            ]
+        );
+
+        finish(&store, &message.id, true);
+        assert!(replies(&store).is_empty(), "nothing changed, nothing sent");
+    }
+
+    #[test]
+    fn a_sender_hears_how_a_message_finished_only_when_it_asked_for_something() {
+        let (_dir, store) = store();
+        let file = ReviewRequest::File {
+            path: "/plan.md".into(),
+            terminal: None,
+        };
+        let diff = ReviewRequest::Diff {
+            repo: None,
+            base: Some("main".into()),
+            commit: None,
+            pr: None,
+            staged: false,
+            unstaged: false,
+            uncommitted: false,
+            terminal: Some("t12".into()),
+        };
+        let to_sender = |resolution| vec![("hc:t12".to_string(), Some(resolution))];
+        let cases = [
+            ("a notice", None, false, vec![]),
+            ("a dismissed notice", None, true, vec![]),
+            (
+                "a file review approved without notes",
+                Some(file.clone()),
+                false,
+                to_sender(Resolution::Answered),
+            ),
+            (
+                "a dismissed file review",
+                Some(file),
+                true,
+                to_sender(Resolution::Dismissed),
+            ),
+            (
+                "a diff review, marked done as it opens",
+                Some(diff.clone()),
+                false,
+                vec![],
+            ),
+            (
+                "a dismissed diff review",
+                Some(diff),
+                true,
+                to_sender(Resolution::Dismissed),
+            ),
+        ];
+        for (what, review, dismiss, expected) in cases {
+            let message = from_agent(
+                &store,
+                PublishRequest {
+                    review,
+                    ..Default::default()
+                },
+            );
+            finish(&store, &message.id, dismiss);
+            assert_eq!(replies(&store), expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_users_text_reaches_the_sender_of_any_message() {
+        let (_dir, store) = store();
+        let message = from_agent(&store, PublishRequest::default());
+        store
+            .reply(
+                &message.id,
+                ReplyRequest {
+                    from: None,
+                    text: Some("Change the second step".into()),
+                    answers: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(replies(&store), [("hc:t12".into(), None)]);
+    }
+
+    #[test]
+    fn a_sender_who_subscribed_hears_once_and_the_user_is_never_sent_a_reply() {
+        let (_dir, store) = store();
+        let agent = Address::new(AddressKind::Hc, "t12");
+        let message = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                sender: Some(agent.clone()),
+                subscribers: vec![Address::user(), agent],
+                status: Some(Status::Pending),
+                questions: vec![question()],
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        store.record_attempt(1, Outcome::Delivered).unwrap();
+        finish(&store, &message.id, false);
+        assert_eq!(
+            replies(&store),
+            [("hc:t12".into(), Some(Resolution::Answered))]
+        );
+
+        let chat = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                sender: Some(Address::user()),
+                subscribers: vec![Address::user()],
+                status: Some(Status::Pending),
+                questions: vec![question()],
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        finish(&store, &chat.id, false);
+        assert!(replies(&store).is_empty());
     }
 
     #[test]

@@ -882,6 +882,7 @@ impl App {
                 if_version: Some(reviewed),
                 answers: Vec::new(),
                 done: true,
+                dismiss: false,
             }),
             Outcome::ReplyAndDone(text) => reply(text, reviewed, true),
             Outcome::Reply(text) => reply(text, reviewed, false),
@@ -972,6 +973,7 @@ impl App {
                         if_version: Some(message.version),
                         answers: Vec::new(),
                         done: true,
+                        dismiss: false,
                     }),
                 }));
             }
@@ -981,12 +983,11 @@ impl App {
                     ticket: None,
                     id: message.id.clone(),
                     label: "Dismissed".into(),
-                    request: Request::Patch(PatchRequest {
-                        if_version: message.version,
-                        ops: vec![
-                            Op::SetStatus(Status::Done),
-                            Op::SetResolution(Resolution::Dismissed),
-                        ],
+                    request: Request::Answer(AnswerRequest {
+                        if_version: Some(message.version),
+                        answers: Vec::new(),
+                        done: false,
+                        dismiss: true,
                     }),
                 }));
             }
@@ -1111,6 +1112,7 @@ impl App {
                 if_version: Some(form.version),
                 answers: vec![answer],
                 done,
+                dismiss: false,
             }),
             ticket: Some(ticket),
         };

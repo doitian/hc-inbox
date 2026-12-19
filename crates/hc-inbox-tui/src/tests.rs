@@ -634,19 +634,19 @@ fn d_finishes_and_x_dismisses_with_the_known_version() {
             if_version: Some(4),
             answers: Vec::new(),
             done: true,
+            dismiss: false,
         })
     );
     let dismissed = job(press(&mut app, "x"));
-    let Request::Patch(patch) = dismissed.request else {
-        panic!("x patches");
-    };
-    assert_eq!(patch.if_version, 4);
     assert_eq!(
-        patch.ops,
-        [
-            Op::SetStatus(Status::Done),
-            Op::SetResolution(Resolution::Dismissed)
-        ]
+        dismissed.request,
+        Request::Answer(AnswerRequest {
+            if_version: Some(4),
+            answers: Vec::new(),
+            done: false,
+            dismiss: true,
+        }),
+        "as the user's answer, so whoever waits on the message is told"
     );
 }
 
@@ -862,7 +862,8 @@ fn a_review_that_reports_nothing_marks_the_message_done_once_open() {
         AnswerRequest {
             if_version: Some(4),
             answers: Vec::new(),
-            done: true
+            done: true,
+            dismiss: false,
         }
     );
     assert!(!app.is_reviewing("m1"));

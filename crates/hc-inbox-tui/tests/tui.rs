@@ -145,6 +145,7 @@ async fn jobs_report_saves_and_conflicts() {
             if_version: Some(message.version + 5),
             answers: Vec::new(),
             done: true,
+            dismiss: false,
         }),
     };
     jobs.send(stale).unwrap();
