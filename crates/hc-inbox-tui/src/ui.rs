@@ -535,7 +535,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
             }
             let arrows = if several { "  ←/→ question" } else { "" };
             let hint = match form.focus {
-                _ if form.sending.is_some() => "sending…".to_string(),
+                _ if form.sending.is_some() => "sending…  esc close".to_string(),
                 Focus::Choices if question.multi => {
                     format!("space pick  enter send  tab note{arrows}  esc cancel")
                 }

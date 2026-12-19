@@ -506,13 +506,14 @@ that `hc-bot list --json` names as a bot's is that bot, shown by its folder's na
 
 **Answer form.** It shows one question at a time, with a tab per question marked `✓` once
 answered, and starts each from its answer when it has one. `←`/`→` move between the questions. On a question with
-choices, `j`/`k` move, `space` picks under `multi`, and the entry after the choices, "Other…", takes free text; `tab`
+choices, `j`/`k` move, `space` picks under `multi`, and the entry after the choices, "Other…", takes free text, sent
+in place of the choice, or besides the picks under `multi`; `tab`
 moves to the note on the answer and back, where every key types and the arrows still move among the choices. `enter`
 sends the answer, the note included when not blank, against the version the form last saw, and finishes the message
 when no other question is left open. The form waits for the server to save it, then moves to the next question
 without an answer, after the current one and wrapping around, and closes once none is left; a refused answer closes
 it with the error. Answering again replaces the earlier answer. `esc` leaves the note or the free text, else closes
-the form.
+the form, also while it waits.
 
 **Chat box.** In the chat box, `@` at the start of a word opens a list of those agents, filtered by the rest of the word.
 It leaves out terminals that report no status, such as a plain shell, which would get the text typed at its prompt; a

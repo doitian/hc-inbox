@@ -358,6 +358,48 @@ fn an_answer_already_given_shows_and_can_be_changed() {
 }
 
 #[test]
+fn changing_a_choice_to_other_drops_the_choice() {
+    let mut answered = rollback();
+    answered.answers = vec![Answer {
+        question: "q1".into(),
+        selected: vec!["Wait".into()],
+        other: None,
+        note: None,
+    }];
+    let mut app = app_with(vec![answered]);
+    press(&mut app, "\n");
+    app.handle_key(key(KeyCode::Left));
+    press(&mut app, "j\nnot yet");
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(
+        form(&app).focus,
+        Focus::Choices,
+        "leaving Other… leaves its text"
+    );
+    app.handle_key(key(KeyCode::Down));
+    let request = answer_request(press(&mut app, "\n"));
+    assert!(request.answers[0].selected.is_empty());
+    assert_eq!(request.answers[0].other.as_deref(), Some("not yet"));
+}
+
+#[test]
+fn a_multi_select_answer_keeps_its_other_text_wherever_the_cursor_is() {
+    let mut app = app_with(vec![message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "questions": [{ "id": "q1", "prompt": "Which?", "choices": ["A", "B"], "multi": true }],
+            "answers": [{ "question": "q1", "selected": ["A"], "other": "and C" }]
+        }),
+    )]);
+    press(&mut app, "\n");
+    assert_eq!(form(&app).entry().cursor, 2, "starts on Other…");
+    let request = answer_request(press(&mut app, "k \n"));
+    assert_eq!(request.answers[0].selected, ["A", "B"]);
+    assert_eq!(request.answers[0].other.as_deref(), Some("and C"));
+}
+
+#[test]
 fn an_answer_is_sent_against_the_version_its_prompt_opened_on() {
     let mut app = app_with(vec![rollback()]);
     press(&mut app, "\n");

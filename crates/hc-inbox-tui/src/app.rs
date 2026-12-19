@@ -144,10 +144,19 @@ impl Answering {
             .filter(|(_, picked)| **picked)
             .map(|(choice, _)| choice.clone())
             .collect();
-        let (selected, other) = if entry.cursor == self.other_index() {
-            (picked, Some(text(&entry.other)?))
-        } else if question.multi && !picked.is_empty() {
-            (picked, None)
+        let on_other = entry.cursor == self.other_index();
+        let (selected, other) = if question.multi {
+            let other = text(&entry.other);
+            if on_other && other.is_none() {
+                return None;
+            }
+            if picked.is_empty() && !on_other {
+                (vec![question.choices[entry.cursor].clone()], other)
+            } else {
+                (picked, other)
+            }
+        } else if on_other {
+            (Vec::new(), Some(text(&entry.other)?))
         } else {
             (vec![question.choices[entry.cursor].clone()], None)
         };
@@ -1032,6 +1041,9 @@ impl App {
                 let entry = &mut form.entries[form.current];
                 if let Some(delta) = movement(key, false).filter(|_| has_choices) {
                     entry.cursor = entry.cursor.saturating_add_signed(delta).min(other);
+                    if focus == Focus::Other {
+                        form.focus = Focus::Choices;
+                    }
                 } else {
                     let text = match focus {
                         Focus::Note => &mut entry.note,
