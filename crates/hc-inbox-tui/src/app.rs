@@ -1098,8 +1098,8 @@ impl App {
             self.warn(format!("Cannot open the review: {err}"));
             return None;
         }
-        if message.review.is_none() && message.body.trim().is_empty() {
-            self.warn("Nothing to review: no review request and no body");
+        if message.review.is_none() && message.body.trim().is_empty() && message.payload.is_none() {
+            self.warn("Nothing to review: no review request, body or payload");
             return None;
         }
         self.next_token += 1;

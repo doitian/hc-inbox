@@ -771,6 +771,35 @@ fn p_shows_the_raw_payload_in_place_of_the_body_until_the_selection_moves() {
 }
 
 #[test]
+fn a_json_body_and_a_string_payload_holding_json_show_indented() {
+    let mut app = app_with(vec![message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "body": "{\"ok\":false}",
+            "payload": "{\"n\":1,\"s\":\"x\"}",
+        }),
+    )]);
+    let shown = screen(&app);
+    assert!(shown.contains("││  \"ok\": false"), "{shown}");
+
+    press(&mut app, "p");
+    let shown = screen(&app);
+    assert!(shown.contains("  \"n\": 1,"), "{shown}");
+    assert!(!shown.contains("\\\""), "{shown}");
+}
+
+#[test]
+fn r_reviews_a_message_with_only_a_payload() {
+    let mut app = app_with(vec![message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({ "payload": { "n": 1 } }),
+    )]);
+    assert!(matches!(press(&mut app, "r"), Some(Effect::Review { .. })));
+}
+
+#[test]
 fn a_title_of_several_lines_shows_its_first_in_the_list_and_all_in_the_detail() {
     let app = app_with(vec![message(
         "m",

@@ -1,4 +1,4 @@
-use hc_inbox_proto::{Address, Message, ReviewRequest, Status, json};
+use hc_inbox_proto::{Address, Message, ReviewRequest, Status};
 use jiff::tz::TimeZone;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::app::{
     App, Connection, Mode, Outgoing, Typing, current_question, mention, title as chat_title,
 };
+use crate::pretty;
 use crate::worker::Agent;
 
 const HELP: &[(&str, &str)] = &[
@@ -218,13 +219,16 @@ fn detail_lines(message: &Message, show_payload: bool) -> Vec<Line<'static>> {
         match &message.payload {
             Some(payload) => {
                 out.push(Line::styled("payload (p shows the body)", dim));
-                out.extend(lines(&json::pretty(payload.get())));
+                out.extend(lines(&pretty::payload(payload.get())));
             }
             None => out.push(Line::styled("no payload (p shows the body)", dim)),
         }
     } else if !message.body.trim().is_empty() {
         out.push(Line::raw(""));
-        out.extend(lines(&message.body));
+        match pretty::json_text(&message.body) {
+            Some(json) => out.extend(lines(&json)),
+            None => out.extend(lines(&message.body)),
+        }
     }
     let current = current_question(message).map(|q| q.id.clone());
     for question in &message.questions {
