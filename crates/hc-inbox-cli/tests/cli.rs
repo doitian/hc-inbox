@@ -694,10 +694,9 @@ for word; do
   if [ -z "$shown" ]; then shown=$(basename "$word"); else shown="$shown $word"; fi
 done
 echo "$input$shown" >> '{log}'
-set -m
-PATH='{cli_dir}':/usr/bin:/bin HC_TERMINAL_ID= "$@" <&0 &
-echo $! > '{pid}'
-wait $!
+PATH='{cli_dir}':/usr/bin:/bin HC_TERMINAL_ID= exec perl -e \
+  'setpgrp(0, 0); open my $f, ">", shift or die; print $f $$; close $f; exec @ARGV or die' \
+  '{pid}' "$@"
 "#,
         log = log.display(),
         cli_dir = cli_dir.display(),
