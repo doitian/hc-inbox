@@ -2,12 +2,14 @@
 //! here.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::hc::{BOTS_SPACE, HC_ENV};
 
@@ -15,8 +17,11 @@ use crate::hc::{BOTS_SPACE, HC_ENV};
 pub const HERDR_APP_ENV: &str = "HC_INBOX_HERDR_APP";
 
 /// Herdr makes a space or tab a moment after it takes in a terminal labeled for it.
-const TRIES: u32 = 10;
 const RETRY_DELAY: Duration = Duration::from_millis(200);
+/// For all of the naming. hc-bot holds the bot's lock meanwhile, and a delivery that outlasts the server's timeout
+/// is sent again.
+const DEADLINE: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(20);
 
 pub struct HerdrApp {
     program: OsString,
@@ -48,11 +53,12 @@ impl HerdrApp {
     /// Calls the bots space `hc-bots` and the tab `name`. Best effort: it warns, never fails, so a delivery doesn't
     /// depend on the window.
     pub fn name_tab(&self, tab: &str, name: &str) {
+        let deadline = Instant::now() + DEADLINE;
         for (command, id, name) in [
             ("space.rename", BOTS_SPACE, BOTS_SPACE),
             ("tab.rename", tab, name),
         ] {
-            match self.rename(command, id, name) {
+            match self.rename(command, id, name, deadline) {
                 Outcome::Done => {}
                 Outcome::NoWindow | Outcome::Missing => return,
                 Outcome::Failed(err) => {
@@ -63,29 +69,17 @@ impl HerdrApp {
         }
     }
 
-    fn rename(&self, command: &str, id: &str, name: &str) -> Outcome {
-        let mut tries = 0;
+    fn rename(&self, command: &str, id: &str, name: &str, deadline: Instant) -> Outcome {
+        // One JSON object: herdr-app reads a `--name` that looks like JSON, such as 123, as that value.
+        let args = json!({ "id": id, "name": name }).to_string();
         loop {
-            tries += 1;
-            let output = match Command::new(&self.program)
-                .args(["do", command, "--id", id, "--name", name])
-                .stdin(Stdio::null())
-                .output()
-            {
+            let (success, stdout, stderr) = match self.run(&["do", command, &args], deadline) {
                 Ok(output) => output,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Outcome::Missing,
-                Err(err) => {
-                    return Outcome::Failed(format!(
-                        "cannot run {}: {err}",
-                        Path::new(&self.program).display()
-                    ));
-                }
+                Err(outcome) => return outcome,
             };
-            if output.status.success() {
+            if success {
                 return Outcome::Done;
             }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
             let Ok(ErrorBody { error }) = serde_json::from_str(stdout.trim()) else {
                 if stderr.contains("no Herdr window") {
                     return Outcome::NoWindow;
@@ -98,12 +92,73 @@ impl HerdrApp {
                 return Outcome::Failed(format!("herdr-app {command}: {}", text.trim()));
             };
             let not_there_yet = error.starts_with("no space ") || error.starts_with("no tab ");
-            if !not_there_yet || tries >= TRIES {
+            if !not_there_yet || Instant::now() + RETRY_DELAY >= deadline {
                 return Outcome::Failed(format!("herdr-app {command}: {error}"));
             }
             thread::sleep(RETRY_DELAY);
         }
     }
+
+    /// Whether it succeeded, and its stdout and stderr. One still running at `deadline` is killed.
+    fn run(&self, args: &[&str], deadline: Instant) -> Result<(bool, String, String), Outcome> {
+        let mut child = match Command::new(&self.program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(Outcome::Missing),
+            Err(err) => {
+                return Err(Outcome::Failed(format!(
+                    "cannot run {}: {err}",
+                    Path::new(&self.program).display()
+                )));
+            }
+        };
+        // herdr-app prints a line or two, which fits in the pipes, so it can finish before they are read.
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Outcome::Failed(format!(
+                        "herdr-app {} gave no answer in {}s",
+                        args[1],
+                        DEADLINE.as_secs()
+                    )));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Outcome::Failed(format!("herdr-app {}: {err}", args[1])));
+                }
+            }
+        };
+        Ok((
+            status.success(),
+            read_all(&mut child, true),
+            read_all(&mut child, false),
+        ))
+    }
+}
+
+fn read_all(child: &mut Child, stdout: bool) -> String {
+    let mut bytes = Vec::new();
+    let _ = match stdout {
+        true => child
+            .stdout
+            .take()
+            .map(|mut pipe| pipe.read_to_end(&mut bytes)),
+        false => child
+            .stderr
+            .take()
+            .map(|mut pipe| pipe.read_to_end(&mut bytes)),
+    };
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn beside_hc(hc: OsString) -> Option<OsString> {

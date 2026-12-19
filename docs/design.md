@@ -331,14 +331,17 @@ where it is. Closing a bot's tab in Herdr ends the bot, and the next message sta
 
 Labels give the space and tab only ids, and Herdr calls a space nobody named after its first terminal's folder and a
 tab by its number. So each time hc-bot starts or labels a bot it runs
-`herdr-app do space.rename --id hc-bots --name hc-bots` and `herdr-app do tab.rename --id <tab> --name <folder>`, where
-`<folder>` is the base name of the bot's folder. Herdr keeps no name for a space it closed, so the space is named again
-on every start. Herdr makes the space and tab a moment after it takes in the terminal, so a rename that finds no such
-space or tab yet is tried again, up to 10 times 200 ms apart. Naming is best effort: with no `herdr-app` or no open
-window it does nothing, and any other failure is a warning, never a failed delivery. A bot started while no window is
-open shows up unnamed when one opens. `herdr-app` is `$HC_INBOX_HERDR_APP`, else the one next to `$HC_INBOX_HC` (the
-server's configured `hc`, as a service's `PATH` lacks both), else `herdr-app` on `PATH`. It finds the window
-through `$HERDR_APP_HOME`, else the `XDG_*` config folder, which the service copies from the installing shell.
+`herdr-app do space.rename '{"id":"hc-bots","name":"hc-bots"}'` and
+`herdr-app do tab.rename '{"id":"<tab>","name":"<folder>"}'`, where `<folder>` is the base name of the bot's folder.
+The arguments go as one JSON object because `herdr-app` reads a `--name` that looks like JSON, such as `123`, as that
+value. Herdr keeps no name for a space it closed, so the space is named again on every start. Herdr makes the space and
+tab a moment after it takes in the terminal, so a rename that finds no such space or tab yet is tried again 200 ms
+later. Naming is best effort and has 5 seconds in all: hc-bot holds the bot's lock meanwhile, and a delivery that
+outlasts the server's timeout is sent again. A `herdr-app` still running then is killed. With no `herdr-app` or no open
+window naming does nothing, and any other failure is a warning, never a failed delivery. A bot started while no window
+is open shows up unnamed when one opens. `herdr-app` is `$HC_INBOX_HERDR_APP`, else the one next to `$HC_INBOX_HC` (the
+server's configured `hc`, as a service's `PATH` lacks both), else `herdr-app` on `PATH`. It finds the window through
+`$HERDR_APP_HOME`, else the `XDG_*` config folder. The service keeps all three from the installing shell.
 
 Each message is typed as one line, `\[hc-inbox] ` followed by the message as JSON, escaped as the Security section
 says. The prefix tells a bot that the line is inbox input, not something a person typed.
@@ -482,6 +485,8 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
 - The service runs `hc-inbox-server --config <file>` with the given config or the default one (created empty if
   missing), as an absolute path resolved where `install` runs, in the home folder, with `HC_INBOX_SOCKET` set to the socket the server uses when the config sets none,
   and with the variables that decide where the database and hc's own files are (`HC_SESSION`, `HC_SOCKET`, `XDG_*`)
+  and how hc-bot reaches the Herdr window (`HERDR_APP_HOME`, `HC_INBOX_HERDR_APP`, the latter looked up on `PATH`
+  when it is a bare name)
   copied from the installing shell when set (made absolute, except `HC_SESSION`), so it listens where clients look.
   Secrets are never copied: a service reads them from `token_file` and `http_secret_file`.
 - `start`, `stop` and `status` read the installed service's config each time, as the server does when it starts, so

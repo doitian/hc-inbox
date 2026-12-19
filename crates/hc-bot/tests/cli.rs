@@ -49,7 +49,7 @@ esac
 "#;
 
 /// Records its arguments like the fake `hc`. It answers that the space is not there yet as many times as
-/// `herdr-notyet` has lines, and `herdr.err` or `herdr.stderr` as a failure.
+/// `herdr-notyet` has lines, never with `herdr.hang`, and `herdr.err` or `herdr.stderr` as a failure.
 const FAKE_HERDR_APP: &str = r#"#!/bin/sh
 dir=$FAKE_HC
 n=$(ls "$dir/herdr" | wc -l | tr -d ' ')
@@ -57,6 +57,7 @@ printf '%s\0' "$@" > "$dir/herdr/$(printf %03d "$n")"
 if [ -f "$dir/herdr-notyet" ] && [ "$n" -lt "$(wc -l < "$dir/herdr-notyet")" ]; then
   echo '{"error":"no space \"hc-bots\""}'; exit 1
 fi
+if [ -f "$dir/herdr.hang" ]; then exec sleep 30; fi
 if [ -f "$dir/herdr.err" ]; then cat "$dir/herdr.err"; exit 1; fi
 if [ -f "$dir/herdr.stderr" ]; then cat "$dir/herdr.stderr" >&2; exit 2; fi
 echo '{"ok":true}'
@@ -915,9 +916,10 @@ fn the_slack_triage_example_is_a_bot() {
 }
 
 fn renames(tab: &str, name: &str) -> Vec<Vec<String>> {
+    let args = |id: &str, name: &str| serde_json::json!({ "id": id, "name": name }).to_string();
     vec![
-        strings(&["do", "space.rename", "--id", "hc-bots", "--name", "hc-bots"]),
-        strings(&["do", "tab.rename", "--id", tab, "--name", name]),
+        strings(&["do", "space.rename", &args("hc-bots", "hc-bots")]),
+        strings(&["do", "tab.rename", &args(tab, name)]),
     ]
 }
 
@@ -1018,4 +1020,38 @@ fn herdr_app_is_found_next_to_the_configured_hc() {
         .unwrap();
     assert!(output.status.success());
     assert_eq!(env.herdr_calls().len(), 2);
+}
+
+#[test]
+fn a_folder_name_that_reads_as_json_stays_a_string() {
+    let env = Env::new();
+    env.new_bot("123", "Count.\n");
+    env.ok(&["send", "123", "hi"]);
+    let tab = run_tab(&env.calls());
+    let calls = env.herdr_calls();
+    assert_eq!(calls, renames(&tab, "123"));
+    let args: serde_json::Value = serde_json::from_str(&calls[1][2]).unwrap();
+    assert_eq!(args["name"], "123");
+}
+
+#[test]
+fn a_herdr_app_that_never_answers_is_ended_and_the_message_still_delivered() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("herdr.hang", "");
+    let started = Instant::now();
+    let output = env.run(&["send", "triage", "hi"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "started triage in t9 with the message\n"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("gave no answer"), "{stderr}");
+    assert_eq!(env.herdr_calls().len(), 1);
 }
