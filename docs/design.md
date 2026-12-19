@@ -233,8 +233,9 @@ The keys of a `[[feed]]` table:
 | `ack`                     | `websocket`: the hc-inbox-webhook protocol (default `true`); `false` makes each text frame an item |
 
 A template sees the item's top-level keys as variables, and the whole item as `item`; a key an item lacks, and any
-key below it, renders empty. A number that neither a 64-bit integer nor an `f64` holds exactly is the string of its
-digits as written, so a large id renders whole; values nested more than 128 deep are their compact JSON text. A
+key below it, renders empty. An integer that fits 64 bits is an integer, and a number with a fraction or an exponent is
+an `f64` when that is the same decimal value (`1e3` and `1.0e3` are both 1000); any other number (an integer beyond 64
+bits, a float that would round or underflow) is the string of its digits as written, so a large id renders whole; values nested more than 128 deep are their compact JSON text. A
 template that fails on an item (such as adding a number to a string) is logged and the field falls back to its
 default; one that doesn't compile stops the server at startup. A URL is kept only when it is an `http(s)` URL, and is
 stored as parsed, escaped where it must be (a space becomes `%20`), so it reads as one link. For example, a Slack message's link, with the workspace's domain written in:

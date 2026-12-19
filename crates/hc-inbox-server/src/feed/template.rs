@@ -94,6 +94,9 @@ fn exact(raw: &RawValue, depth: usize) -> Value {
     parsed.unwrap_or_else(|| Value::String(text.to_string()))
 }
 
+/// An integer that fits 64 bits as an integer; a number with a fraction or an exponent as
+/// an `f64` when that is the same decimal value, so `1e3` and `1.0e3` are both 1000; any
+/// other number (an integer beyond 64 bits, a float that rounds or underflows) as its text.
 fn number(text: &str) -> Value {
     if let Ok(n) = text.parse::<i64>() {
         return n.into();
@@ -101,16 +104,38 @@ fn number(text: &str) -> Value {
     if let Ok(n) = text.parse::<u64>() {
         return n.into();
     }
-    let mantissa = text.split(['e', 'E']).next().unwrap_or_default();
-    let digits = mantissa
-        .chars()
-        .filter(char::is_ascii_digit)
-        .skip_while(|&digit| digit == '0')
-        .count();
-    match text.parse::<f64>() {
-        Ok(n) if mantissa.contains('.') && digits <= 15 && n.is_finite() => n.into(),
-        _ => Value::String(text.to_string()),
+    if text.contains(['.', 'e', 'E'])
+        && let Ok(n) = text.parse::<f64>()
+        && n.is_finite()
+        && decimal(text).is_some_and(|value| decimal(&format!("{n:e}")) == Some(value))
+    {
+        return n.into();
     }
+    Value::String(text.to_string())
+}
+
+/// A JSON number's decimal value as its sign, its digits without leading or trailing zeros,
+/// and the power of ten of their last; zero is `(negative, "", 0)`.
+fn decimal(text: &str) -> Option<(bool, String, i64)> {
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let trimmed = digits.trim_end_matches('0');
+    let exponent = exponent
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
+    let trimmed = trimmed.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some((negative, String::new(), 0));
+    }
+    Some((negative, trimmed.to_string(), exponent))
 }
 
 #[cfg(test)]
@@ -131,6 +156,16 @@ mod tests {
                 -3, 18446744073709551615u64, 1.5, "18446744073709551617", "1e400",
                 "0.1000000000000000055511"
             ]})
+        );
+        assert_eq!(
+            exact_text(r#"[1.0e-400, 2.0e-400, 1e-400, 5e-324, 4.9e-324, 0.1, 1.10, -0.0]"#),
+            serde_json::json!([
+                "1.0e-400", "2.0e-400", "1e-400", 5e-324, "4.9e-324", 0.1, 1.1, -0.0
+            ])
+        );
+        assert_eq!(
+            exact_text(r#"[1e3, 1.0e3, 1E+3, 10.00e2, 2.5e-3]"#),
+            serde_json::json!([1000.0, 1000.0, 1000.0, 1000.0, 0.0025])
         );
         assert_eq!(
             exact_text(r#"[true, null, "s"]"#),

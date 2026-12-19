@@ -306,6 +306,11 @@ mod tests {
             url(r#"{"id":18446744073709551617,"n":1}"#),
             "https://x.example/items/18446744073709551617?n=1"
         );
+        assert_ne!(
+            url(r#"{"id":1.0e-400,"n":1}"#),
+            url(r#"{"id":2.0e-400,"n":1}"#)
+        );
+        assert_eq!(url(r#"{"id":1,"n":1.0e3}"#), url(r#"{"id":1,"n":1e3}"#),);
     }
 
     #[test]
