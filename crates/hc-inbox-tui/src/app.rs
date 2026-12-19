@@ -319,6 +319,9 @@ pub struct App {
     reviews: HashMap<String, Waiting>,
     next_token: u64,
     pub detail_scroll: u16,
+    /// The message showing its raw payload in place of its body, so another one selected
+    /// shows its body.
+    payload_shown: Option<String>,
     /// The recipients of the chat box when it was last closed, for when it opens again.
     chat_recipients: Vec<Address>,
     /// Chat messages the server hasn't confirmed yet, by token.
@@ -343,6 +346,7 @@ impl App {
             reviews: HashMap::new(),
             next_token: 0,
             detail_scroll: 0,
+            payload_shown: None,
             chat_recipients: Vec::new(),
             sending: HashMap::new(),
             held: None,
@@ -376,6 +380,10 @@ impl App {
 
     pub fn message(&self, id: &str) -> Option<&Message> {
         self.messages.iter().find(|message| message.id == id)
+    }
+
+    pub fn shows_payload(&self, id: &str) -> bool {
+        self.payload_shown.as_deref() == Some(id)
     }
 
     pub fn is_reviewing(&self, id: &str) -> bool {
@@ -631,6 +639,11 @@ impl App {
             }
             KeyCode::PageUp | KeyCode::Char('b') => {
                 self.detail_scroll = self.detail_scroll.saturating_sub(10)
+            }
+            KeyCode::Char('p') => {
+                let id = self.selected()?.id.clone();
+                self.payload_shown = (self.payload_shown.as_ref() != Some(&id)).then_some(id);
+                self.detail_scroll = 0;
             }
             KeyCode::Esc => self.notice = None,
             KeyCode::Enter => return self.start_answer(),

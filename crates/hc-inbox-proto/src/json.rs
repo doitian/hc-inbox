@@ -26,9 +26,86 @@ pub fn compact(json: &str) -> String {
     compact
 }
 
+/// Indents JSON two spaces a level with a space after each colon, keeping each value as
+/// written, so a number keeps every digit.
+pub fn pretty(json: &str) -> String {
+    let compact = compact(json);
+    let mut pretty = String::with_capacity(compact.len() * 2);
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let newline = |pretty: &mut String, depth: usize| {
+        pretty.push('\n');
+        pretty.extend(std::iter::repeat_n("  ", depth));
+    };
+    let mut chars = compact.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            pretty.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                pretty.push(c);
+            }
+            '{' | '[' => {
+                pretty.push(c);
+                match chars.next_if(|next| matches!(next, '}' | ']')) {
+                    Some(close) => pretty.push(close),
+                    None => {
+                        depth += 1;
+                        newline(&mut pretty, depth);
+                    }
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut pretty, depth);
+                pretty.push(c);
+            }
+            ',' => {
+                pretty.push(c);
+                newline(&mut pretty, depth);
+            }
+            ':' => pretty.push_str(": "),
+            c => pretty.push(c),
+        }
+    }
+    pretty
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compact;
+    use super::{compact, pretty};
+
+    #[test]
+    fn pretty_indents_and_keeps_every_value() {
+        let json = r#"{"a": [18446744073709551617, 1.50, {}, []], "s": "x, {y}: \"z\" ", "o": {"k": null}}"#;
+        assert_eq!(
+            pretty(json),
+            r#"{
+  "a": [
+    18446744073709551617,
+    1.50,
+    {},
+    []
+  ],
+  "s": "x, {y}: \"z\" ",
+  "o": {
+    "k": null
+  }
+}"#
+        );
+        assert_eq!(pretty(r#""text""#), r#""text""#);
+    }
 
     #[test]
     fn compact_keeps_strings_and_numbers() {

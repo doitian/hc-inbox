@@ -1,4 +1,4 @@
-use hc_inbox_proto::{Address, Message, ReviewRequest, Status};
+use hc_inbox_proto::{Address, Message, ReviewRequest, Status, json};
 use jiff::tz::TimeZone;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -23,6 +23,7 @@ const HELP: &[(&str, &str)] = &[
     ("c", "chat: send text to agents picked with @"),
     ("d", "mark done"),
     ("x", "dismiss"),
+    ("p", "show the raw payload, or the body again"),
     ("a", "show triage and done too"),
     ("space/b", "scroll the message"),
     ("q", "quit"),
@@ -46,6 +47,19 @@ fn lines(text: &str) -> impl Iterator<Item = Line<'static>> + '_ {
     text.trim_end()
         .split('\n')
         .map(|line| Line::raw(clean(line.strip_suffix('\r').unwrap_or(line))))
+}
+
+/// A title's first line that isn't blank, marked when more follow.
+fn title_line(title: &str) -> String {
+    let mut lines = title
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = clean(lines.next().unwrap_or_default());
+    match lines.next() {
+        Some(_) => format!("{first} …"),
+        None => first,
+    }
 }
 
 fn address(address: &Address) -> String {
@@ -112,7 +126,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
                 marks.push_str("… ");
             }
             spans.push(Span::styled(marks, Style::new().fg(Color::Cyan)));
-            spans.push(Span::raw(clean(&message.title)));
+            spans.push(Span::raw(title_line(&message.title)));
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -136,12 +150,12 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn detail_lines(message: &Message) -> Vec<Line<'static>> {
+fn detail_lines(message: &Message, show_payload: bool) -> Vec<Line<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
-    let mut out = vec![Line::styled(
-        clean(&message.title),
-        Style::new().add_modifier(Modifier::BOLD),
-    )];
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let mut out: Vec<Line> = lines(message.title.trim())
+        .map(|line| line.style(bold))
+        .collect();
     let mut state = vec![Span::styled(
         message.status.as_str(),
         status_style(message.status),
@@ -186,7 +200,24 @@ fn detail_lines(message: &Message) -> Vec<Line<'static>> {
             Style::new().fg(Color::Cyan),
         ));
     }
-    if !message.body.trim().is_empty() {
+    if let Some(url) = &message.url {
+        out.push(Line::styled(
+            clean(url),
+            Style::new()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::UNDERLINED),
+        ));
+    }
+    if show_payload {
+        out.push(Line::raw(""));
+        match &message.payload {
+            Some(payload) => {
+                out.push(Line::styled("payload (p shows the body)", dim));
+                out.extend(lines(&json::pretty(payload.get())));
+            }
+            None => out.push(Line::styled("no payload (p shows the body)", dim)),
+        }
+    } else if !message.body.trim().is_empty() {
         out.push(Line::raw(""));
         out.extend(lines(&message.body));
     }
@@ -280,7 +311,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(block, area);
         return;
     };
-    let paragraph = Paragraph::new(detail_lines(message))
+    let paragraph = Paragraph::new(detail_lines(message, app.shows_payload(&message.id)))
         .block(block)
         .wrap(Wrap { trim: false })
         .scroll((app.detail_scroll, 0));
@@ -302,7 +333,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Red),
         ),
         (None, _) => (
-            "enter answer  r review  f forward  c chat  d done  x dismiss  a all  ? help  q quit"
+            "enter answer  r review  f forward  c chat  d done  x dismiss  p payload  a all  ? help  q quit"
                 .into(),
             Style::new().fg(Color::DarkGray),
         ),
