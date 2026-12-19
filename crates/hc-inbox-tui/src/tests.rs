@@ -1232,3 +1232,122 @@ fn a_lost_connection_shows_in_the_footer() {
     assert_eq!(app.connection, Connection::Lost("refused".into()));
     assert!(screen(&app).contains("Not connected: refused"));
 }
+
+fn on(machine: &str, update: Update) -> Update {
+    Update::On {
+        machine: machine.into(),
+        update: Box::new(update),
+    }
+}
+
+fn two_machines() -> App {
+    let mut app = App::on(false, vec!["local".into(), "d7l".into()]);
+    app.update(on(
+        "local",
+        Update::Connected(vec![message("here", "2026-01-02T03:01:00Z", json!({}))]),
+    ));
+    assert_eq!(
+        app.connection,
+        Connection::Connecting,
+        "d7l hasn't loaded yet"
+    );
+    app.update(on(
+        "d7l",
+        Update::Connected(vec![message("there", "2026-01-02T03:02:00Z", json!({}))]),
+    ));
+    press(&mut app, "k");
+    app
+}
+
+#[test]
+fn several_machines_share_the_inbox_and_each_reloads_its_own() {
+    let mut app = two_machines();
+    assert_eq!(app.connection, Connection::Live);
+    let ids: Vec<&str> = app.visible().iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["there", "here"]);
+    assert_eq!(app.machine_of("there"), "d7l");
+    assert_eq!(app.machine_of("here"), "local");
+    let text = screen(&app);
+    assert!(text.contains("d7l title there"), "{text}");
+    assert!(text.contains("via cli on d7l"), "{text}");
+
+    app.update(on("d7l", Update::Disconnected("ssh timed out".into())));
+    assert_eq!(
+        app.connection,
+        Connection::Lost("d7l: ssh timed out".into())
+    );
+    app.update(on(
+        "d7l",
+        Update::Connected(vec![message("later", "2026-01-02T03:03:00Z", json!({}))]),
+    ));
+    let ids: Vec<&str> = app.visible().iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["later", "here"]);
+    assert_eq!(app.connection, Connection::Live);
+}
+
+#[test]
+fn forwarding_offers_the_agents_on_the_message_machine() {
+    let mut app = two_machines();
+    assert!(matches!(press(&mut app, "f"), Some(Effect::LoadAgents)));
+    app.update(Update::Agents(Ok(serde_json::from_value(json!([
+        { "address": "t1", "name": "here-agent", "status": "idle" },
+        { "address": "d7l/t1", "name": "there-agent", "status": "idle" }
+    ]))
+    .unwrap())));
+    let Mode::Forward(forward) = &app.mode else {
+        panic!("expected the forward list");
+    };
+    let names: Vec<_> = forward
+        .matches()
+        .iter()
+        .map(|agent| agent.name.clone().unwrap())
+        .collect();
+    assert_eq!(names, ["there-agent"]);
+    let job = job(press(&mut app, "\n"));
+    let (machine, job) = crate::route::route(job, app.machines(), app.home(), |id| {
+        app.machine_of(id).to_string()
+    })
+    .unwrap();
+    assert_eq!(machine, "d7l");
+    let Request::Patch(patch) = job.request else {
+        panic!("expected a forward");
+    };
+    let Op::AddSubscriber(address) = &patch.ops[0] else {
+        panic!("expected a forward");
+    };
+    assert_eq!(address.to_string(), "hc:t1");
+}
+
+#[test]
+fn another_machines_review_is_not_opened_here() {
+    let mut app = two_machines();
+    assert_eq!(app.selected().unwrap().id, "there");
+    assert!(press(&mut app, "r").is_none());
+    let notice = app.notice.clone().unwrap();
+    assert!(notice.error && notice.text.contains("on d7l"), "{notice:?}");
+}
+
+#[test]
+fn a_chat_sent_on_another_machine_is_placed_there_before_its_event() {
+    let mut app = two_machines();
+    press(&mut app, "c");
+    app.update(Update::Agents(Ok(serde_json::from_value(json!([
+        { "address": "d7l/t4", "name": "there-agent", "status": "idle" }
+    ]))
+    .unwrap())));
+    press(&mut app, "@there\t");
+    let token = sent(press(&mut app, "hello\n")).token;
+    let published = message(
+        "chat",
+        "2026-01-02T03:09:00Z",
+        json!({ "status": "done", "source": "tui" }),
+    );
+    app.update(on(
+        "d7l",
+        Update::Sent {
+            token,
+            result: Ok(Box::new(published)),
+        },
+    ));
+    assert_eq!(app.machine_of("chat"), "d7l");
+}

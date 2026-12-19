@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 use hc_inbox_proto::client::blocking::Client;
+use hc_inbox_proto::machine::LOCAL;
 use hc_inbox_proto::{
     Address, AddressKind, AnswerRequest, Endpoint, Event, HistoryEvent, ListQuery, Message, Op,
     PatchRequest, PublishRequest, ReplyRequest, Resolution, Status,
@@ -78,6 +79,13 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// The machine hc names in its address (`d7l/t3`), else this one.
+    pub fn machine(&self) -> &str {
+        self.address
+            .split_once('/')
+            .map_or(LOCAL, |(machine, _)| machine)
+    }
+
     /// Whether an agent runs here, one that reports its status or a bot, rather than a shell.
     pub fn is_agent(&self) -> bool {
         self.bot.is_some() || self.status.is_some()
@@ -99,6 +107,12 @@ impl Agent {
 
 #[derive(Debug)]
 pub enum Update {
+    /// `update` from the server of `machine`; the others, when not wrapped, are from the first
+    /// machine.
+    On {
+        machine: String,
+        update: Box<Update>,
+    },
     /// Every message the screen shows, after a (re)connect.
     Connected(Vec<Message>),
     Event(Box<Event>),
@@ -280,13 +294,17 @@ fn conflict(current: Message) -> hc_inbox_proto::client::Error {
     }
 }
 
-/// Loads the messages and follows the event stream, reconnecting with backoff, until the
-/// receiver of `updates` is gone.
-pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
+/// Loads the messages of `machine`'s server and follows its event stream, reconnecting with
+/// backoff, until the receiver of `updates` is gone.
+pub fn follow(machine: String, endpoint: Endpoint, updates: Sender<Update>) {
+    let on = |update: Update| Update::On {
+        machine: machine.clone(),
+        update: Box::new(update),
+    };
     let client = match Client::new(endpoint) {
         Ok(client) => client,
         Err(err) => {
-            let _ = updates.send(Update::Disconnected(err.to_string()));
+            let _ = updates.send(on(Update::Disconnected(err.to_string())));
             return;
         }
     };
@@ -295,14 +313,14 @@ pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
         let reason = match connect(&client) {
             Ok((messages, events)) => {
                 wait = RECONNECT_FIRST;
-                if updates.send(Update::Connected(messages)).is_err() {
+                if updates.send(on(Update::Connected(messages))).is_err() {
                     return;
                 }
                 let mut reason = "the server closed the event stream".to_string();
                 for event in events {
                     match event {
                         Ok(event) => {
-                            if updates.send(Update::Event(Box::new(event))).is_err() {
+                            if updates.send(on(Update::Event(Box::new(event)))).is_err() {
                                 return;
                             }
                         }
@@ -316,7 +334,7 @@ pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
             }
             Err(err) => err.to_string(),
         };
-        if updates.send(Update::Disconnected(reason)).is_err() {
+        if updates.send(on(Update::Disconnected(reason))).is_err() {
             return;
         }
         std::thread::sleep(wait);
@@ -347,9 +365,15 @@ fn connect(
     Ok((messages, events))
 }
 
-/// The live terminals in hc, from `hc ls --json`, without `own`, each bot among them marked
-/// from `hc-bot list --json`. Without a working hc-bot, bots are listed as plain terminals.
-pub fn agents(hc: &Path, hc_bot: &Path, own: Option<&str>) -> Result<Vec<Agent>, String> {
+/// The live terminals in hc on `machines`, from `hc ls --json`, without `own`, each bot among
+/// them marked from `hc-bot list --json` run on its machine (through `hc exec` on another).
+/// Without a working hc-bot, bots are listed as plain terminals.
+pub fn agents(
+    hc: &Path,
+    hc_bot: &Path,
+    own: Option<&str>,
+    machines: &[String],
+) -> Result<Vec<Agent>, String> {
     let output = Command::new(hc)
         .args(["ls", "--json"])
         .stdin(Stdio::null())
@@ -360,21 +384,41 @@ pub fn agents(hc: &Path, hc_bot: &Path, own: Option<&str>) -> Result<Vec<Agent>,
         return Err(format!("hc ls failed: {}", stderr.trim()));
     }
     let mut agents = parse_agents(&output.stdout, own)?;
-    let bots = Command::new(hc_bot)
-        .args(["list", "--json"])
-        .env("HC_INBOX_HC", hc)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    if let Ok(output) = bots
-        && output.status.success()
-    {
-        mark_bots(&mut agents, &output.stdout);
+    agents.retain(|agent| machines.iter().any(|machine| machine == agent.machine()));
+    for machine in machines {
+        let mut command = if machine == LOCAL {
+            let mut command = Command::new(hc_bot);
+            command.args(["list", "--json"]).env("HC_INBOX_HC", hc);
+            command
+        } else {
+            let mut command = Command::new(hc);
+            command.args([
+                "exec",
+                "--on",
+                machine,
+                "--timeout",
+                "30",
+                "--",
+                "hc-bot",
+                "list",
+                "--json",
+            ]);
+            command
+        };
+        let bots = command.stdin(Stdio::null()).stderr(Stdio::null()).output();
+        if let Ok(output) = bots
+            && output.status.success()
+        {
+            let on = (machine != LOCAL).then_some(machine.as_str());
+            mark_bots(&mut agents, &output.stdout, on);
+        }
     }
     Ok(agents)
 }
 
-fn mark_bots(agents: &mut [Agent], json: &[u8]) {
+/// Marks the bots `json` lists; `on` is the machine they run on, when it is not this one, which
+/// hc puts in front of its terminals' addresses and the bots get in front of their names.
+fn mark_bots(agents: &mut [Agent], json: &[u8], on: Option<&str>) {
     #[derive(Deserialize)]
     struct Bot {
         name: String,
@@ -391,8 +435,15 @@ fn mark_bots(agents: &mut [Agent], json: &[u8]) {
         let Some(running) = bot.terminal else {
             continue;
         };
-        if let Some(agent) = agents.iter_mut().find(|a| a.address == running.address) {
-            agent.bot = Some(bot.name);
+        let (address, name) = match on {
+            Some(machine) => (
+                format!("{machine}/{}", running.address),
+                format!("{machine}/{}", bot.name),
+            ),
+            None => (running.address, bot.name),
+        };
+        if let Some(agent) = agents.iter_mut().find(|a| a.address == address) {
+            agent.bot = Some(name);
         }
     }
 }
@@ -431,6 +482,23 @@ mod tests {
     }
 
     #[test]
+    fn another_machines_bots_are_named_with_it() {
+        let mut agents = parse_agents(
+            br#"{"terminals":[{"address":"t2"},{"address":"d7l/t2"}]}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(agents[1].machine(), "d7l");
+        mark_bots(
+            &mut agents,
+            br#"[{"name":"triage","terminal":{"address":"t2"}}]"#,
+            Some("d7l"),
+        );
+        assert_eq!(agents[0].bot, None);
+        assert_eq!(agents[1].target().to_string(), "bot:d7l/triage");
+    }
+
+    #[test]
     fn running_bots_are_marked_by_their_terminal() {
         let mut agents = parse_agents(
             br#"{"terminals":[{"address":"t1"},{"address":"t2"}]}"#,
@@ -441,12 +509,13 @@ mod tests {
             &mut agents,
             br#"[{"name":"triage","terminal":{"address":"t2","status":"idle"}},
                  {"name":"slack","terminal":null}]"#,
+            None,
         );
         assert_eq!(agents[0].bot, None);
         assert_eq!(agents[1].bot.as_deref(), Some("triage"));
         assert_eq!(agents[1].target().to_string(), "bot:triage");
         assert_eq!(agents[0].target().to_string(), "hc:t1");
-        mark_bots(&mut agents, b"not json");
+        mark_bots(&mut agents, b"not json", None);
         assert_eq!(agents[1].bot.as_deref(), Some("triage"));
     }
 }

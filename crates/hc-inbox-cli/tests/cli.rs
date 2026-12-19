@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -627,4 +628,487 @@ async fn a_bot_triages_a_forwarded_message_and_the_answer_comes_back() {
     let reply: Value = serde_json::from_str(line).unwrap();
     assert_eq!(reply["from"]["address"], "triage");
     assert_eq!(reply["text"], "Rolled back.");
+}
+
+/// An `hc` that knows the machines d7l (connected, its server at `remote`, reached with the
+/// stub `ssh` in `dir` at `you@d7l-host:2222`), box (the same, through a `--via` command), off
+/// (connected, but its hc can't run anything) and down (unreachable). The `ssh` runs the line
+/// here, as the real one would run it there: without this terminal's id, and with a shell's
+/// settings that point at no server and at another hc core. d7l's hc is the core of session
+/// `work`, box's the default one: hc run there without --on answers only when the command
+/// picks that core. hc's own environment there holds [`FAKE_TOKEN`]. Each
+/// `--on` run's arguments go to `calls`, after `-i ` when stdin came along, and so does what a
+/// shell script it runs prints.
+const FAKE_TOKEN: &str = "fake-token-6b1d0c";
+
+fn stub_hc(dir: &Path, remote: &Path) -> PathBuf {
+    let path = dir.join("hc");
+    let cli_dir = Path::new(env!("CARGO_BIN_EXE_hc-inbox-cli"))
+        .parent()
+        .unwrap();
+    let env = format!(
+        "PATH='{}':'{}':/usr/bin:/bin HC_INBOX_SOCKET='{}' HC_INBOX_TOKEN={FAKE_TOKEN} HC_TERMINAL_ID=",
+        dir.display(),
+        cli_dir.display(),
+        remote.display()
+    );
+    let log = dir.join("calls");
+    let ssh = dir.join("ssh");
+    let hc = format!(
+        r#"#!/bin/sh
+case "$1" in
+machine)
+  printf '%s\n' '{{"machines":[{{"name":"d7l","state":"connected","target":"you@d7l-host:2222","via":false,"session":"work"}},{{"name":"box","state":"connected","target":"{ssh} -T via-host","via":true}},{{"name":"off","state":"connected","target":"off","via":false}},{{"name":"down","state":"unreachable","why":"ssh timed out","target":"down","via":false}}]}}'
+  ;;
+exec)
+  shift
+  machine=
+  if [ "$1" = --on ]; then machine=$2; shift 2; fi
+  [ "$1" = --timeout ] && shift 2
+  input=
+  if [ "$1" = -i ]; then shift; input='-i '; else exec < /dev/null; fi
+  [ "$1" = -- ] && shift
+  if [ "$machine" = off ]; then
+    echo '{{"error":{{"hint":"","kind":"unreachable","message":"cannot reach off"}}}}' >&2
+    exit 4
+  fi
+  unset HC_INBOX_URL
+  if [ -z "$machine" ]; then
+    if [ "${{HC_SESSION-}}" != "$STUB_CORE" ] || [ "${{HC_SOCKET+set}}" ]; then
+      echo '{{"error":{{"hint":"","kind":"unavailable","message":"no core at '"${{HC_SOCKET:-${{HC_SESSION:-default}}.sock}}"'"}}}}' >&2
+      exit 3
+    fi
+    {env} exec "$@"
+  fi
+  echo "$input$@" >> '{log}'
+  if [ "$1" = sh ]; then
+    out=$({env} "$@") || exit $?
+    printf '%s\n' "$out" | tee -a '{log}'
+    exit 0
+  fi
+  {env} exec "$@"
+  ;;
+*) exit 9 ;;
+esac
+"#,
+        ssh = ssh.display(),
+        log = log.display(),
+    );
+    // Like sshd, it runs the line in a process group of its own, whose leader's pid goes to
+    // `remote.pid`, so it ends with the caller only if it notices stdin close.
+    let ssh_script = format!(
+        r#"#!/bin/sh
+echo "ssh $*" >> '{log}'
+case "$*" in *d7l-host*) STUB_CORE=work ;; *) STUB_CORE= ;; esac
+export STUB_CORE
+for line; do :; done
+case "$line" in *HC_INBOX_ENDS_WITH_STDIN=1*) input= ;; *) input='-i ' ;; esac
+eval "set -- $line"
+skip=0
+unset=
+for word; do
+  if [ "$unset" ]; then unset=; skip=$((skip + 1)); continue; fi
+  case "$word" in
+  env | *=*) skip=$((skip + 1)) ;;
+  -u) unset=1; skip=$((skip + 1)) ;;
+  *) break ;;
+  esac
+done
+i=0
+shown=
+for word; do
+  i=$((i + 1))
+  [ $i -le $skip ] && continue
+  if [ -z "$shown" ]; then shown=$(basename "$word"); else shown="$shown $word"; fi
+done
+echo "$input$shown" >> '{log}'
+PATH='{cli_dir}':/usr/bin:/bin HC_TERMINAL_ID= HC_INBOX_URL=http://127.0.0.1:9 \
+  HC_INBOX_SOCKET=/nonexistent/server.sock HC_SESSION=other HC_SOCKET=/nonexistent/hc.sock \
+  exec perl -e \
+  'setpgrp(0, 0); open my $f, ">", shift or die; print $f $$; close $f; exec @ARGV or die' \
+  '{pid}' "$@"
+"#,
+        log = log.display(),
+        cli_dir = cli_dir.display(),
+        pid = dir.join("remote.pid").display(),
+    );
+    for (file, script) in [(&path, hc), (&ssh, ssh_script)] {
+        std::fs::write(file, script).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+struct TwoMachines {
+    local: TestServer,
+    remote: TestServer,
+    dir: tempfile::TempDir,
+    hc: PathBuf,
+}
+
+impl TwoMachines {
+    async fn start() -> Self {
+        let local = TestServer::start().await;
+        let remote = TestServer::start().await;
+        let dir = tempfile::Builder::new().prefix("hcm").tempdir().unwrap();
+        let hc = stub_hc(dir.path(), &remote.socket);
+        Self {
+            local,
+            remote,
+            dir,
+            hc,
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.local.command(args);
+        command
+            .env("HC_INBOX_HC", &self.hc)
+            .env("HC_INBOX_SSH", self.dir.path().join("ssh"));
+        command
+    }
+
+    async fn run(&self, args: &[&str], input: Option<&str>) -> Output {
+        let mut command = self.command(args);
+        let input = input.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            command
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.spawn().unwrap();
+            if let Some(input) = input {
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(input.as_bytes())
+                    .unwrap();
+            }
+            child.wait_with_output().unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn ok(&self, args: &[&str]) -> String {
+        let output = self.run(args, None).await;
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    async fn fails(&self, args: &[&str]) -> String {
+        let output = self.run(args, None).await;
+        assert!(!output.status.success(), "{args:?} succeeded");
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
+    }
+
+    fn machine_client(&self) -> Client {
+        Client::new(Endpoint::Machine {
+            hc: self.hc.clone(),
+            name: "d7l".into(),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_another_machine_the_command_runs_there() {
+    let machines = TwoMachines::start().await;
+    let output = machines
+        .run(
+            &["--on", "d7l", "publish", "--title", "There", "--body", "-"],
+            Some("piped here, read there"),
+        )
+        .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let id = String::from_utf8(output.stdout).unwrap().trim().to_string();
+    let message = machines.remote.client().get(&id).await.unwrap();
+    assert_eq!(
+        message.body, "piped here, read there",
+        "it went to the server hc there names, not the shell's"
+    );
+    let calls = machines.calls();
+    assert!(
+        calls.contains(&format!("{}\n", machines.dir.path().join("hc").display())),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains(FAKE_TOKEN),
+        "no token in a command or discovery: {calls}"
+    );
+    assert_eq!(message.sender, None, "$HC_TERMINAL_ID stays here");
+    assert_eq!(
+        machines.local.client().get(&id).await.unwrap_err().status(),
+        Some(404)
+    );
+    assert!(
+        machines
+            .calls()
+            .contains("hc-inbox-cli publish --title There --body -"),
+        "{}",
+        machines.calls()
+    );
+
+    let listed: Vec<Message> =
+        serde_json::from_str(&machines.ok(&["list", "--on=d7l", "--json"]).await).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(!machines.calls().contains("--on"), "{}", machines.calls());
+    assert!(
+        machines.calls().contains("ssh -T -p 2222 you@d7l-host '"),
+        "{}",
+        machines.calls()
+    );
+    let via: Vec<Message> =
+        serde_json::from_str(&machines.ok(&["--on", "box", "list", "--json"]).await).unwrap();
+    assert_eq!(via.len(), 1, "a --via machine runs it through its command");
+    assert!(
+        machines.calls().contains("ssh -T via-host '"),
+        "{}",
+        machines.calls()
+    );
+    assert!(
+        machines
+            .ok(&["--on", "local", "list"])
+            .await
+            .contains("No messages")
+    );
+
+    let missing = machines
+        .run(&["--on", "d7l", "show", "msg_nope"], None)
+        .await;
+    assert_eq!(missing.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("404"), "its own error comes back: {stderr}");
+
+    for (args, input) in [
+        (&["publish", "--title", "b", "--body=-"][..], "a body"),
+        (
+            &["publish", "--title", "p", "--payload=-"][..],
+            r#"{"n":1}"#,
+        ),
+        (&["reply", &id, "--from", "user", "--text=-"][..], "a reply"),
+    ] {
+        let output = machines
+            .run(&[&["--on", "d7l"][..], args].concat(), Some(input))
+            .await;
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let last = machines.calls().lines().last().unwrap().to_string();
+        assert!(last.starts_with("-i hc-inbox-cli"), "{args:?}: {last}");
+    }
+    let replied = machines.remote.client().get(&id).await.unwrap();
+    assert!(
+        serde_json::to_string(&replied.history)
+            .unwrap()
+            .contains("a reply"),
+        "{replied:?}"
+    );
+    machines
+        .ok(&[
+            "--on",
+            "d7l",
+            "publish",
+            "--title",
+            "-",
+            "--body",
+            "dash title",
+        ])
+        .await;
+    let last = machines.calls().lines().last().unwrap().to_string();
+    assert!(last.starts_with("hc-inbox-cli publish --title -"), "{last}");
+
+    machines
+        .fails(&["--on", "d7l", "show", "--", "--on=literal"])
+        .await;
+    let last = machines.calls().lines().last().unwrap().to_string();
+    assert_eq!(last, "hc-inbox-cli show -- --on=literal");
+
+    let triage = machines.run(&["--on", "d7l", "triage"], Some("x\n")).await;
+    assert!(
+        triage.status.success(),
+        "{}",
+        String::from_utf8_lossy(&triage.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_takes_one_reachable_machine() {
+    let machines = TwoMachines::start().await;
+    let twice = machines
+        .fails(&["--on", "d7l", "list", "--on", "other"])
+        .await;
+    assert!(twice.contains("given 2 times"), "{twice}");
+    for (on, error) in [
+        ("local,d7l", "--on takes one machine"),
+        ("!local", "--on takes one machine"),
+        ("nope", "unknown machine \"nope\""),
+        ("down", "is unreachable: ssh timed out"),
+        ("off", "cannot find hc-inbox-cli on off: cannot reach off"),
+    ] {
+        let stderr = machines.fails(&["--on", on, "list"]).await;
+        assert!(stderr.contains(error), "{on}: {stderr}");
+    }
+}
+
+/// hc-inbox-tui --on reaches another machine's server through `hc-inbox-cli api` there.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_machines_api_answers_through_hc_exec() {
+    let machines = TwoMachines::start().await;
+    let client = machines.machine_client();
+    let published = client
+        .publish(&hc_inbox_proto::PublishRequest {
+            title: "There".into(),
+            payload: Some(
+                hc_inbox_proto::Payload::from_json(r#"{"n":12345678901234567890.5}"#).unwrap(),
+            ),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let read = machines.remote.client().get(&published.id).await.unwrap();
+    assert!(
+        read.payload
+            .unwrap()
+            .get()
+            .contains("12345678901234567890.5")
+    );
+    assert!(
+        machines
+            .calls()
+            .contains("api call --input POST /v1/messages")
+    );
+
+    machines
+        .remote
+        .client()
+        .patch(
+            &published.id,
+            &hc_inbox_proto::PatchRequest {
+                if_version: 1,
+                ops: vec![hc_inbox_proto::Op::AddLabel("meanwhile".into())],
+            },
+        )
+        .await
+        .unwrap();
+    let stale = client
+        .patch(
+            &published.id,
+            &hc_inbox_proto::PatchRequest {
+                if_version: 1,
+                ops: vec![hc_inbox_proto::Op::SetTitle("x".into())],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(stale.is_conflict(), "{stale}");
+    assert_eq!(stale.current().unwrap().version, 2);
+
+    let mut events = client.events(None).await.unwrap();
+    let later = tokio::spawn({
+        let remote = machines.remote.client();
+        async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            remote
+                .publish(&hc_inbox_proto::PublishRequest {
+                    title: "Later".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        }
+    });
+    let event = timeout(Duration::from_secs(20), events.next())
+        .await
+        .expect("the poll returns the new event")
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.message.id, later.await.unwrap().id);
+
+    let down = Client::new(Endpoint::Machine {
+        hc: stub_hc(machines.dir.path(), &machines.dir.path().join("none.sock")),
+        name: "d7l".into(),
+    });
+    let err = down.events(Some(0)).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot reach the hc-inbox server on d7l"),
+        "{err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_machines_output_streams_while_it_runs() {
+    let machines = TwoMachines::start().await;
+    let message = machines
+        .remote
+        .client()
+        .publish(&hc_inbox_proto::PublishRequest {
+            title: "Live".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut child = machines
+        .command(&["--on", "d7l", "watch", "--after", "0"])
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let first = tokio::task::spawn_blocking(move || {
+        BufReader::new(stdout).lines().next().unwrap().unwrap()
+    });
+    let line = timeout(Duration::from_secs(10), first)
+        .await
+        .expect("the first event arrives while the watch runs")
+        .unwrap();
+    let event: Event = serde_json::from_str(&line).unwrap();
+    assert_eq!(event.message.id, message.id);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the watch there is still running"
+    );
+
+    // As ctrl-c would: the ssh and this one end, and the watch there notices.
+    let remote = std::fs::read_to_string(machines.dir.path().join("remote.pid")).unwrap();
+    Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap();
+    child.wait().unwrap();
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", remote.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while alive() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the watch there outlived the one here"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

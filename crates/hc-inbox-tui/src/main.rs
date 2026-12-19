@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::Result;
 use clap::Parser;
-use hc_inbox_proto::Endpoint;
+use hc_inbox_proto::machine;
 use hc_inbox_tui::Options;
 
 const ENVIRONMENT: &str = "\
@@ -14,6 +15,13 @@ Environment:
   HC_TERMINAL_ID   this terminal in hc, left out of the forward and chat lists
   HC_INBOX_HC      the hc to run when it is not on PATH";
 
+const ON_HELP: &str = "\
+The machines whose servers to follow, comma separated and repeatable; !NAME leaves one out \
+and local is this one (default: local). The inbox shows every machine's messages, each change \
+goes to the machine of its message, and forward and chat offer that machine's agents. Another \
+machine is reached through hc exec, running hc-inbox-cli there; reviews of its messages open \
+only in hc-inbox-tui on that machine";
+
 /// Work through pending hc-inbox messages: answer, review, forward, finish.
 #[derive(Debug, Parser)]
 #[command(name = "hc-inbox-tui", version, about, after_help = ENVIRONMENT)]
@@ -21,6 +29,8 @@ struct Cli {
     /// Start with triage and done messages shown too
     #[arg(long)]
     all: bool,
+    #[arg(long, value_name = "MACHINES", help = "The machines whose servers to follow (default: local)", long_help = ON_HELP)]
+    on: Vec<String>,
     /// The plannotator-tui that opens review requests
     #[arg(long, value_name = "PATH", default_value = "plannotator-tui")]
     plannotator: PathBuf,
@@ -32,25 +42,28 @@ struct Cli {
     hc_bot: PathBuf,
 }
 
+fn options(cli: Cli) -> Result<Options> {
+    let hc: PathBuf = cli.hc.unwrap_or_else(machine::hc_program);
+    let servers = machine::resolve(&hc, &cli.on)?
+        .into_iter()
+        .map(|target| Ok((target.name().to_string(), target.endpoint(&hc)?)))
+        .collect::<Result<_>>()?;
+    Ok(Options {
+        servers,
+        plannotator: cli.plannotator,
+        hc,
+        hc_bot: cli.hc_bot,
+        show_all: cli.all,
+    })
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let endpoint = match Endpoint::from_env() {
-        Ok(endpoint) => endpoint,
+    let options = match options(Cli::parse()) {
+        Ok(options) => options,
         Err(err) => {
             eprintln!("hc-inbox-tui: {err}");
             return ExitCode::FAILURE;
         }
-    };
-    let options = Options {
-        endpoint,
-        plannotator: cli.plannotator,
-        hc: cli.hc.unwrap_or_else(|| {
-            std::env::var_os("HC_INBOX_HC")
-                .filter(|path| !path.is_empty())
-                .map_or_else(|| PathBuf::from("hc"), PathBuf::from)
-        }),
-        hc_bot: cli.hc_bot,
-        show_all: cli.all,
     };
     match hc_inbox_tui::run(options) {
         Ok(()) => ExitCode::SUCCESS,

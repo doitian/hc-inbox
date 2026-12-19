@@ -5,8 +5,11 @@ pub mod api;
 pub mod client;
 pub mod endpoint;
 pub mod json;
+pub mod machine;
 pub mod model;
 pub mod ops;
+#[cfg(feature = "client")]
+pub mod remote;
 pub mod sse;
 pub mod terminal;
 

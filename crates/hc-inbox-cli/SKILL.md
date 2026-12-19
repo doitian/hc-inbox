@@ -150,3 +150,10 @@ hc-inbox-cli watch --status triage
 It starts with the next change; `--after 0` replays every change first, and `--after SEQ`
 resumes after a `seq` you saw. Filter with `--status`, `--subscriber`, `--source` and
 `--message`, and stop after N events with `--count N`.
+
+## Another machine's inbox
+
+`--on MACHINE` runs the command on another machine that hc reaches (`hc machine ls`), with its
+own hc-inbox server, and prints what it prints there as it runs, `watch` included. Paths and
+review requests are that machine's, and messages you publish there have no sender, since that
+server can't reach your terminal.
