@@ -577,6 +577,13 @@ impl Store {
     }
 
     pub fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>> {
+        Ok(self.events_since(after, limit)?.0)
+    }
+
+    /// The events after `after`, at most `limit`, with the sequence number of the last event from the same snapshot.
+    /// A purge may have removed the events up to it, so a reader that got fewer than `limit` has seen everything up
+    /// to that number and goes on from there.
+    pub fn events_since(&self, after: u64, limit: usize) -> Result<(Vec<Event>, u64)> {
         let txn = self.db.begin_read()?;
         let events = txn.open_table(EVENTS)?;
         let mut found = Vec::new();
@@ -587,7 +594,8 @@ impl Store {
             let (_, value) = entry?;
             found.push(serde_json::from_slice(value.value())?);
         }
-        Ok(found)
+        let last = last_event_seq(&events, &txn.open_table(META)?)?;
+        Ok((found, last))
     }
 
     pub fn counts(&self) -> Result<Counts> {
@@ -2075,7 +2083,9 @@ mod tests {
         finish(&store, &message.id, true);
         let last = store.last_seq();
         assert_eq!(store.purge(Timestamp::MAX).unwrap(), 1);
-        assert!(store.events_after(0, 100).unwrap().is_empty());
+        let (events, newest) = store.events_since(0, 100).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(newest, last, "a reader goes on from the purged events");
         drop(store);
 
         let store = Store::open(&dir.path().join("inbox.redb")).unwrap();

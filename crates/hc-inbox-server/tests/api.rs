@@ -835,3 +835,50 @@ async fn raw_local_head(socket: &Path, request: &str, until: &str) -> String {
     }
     String::from_utf8_lossy(&response).into_owned()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_purges_old_done_messages_at_start_and_counts_events_on() {
+    let dir = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
+    let (old, last) = {
+        let store = hc_inbox_server::Store::open(&dir.path().join("inbox.redb")).unwrap();
+        let (message, _) = store.publish(titled("old")).unwrap();
+        store
+            .answer(
+                &message.id,
+                AnswerRequest {
+                    dismiss: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        (message.id, store.last_seq())
+    };
+    let config = Config {
+        purge_after: Some(jiff::SignedDuration::ZERO),
+        ..config(&dir)
+    };
+    let mut server = Server::bind(&config).await.unwrap();
+    server.set_shutdown_grace(Duration::from_millis(300));
+    let client = Client::new(Endpoint::Local(server.socket_path().to_path_buf()));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async {
+        let _ = stopped.await;
+    }));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.get(&old).await.is_ok() {
+        assert!(Instant::now() < deadline, "the done message is purged");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut events = client.events(Some(0)).await.unwrap();
+    let next = client.publish(&titled("next")).await.unwrap();
+    let event = next_event(&mut events).await;
+    assert_eq!((event.seq, event.message.id), (last + 1, next.id));
+
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the server stops")
+        .unwrap()
+        .unwrap();
+}

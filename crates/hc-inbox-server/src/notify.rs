@@ -619,10 +619,10 @@ pub(crate) async fn run(
             }
             let reader = store.clone();
             let after = seq;
-            let read = tokio::task::spawn_blocking(move || reader.events_after(after, EVENT_BATCH));
-            let batch = tokio::select! {
+            let read = tokio::task::spawn_blocking(move || reader.events_since(after, EVENT_BATCH));
+            let (batch, newest) = tokio::select! {
                 read = read => match read {
-                    Ok(Ok(batch)) => batch,
+                    Ok(Ok(read)) => read,
                     Ok(Err(err)) => {
                         tracing::error!("notifications stopped: read events: {err}");
                         break 'run;
@@ -640,6 +640,7 @@ pub(crate) async fn run(
                 tracker.apply(&event.message, event.change.at);
             }
             if caught_up {
+                seq = seq.max(newest);
                 break;
             }
         }

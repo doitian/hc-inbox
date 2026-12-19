@@ -781,7 +781,8 @@ idempotency keys that name it, so a publish with such a key creates a new messag
 feed that replays a purged item still has it dropped, and the deliveries still queued for it, which carry their own
 body and record their attempts without it. Before it removes events it records the last event's sequence number in
 `meta`, and the server counts on from it, so a sequence number is never used twice even when the last event belonged
-to a purged message. No event announces a purge: a client that holds a purged message sees it gone when it next lists
+to a purged message; the event stream and the notifier read that number with the events, from one snapshot, and
+go on from it past the removed ones. No event announces a purge: a client that holds a purged message sees it gone when it next lists
 or shows it. The database file doesn't shrink; redb reuses the freed pages.
 
 ## Service
