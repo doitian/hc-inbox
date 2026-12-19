@@ -1,0 +1,2 @@
+# Check out text files with LF everywhere: SKILL.md and other text built in with include_str! must not get CRLF on Windows.
+* text=auto eol=lf
