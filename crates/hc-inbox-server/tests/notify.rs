@@ -146,7 +146,7 @@ fn digest(stdin: &str) -> (u64, u64, Vec<String>) {
 }
 
 #[tokio::test]
-async fn messages_pending_long_enough_are_told_of_together_at_most_once_an_interval() {
+async fn messages_pending_long_enough_are_told_of_together_once_an_interval_across_methods() {
     let inbox = Inbox::start(&format!(
         r#"{TIMING}
         [[notify]]
@@ -205,11 +205,18 @@ async fn messages_pending_long_enough_are_told_of_together_at_most_once_an_inter
         .unwrap();
     client.publish(&publish("Merge?")).await.unwrap();
 
+    inbox.wait_for_calls(2).await;
+    let sent_second = Instant::now();
+    assert!(
+        sent_second - sent_first >= Duration::from_millis(1000),
+        "{:?}",
+        sent_second - sent_first
+    );
     let calls = inbox.wait_for_calls(3).await;
     assert!(
-        sent_first.elapsed() >= Duration::from_millis(1000),
-        "{:?}",
-        sent_first.elapsed()
+        sent_second.elapsed() >= Duration::from_millis(1000),
+        "the interval is shared by both methods: {:?}",
+        sent_second.elapsed()
     );
     let desktop = calls[1..]
         .iter()

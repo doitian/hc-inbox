@@ -534,8 +534,9 @@ message waits afresh if it becomes pending again.
 Notifications are aggregated. Once a message has waited for `notify_after` (default 15 minutes), each method whose
 `match` it meets sends one notification that tells of every such message no earlier notification of that method told
 of: it gives the number of pending messages the method matches and lists the 3 that became pending most recently of
-those it tells of for the first time. A method sends at most one notification per `notify_interval` (default 5
-minutes): messages that become due within that time wait for the next one. A method doesn't notify again of messages
+those it tells of for the first time. At most one notification, of any method, goes out per `notify_interval`
+(default 5 minutes): the interval is shared, so when several methods have something to tell, they take turns, one
+per interval, in the order of their tables, and messages that become due meanwhile wait for the method's next turn. A method doesn't notify again of messages
 it told of while they stay pending, and sends nothing when there is nothing new to tell.
 
 ```toml
@@ -582,11 +583,13 @@ and the last event's sequence number from one database snapshot; a notifier task
 that number, as the event stream does, so it sees every change into and out of `pending` and never holds up a commit.
 It keeps, in memory, only each pending message's id, when it began to wait and which methods match it, plus what each
 method told of; the at most 3 listed messages are read from the database, in one transaction, when a notification is
-sent. A listed message that has stopped being pending or that the method no longer matches by then is left out and may
-be told of later; when none is left, nothing is sent. A message's wait is measured on the wall clock, since it may have
-begun before the server started; a method's interval starts when the method is invoked and is measured on the
-monotonic clock, so neither a clock change nor the time spent preparing a notification shortens it. The task wakes at the next time
-a message becomes due or a method may send again, and stops reading the log or starting notifications once the
+sent. It goes out only when each listed message is still at the version it was planned at; when one changed in the
+meantime (an edit, a move out of `pending` and back), nothing is sent and the method plans again from the changes
+since, so a notification never shows a revision its method didn't match or a wait that hasn't elapsed. A message's
+wait is measured on the wall clock, since it may have begun before the server started; the interval starts when a
+method is invoked and is measured on the monotonic clock, so neither a clock change nor the time spent preparing a
+notification shortens it. One notification is prepared or sent at a time. The task wakes at the next time a message
+becomes due or the interval ends, and stops reading the log or starting notifications once the
 server stops. The messages already pending when the server starts wait from their `updated` time, and since what was
 told before is not kept, those that have waited long enough are told of again. Each notification is
 tried once with a 30-second limit, and a failure is logged; a method doesn't start one while its last is still
@@ -706,7 +709,7 @@ Each step is one PR to `main`, with tests and docs for what it adds.
 | 7 | `hc-inbox-tui`, with plannotator-tui file, diff and last reviews | 2 |
 | 8 | Service install, release workflow (binaries, cargo-binstall), end-to-end test with a fake bot | 6, 7 |
 | 9 | Notifications: `[[notify]]` commands and Pushover when a message becomes pending | 8 |
-| 10 | Aggregated notifications: after `notify_after`, at most one per `notify_interval`, with a count and the newest 3 | 9 |
+| 10 | Aggregated notifications: after `notify_after`, at most one of any method per `notify_interval`, with a count and the newest 3 | 9 |
 
 After step 1, steps 2, 3 and 5 can run in parallel; 4 follows 3 and 7 follows 2.
 

@@ -154,7 +154,8 @@ Failed deliveries are retried with backoff, and every attempt is in the message'
 Each `[[notify]]` table tells you when messages wait for you, that is when they are `pending`, by running a command
 or through [Pushover](https://pushover.net). Once a message has been pending for `notify_after` (15 minutes by
 default), you get a notification with the number of messages waiting and the 3 most recent of those no earlier
-notification told of; each method sends at most one per `notify_interval` (5 minutes by default):
+notification told of. At most one notification, of any method, goes out per `notify_interval` (5 minutes by
+default); methods with something to tell take turns:
 
 ```toml
 notify_after = "15m"

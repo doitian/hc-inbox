@@ -357,8 +357,8 @@ fn cut(mut text: String, limit: usize) -> String {
     text
 }
 
-/// When notifications go out: a message is notified of once it has been pending for `after`, and each method sends
-/// at most one notification per `interval`.
+/// When notifications go out: a message is notified of once it has been pending for `after`, and at most one
+/// notification, of any method, goes out per `interval`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
     pub after: SignedDuration,
@@ -394,8 +394,10 @@ pub(crate) struct Digest {
 #[derive(Debug, PartialEq)]
 struct Plan {
     count: usize,
-    /// Every message it tells of, the most recent first; the first [`LISTED`] are listed.
+    /// Every message it tells of, the most recent first.
     told: Vec<String>,
+    /// The first [`LISTED`] of those, each with the version it was planned at.
+    listed: Vec<(String, u64)>,
 }
 
 /// How a send went, for the tracker.
@@ -404,8 +406,7 @@ struct Done {
     index: usize,
     /// When the method was invoked; `None` when it wasn't.
     attempted: Option<Instant>,
-    /// The messages the plan told of that this send didn't, because it wasn't made or they changed since: they can
-    /// be told of again.
+    /// The messages the plan told of that this send didn't, because it wasn't made: they can be told of again.
     untold: Vec<String>,
 }
 
@@ -413,6 +414,8 @@ struct Done {
 struct Waiting {
     /// When the message became pending.
     since: Timestamp,
+    /// The version the tracker last saw.
+    version: u64,
     /// Whether each method's `match` meets it.
     matches: Vec<bool>,
 }
@@ -421,7 +424,6 @@ struct Waiting {
 struct Sent {
     /// The pending messages a notification of this method has told of.
     told: HashSet<String>,
-    last: Option<Instant>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -437,6 +439,8 @@ pub(crate) struct Tracker {
     whens: Vec<Matcher>,
     pending: HashMap<String, Waiting>,
     sent: Vec<Sent>,
+    /// When the last notification, of any method, was sent.
+    last: Option<Instant>,
 }
 
 impl Tracker {
@@ -444,6 +448,7 @@ impl Tracker {
         Self {
             timing,
             sent: whens.iter().map(|_| Sent::default()).collect(),
+            last: None,
             whens,
             pending: HashMap::new(),
         }
@@ -459,10 +464,19 @@ impl Tracker {
                 .map(|when| when.matches(message))
                 .collect();
             match self.pending.get_mut(&message.id) {
-                Some(waiting) => waiting.matches = matches,
+                Some(waiting) => {
+                    waiting.version = message.version;
+                    waiting.matches = matches;
+                }
                 None => {
-                    self.pending
-                        .insert(message.id.clone(), Waiting { since: at, matches });
+                    self.pending.insert(
+                        message.id.clone(),
+                        Waiting {
+                            since: at,
+                            version: message.version,
+                            matches,
+                        },
+                    );
                 }
             }
         } else if self.pending.remove(&message.id).is_some() {
@@ -473,13 +487,13 @@ impl Tracker {
     }
 
     /// What method `index` does at `now`, which is `clock` on the monotonic clock: a message's wait is measured on
-    /// the wall clock, since it may have begun before the server started, and a method's interval on the monotonic
-    /// one. The messages a notification tells of are recorded as told; its time is recorded by [`Tracker::finish`].
+    /// the wall clock, since it may have begun before the server started, and the interval, shared by all methods, on
+    /// the monotonic one. The messages a notification tells of are recorded as told; its time is recorded by [`Tracker::finish`].
     fn next(&mut self, index: usize, now: Timestamp, clock: Instant) -> Next {
         let Timing { after, interval } = self.timing;
         let sent = &mut self.sent[index];
         let mut count = 0;
-        let mut new: Vec<(Timestamp, &String)> = Vec::new();
+        let mut new: Vec<(Timestamp, &String, u64)> = Vec::new();
         let mut first_due: Option<Timestamp> = None;
         for (id, waiting) in &self.pending {
             if !waiting.matches[index] {
@@ -494,7 +508,7 @@ impl Tracker {
                 .saturating_add(after)
                 .unwrap_or(Timestamp::MAX);
             if due <= now {
-                new.push((waiting.since, id));
+                new.push((waiting.since, id, waiting.version));
             } else {
                 first_due = Some(first_due.map_or(due, |first| first.min(due)));
             }
@@ -502,24 +516,31 @@ impl Tracker {
         if new.is_empty() {
             return Next::Wait(first_due.map(|due| later(clock, now.duration_until(due))));
         }
-        if let Some(last) = sent.last {
+        if let Some(last) = self.last {
             let allowed = later(last, interval);
             if allowed > clock {
                 return Next::Wait(Some(allowed));
             }
         }
         new.sort_unstable_by(|a, b| b.cmp(a));
-        let told: Vec<String> = new.into_iter().map(|(_, id)| id.clone()).collect();
-        sent.told.extend(told.iter().cloned());
-        Next::Send(Plan { count, told })
+        sent.told.extend(new.iter().map(|(_, id, _)| (*id).clone()));
+        Next::Send(Plan {
+            count,
+            listed: new
+                .iter()
+                .take(LISTED)
+                .map(|(_, id, version)| ((*id).clone(), *version))
+                .collect(),
+            told: new.into_iter().map(|(_, id, _)| id.clone()).collect(),
+        })
     }
 
-    /// Records how a send of method `done.index` went: the interval starts when the method was invoked.
+    /// Records how a send of method `done.index` went: the interval, for every method, starts when it was invoked.
     fn finish(&mut self, done: Done) {
-        let sent = &mut self.sent[done.index];
         if let Some(at) = done.attempted {
-            sent.last = Some(at);
+            self.last = Some(at);
         }
+        let sent = &mut self.sent[done.index];
         for id in &done.untold {
             sent.told.remove(id);
         }
@@ -555,8 +576,8 @@ pub(crate) fn start(notifiers: &[Arc<Notifier>], timing: Timing, store: &Store) 
     Ok(Start { seq, tracker })
 }
 
-/// Follows the store's changes after `start` and sends each method's notifications, one at a time per method, until
-/// `stopped` turns true; then the ones still in progress are dropped. Returns how many it started.
+/// Follows the store's changes after `start` and sends the methods' notifications, one at a time, until `stopped`
+/// turns true; then the ones still in progress are dropped. Returns how many it started.
 pub(crate) async fn run(
     notifiers: Vec<Arc<Notifier>>,
     start: Start,
@@ -609,14 +630,15 @@ pub(crate) async fn run(
         let (now, clock) = (Timestamp::now(), Instant::now());
         let mut wake: Option<Instant> = None;
         for (index, notifier) in notifiers.iter().enumerate() {
-            if sending.values().any(|busy| *busy == index) {
-                continue;
+            if !sending.is_empty() {
+                break;
             }
             match tracker.next(index, now, clock) {
                 Next::Send(plan) => {
                     let task = sends.spawn(send(index, notifier.clone(), store.clone(), plan));
                     sending.insert(task.id(), index);
                     started += 1;
+                    wake = None;
                 }
                 Next::Wait(Some(at)) => wake = Some(wake.map_or(at, |wake| wake.min(at))),
                 Next::Wait(None) => {}
@@ -656,9 +678,10 @@ pub(crate) async fn run(
     started
 }
 
-/// Reads the plan's listed messages and sends the notification, within [`TIMEOUT`]. A listed message that is no
-/// longer pending or that the method no longer matches is left out; when none is left, nothing is sent and the plan's
-/// messages can be told of again at once. When they can't be read, they can be told of again after the interval.
+/// Reads the plan's listed messages and sends the notification, within [`TIMEOUT`]. It is sent only when every listed
+/// message is still at the version it was planned at; otherwise something changed since (an edit, a move out of
+/// `pending` and back), so nothing is sent and the plan's messages are left for the next plan, made from the changes
+/// since. When the messages can't be read, they can be told of again after the interval.
 async fn send(index: usize, notifier: Arc<Notifier>, store: Arc<Store>, plan: Plan) -> Done {
     let name = notifier.name.clone();
     let count = plan.count;
@@ -668,33 +691,29 @@ async fn send(index: usize, notifier: Arc<Notifier>, store: Arc<Store>, plan: Pl
         untold: Vec::new(),
     };
     let attempt = async {
-        let listed: Vec<String> = plan.told.iter().take(LISTED).cloned().collect();
-        let read = listed.clone();
-        let found = tokio::task::spawn_blocking(move || store.get_many(&read))
+        let ids: Vec<String> = plan.listed.iter().map(|(id, _)| id.clone()).collect();
+        let found = tokio::task::spawn_blocking(move || store.get_many(&ids))
             .await?
             .context("read the listed messages")?;
-        let mut messages = Vec::new();
-        for (id, message) in listed.into_iter().zip(found) {
-            match message {
-                Some(message)
-                    if message.status == Status::Pending && notifier.when.matches(&message) =>
-                {
-                    messages.push(message)
-                }
-                _ => done.untold.push(id),
-            }
-        }
-        if messages.is_empty() {
+        let unchanged = found.len() == plan.listed.len()
+            && found
+                .iter()
+                .zip(&plan.listed)
+                .all(|(message, (_, version))| {
+                    message
+                        .as_ref()
+                        .is_some_and(|message| message.version == *version)
+                });
+        if !unchanged {
             done.untold = plan.told.clone();
             return Ok(false);
         }
         done.attempted = Some(Instant::now());
-        let new = plan.told.len() - done.untold.len();
         notifier
             .send(&Digest {
                 count,
-                new,
-                messages,
+                new: plan.told.len(),
+                messages: found.into_iter().flatten().collect(),
             })
             .await
             .map(|()| true)
@@ -702,7 +721,7 @@ async fn send(index: usize, notifier: Arc<Notifier>, store: Arc<Store>, plan: Pl
     match tokio::time::timeout(TIMEOUT, attempt).await {
         Ok(Ok(true)) => tracing::info!(notify = name, count, "notified"),
         Ok(Ok(false)) => {
-            tracing::debug!(notify = name, "the listed messages changed: not notifying")
+            tracing::debug!(notify = name, "the listed messages changed: planning again")
         }
         Ok(Err(err)) => tracing::warn!(notify = name, "notification failed: {err:#}"),
         Err(_) => tracing::warn!(
@@ -978,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn each_method_counts_and_tells_of_the_messages_it_matches() {
+    fn each_method_tells_of_what_it_matches_and_all_share_one_interval() {
         let base = Instant::now();
         let urgent = Matcher::new(&MatchConfig {
             label: Some("urgent".into()),
@@ -996,7 +1015,11 @@ mod tests {
             (2, 2, vec!["msg_b".into(), "msg_a".into()])
         );
         assert_eq!(
-            send_at(&mut tracker, 1, at(16), on(base, 16)),
+            tracker.next(1, at(16), on(base, 16)),
+            Next::Wait(Some(on(base, 21)))
+        );
+        assert_eq!(
+            send_at(&mut tracker, 1, at(21), on(base, 21)),
             (1, 1, vec!["msg_b".into()])
         );
     }
@@ -1080,8 +1103,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_send_leaves_out_messages_changed_since_it_was_planned() {
+    /// A store, a method for `urgent` messages that writes `new` and the listed titles to `DIR/out`, and a tracker
+    /// for it started on the store, sending at once.
+    fn urgent_method() -> (tempfile::TempDir, Arc<Store>, Arc<Notifier>) {
         let (dir, store) = store();
         let notifier = Arc::new(
             notifier(&format!(
@@ -1090,67 +1114,124 @@ mod tests {
             ))
             .unwrap(),
         );
-        let urgent = |title: &str| {
-            store
-                .publish(hc_inbox_proto::PublishRequest {
-                    title: title.into(),
-                    labels: vec!["urgent".into()],
-                    ..Default::default()
-                })
-                .unwrap()
-                .0
-        };
-        let (kept, changed) = (urgent("kept"), urgent("changed"));
-        let timing = Timing {
+        (dir, store, notifier)
+    }
+
+    fn urgent(store: &Store, title: &str) -> Message {
+        store
+            .publish(hc_inbox_proto::PublishRequest {
+                title: title.into(),
+                labels: vec!["urgent".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .0
+    }
+
+    fn patch(store: &Store, id: &str, ops: Vec<hc_inbox_proto::Op>) {
+        let version = store.get(id).unwrap().version;
+        store.patch(id, version, ops).unwrap();
+    }
+
+    fn at_once() -> Timing {
+        Timing {
             after: SignedDuration::ZERO,
             interval: SignedDuration::ZERO,
-        };
-        let Start { mut tracker, .. } =
-            start(std::slice::from_ref(&notifier), timing, &store).unwrap();
-        let Next::Send(plan) = tracker.next(0, Timestamp::now(), Instant::now()) else {
-            panic!("nothing planned");
-        };
-        store
-            .patch(
-                &changed.id,
-                changed.version,
-                vec![
-                    hc_inbox_proto::Op::RemoveLabel("urgent".into()),
-                    hc_inbox_proto::Op::SetTitle("not for this method".into()),
-                ],
-            )
-            .unwrap();
-        let before = Instant::now();
-        let done = send(0, notifier.clone(), store.clone(), plan).await;
-        assert!(done.attempted.is_some_and(|at| at >= before));
-        assert_eq!(done.untold, vec![changed.id.clone()]);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("out")).unwrap(),
-            "1 kept"
-        );
+        }
+    }
 
-        std::fs::remove_file(dir.path().join("out")).unwrap();
-        store
-            .patch(
-                &kept.id,
-                kept.version,
-                vec![hc_inbox_proto::Op::SetStatus(Status::Done)],
-            )
-            .unwrap();
-        let plan = Plan {
-            count: 1,
-            told: vec![kept.id.clone()],
-        };
-        let done = send(0, notifier, store, plan).await;
+    fn catch_up(store: &Store, seq: &mut u64, tracker: &mut Tracker) {
+        for event in store.events_after(*seq, EVENT_BATCH).unwrap() {
+            *seq = event.seq;
+            tracker.apply(&event.message, event.change.at);
+        }
+    }
+
+    fn plan(tracker: &mut Tracker) -> Plan {
+        match tracker.next(0, Timestamp::now(), Instant::now()) {
+            Next::Send(plan) => plan,
+            next => panic!("nothing planned: {next:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_changed_since_the_plan_makes_it_plan_again() {
+        let (dir, store, notifier) = urgent_method();
+        let (kept, changed) = (urgent(&store, "kept"), urgent(&store, "changed"));
+        let Start {
+            mut seq,
+            mut tracker,
+        } = start(std::slice::from_ref(&notifier), at_once(), &store).unwrap();
+        let first = plan(&mut tracker);
+        patch(
+            &store,
+            &changed.id,
+            vec![
+                hc_inbox_proto::Op::RemoveLabel("urgent".into()),
+                hc_inbox_proto::Op::SetTitle("not for this method".into()),
+            ],
+        );
+        let done = send(0, notifier.clone(), store.clone(), first).await;
         assert_eq!(
             done,
             Done {
                 index: 0,
                 attempted: None,
-                untold: vec![kept.id.clone()],
+                untold: vec![changed.id.clone(), kept.id.clone()],
             }
         );
         assert!(!dir.path().join("out").exists());
+
+        tracker.finish(done);
+        catch_up(&store, &mut seq, &mut tracker);
+        let second = plan(&mut tracker);
+        assert_eq!(second.told, vec![kept.id.clone()]);
+        let before = Instant::now();
+        let done = send(0, notifier, store, second).await;
+        assert!(done.attempted.is_some_and(|at| at >= before));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out")).unwrap(),
+            "1 kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_handled_and_pending_again_since_the_plan_waits_afresh() {
+        let (dir, store, notifier) = urgent_method();
+        let message = urgent(&store, "again");
+        let timing = Timing {
+            after: SignedDuration::from_mins(15),
+            interval: SignedDuration::ZERO,
+        };
+        let Start {
+            mut seq,
+            mut tracker,
+        } = start(std::slice::from_ref(&notifier), timing, &store).unwrap();
+        let later = Timestamp::now()
+            .checked_add(SignedDuration::from_mins(16))
+            .unwrap();
+        let Next::Send(planned) = tracker.next(0, later, Instant::now()) else {
+            panic!("nothing planned");
+        };
+        patch(
+            &store,
+            &message.id,
+            vec![hc_inbox_proto::Op::SetStatus(Status::Done)],
+        );
+        patch(
+            &store,
+            &message.id,
+            vec![hc_inbox_proto::Op::SetStatus(Status::Pending)],
+        );
+        let done = send(0, notifier, store.clone(), planned).await;
+        assert_eq!(done.attempted, None);
+        assert!(!dir.path().join("out").exists());
+
+        tracker.finish(done);
+        catch_up(&store, &mut seq, &mut tracker);
+        let Next::Wait(Some(_)) = tracker.next(0, Timestamp::now(), Instant::now()) else {
+            panic!("the new wait has not elapsed");
+        };
     }
 
     #[tokio::test]
