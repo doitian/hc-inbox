@@ -1,5 +1,9 @@
 [default]
-extend-ignore-re = ['\[q\]uestion']
+extend-ignore-re = [
+  '\[q\]uestion',
+  # Windows security descriptor (SDDL) entries, such as (A;;GA;;;BA)
+  '\(A;;[A-Z]+;;;[A-Z]+\)',
+]
 
 [default.extend-words]
 ratatui = "ratatui"

@@ -1157,6 +1157,7 @@ mod tests {
 
     /// A store, a method for `urgent` messages that writes `new` and the listed titles to `DIR/out`, and a tracker
     /// for it started on the store, sending at once.
+    #[cfg(unix)]
     fn urgent_method() -> (tempfile::TempDir, Arc<Store>, Arc<Notifier>) {
         let (dir, store) = store();
         let notifier = Arc::new(
@@ -1169,6 +1170,7 @@ mod tests {
         (dir, store, notifier)
     }
 
+    #[cfg(unix)]
     fn urgent(store: &Store, title: &str) -> Message {
         store
             .publish(hc_inbox_proto::PublishRequest {
@@ -1180,11 +1182,13 @@ mod tests {
             .0
     }
 
+    #[cfg(unix)]
     fn patch(store: &Store, id: &str, ops: Vec<hc_inbox_proto::Op>) {
         let version = store.get(id).unwrap().version;
         store.patch(id, version, ops).unwrap();
     }
 
+    #[cfg(unix)]
     fn at_once() -> Timing {
         Timing {
             after: SignedDuration::ZERO,
@@ -1192,6 +1196,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn catch_up(store: &Store, seq: &mut u64, tracker: &mut Tracker) {
         for event in store.events_after(*seq, EVENT_BATCH).unwrap() {
             *seq = event.seq;
@@ -1199,6 +1204,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn plan(tracker: &mut Tracker) -> Plan {
         match tracker.next(0, Timestamp::now(), Instant::now()) {
             Next::Send(plan) => plan,
@@ -1206,6 +1212,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_message_changed_since_the_plan_makes_it_plan_again() {
         let (dir, store, notifier) = urgent_method();
@@ -1247,6 +1254,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_message_handled_and_pending_again_since_the_plan_waits_afresh() {
         let (dir, store, notifier) = urgent_method();

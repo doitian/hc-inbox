@@ -1,4 +1,4 @@
-//! A client for the server's API over its Unix socket, TCP or another machine's
+//! A client for the server's API over its local socket, TCP or another machine's
 //! `hc-inbox-cli api` (see [`crate::remote`]). [`Client`] is async (tokio); [`blocking::Client`]
 //! runs it on its own single-threaded runtime.
 
@@ -15,7 +15,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
 
 use crate::api::{
     AnswerRequest, ErrorBody, Event, Health, ListQuery, ListResponse, PatchRequest, PublishRequest,
@@ -198,7 +198,7 @@ impl Client {
     ) -> Result<Request<Full<Bytes>>> {
         let host = match &self.endpoint {
             Endpoint::Tcp { authority, .. } => authority.as_str(),
-            Endpoint::Unix(_) | Endpoint::Machine { .. } => "localhost",
+            Endpoint::Local(_) | Endpoint::Machine { .. } => "localhost",
         };
         let mut builder = Request::builder()
             .method(method)
@@ -227,8 +227,8 @@ impl Client {
             source,
         };
         let mut sender = match &self.endpoint {
-            Endpoint::Unix(path) => {
-                let stream = UnixStream::connect(path).await.map_err(connect_error)?;
+            Endpoint::Local(path) => {
+                let stream = crate::local::connect(path).await.map_err(connect_error)?;
                 handshake(stream).await?
             }
             Endpoint::Tcp { authority, .. } => {
@@ -372,6 +372,7 @@ pub mod blocking {
         pub fn new(endpoint: Endpoint) -> std::io::Result<Self> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
+                .enable_time()
                 .build()?;
             Ok(Self {
                 inner: super::Client::new(endpoint),
@@ -470,5 +471,55 @@ mod tests {
             "/v1/messages/msg_01J/answers"
         );
         assert_eq!(message_path("a/b c", ""), "/v1/messages/a%2Fb%20c");
+    }
+
+    /// Every instance of the pipe is taken until the server makes another 300ms later.
+    #[cfg(windows)]
+    #[test]
+    fn the_blocking_client_waits_for_a_busy_pipe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        let path = format!(r"\\.\pipe\hc-inbox-test-busy-{}", std::process::id());
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (taken, busy) = std::sync::mpsc::channel();
+        let pipe = path.clone();
+        server.spawn(async move {
+            let only = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&pipe)
+                .unwrap();
+            let _holder = ClientOptions::new().open(&pipe).unwrap();
+            only.connect().await.unwrap();
+            taken.send(()).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+            let mut next = ServerOptions::new().create(&pipe).unwrap();
+            next.connect().await.unwrap();
+            let (mut request, mut chunk) = (Vec::new(), [0; 1024]);
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let read = next.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "the request ended early");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let body = r#"{"version":"busy","last_seq":0,"counts":{"new":0,"triage":0,"pending":0,"done":0}}"#;
+            next.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            while next.read(&mut chunk).await.is_ok_and(|read| read > 0) {}
+        });
+        busy.recv().unwrap();
+
+        let client = blocking::Client::new(Endpoint::Local(path.into())).unwrap();
+        assert_eq!(client.health().unwrap().version, "busy");
     }
 }

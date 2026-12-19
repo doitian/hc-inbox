@@ -49,10 +49,18 @@ the first release an older one is not migrated, and the error says to move it as
 
 - **Unix socket** (default, `$XDG_RUNTIME_DIR/hc-inbox/server.sock` or `~/Library/Caches/hc-inbox/server.sock`,
   mode 0600; `$HC_INBOX_SOCKET` overrides it). No token: the file permission is the access check.
+- **Named pipe** in place of the Unix socket on Windows (default `\\.\pipe\hc-inbox-%USERNAME%`, as hc and agent-berth
+  use one there; `$HC_INBOX_SOCKET` or `socket` names another as `\\.\pipe\<name>`). No token: the pipe's access list
+  admits only the user, SYSTEM and Administrators, and no remote client. Pipe names are shared by every user of the
+  machine, so a client refuses a pipe that a process of another user serves.
 - **TCP** (optional, off by default, `listen = "127.0.0.1:7317"`), bearer token required.
 
 HTTP rather than agent-berth's line JSON so the same API works over TCP, from `curl --unix-socket`, and for the event
 stream.
+
+On Windows, where `HOME` is usually unset, the home folder is `%USERPROFILE%`, and the database's folder defaults to
+`%LOCALAPPDATA%\hc-inbox` instead of `~/.local/state/hc-inbox`. The config stays in `~/.config/hc-inbox`, where hc-bot
+already keeps its bots.
 
 | Method and path                  | Effect                                                                 |
 | -------------------------------- | ---------------------------------------------------------------------- |
@@ -499,7 +507,9 @@ there, and the TUI, would, whatever the ssh shell sets, and a token is never a c
 no stdin gets a pipe this side holds open and ends when it closes (`HC_INBOX_ENDS_WITH_STDIN`), so it ends with the
 ssh. Everything happens there: relative paths, `--review-*` requests and `$HC_TERMINAL_ID` (not carried, so messages
 and replies go out without an hc sender) are that machine's. Stdin goes along when the parsed command reads it: a `-`
-for `--body`, `--payload` or `--text`, `triage`, or the hidden `api call --input`; otherwise it is closed.
+for `--body`, `--payload` or `--text`, `triage`, or the hidden `api call --input`; otherwise it is closed. The line
+is for a POSIX shell, so the machine there can't be Windows. From Windows, an ssh target works as it is, and a `--via`
+command needs `sh` on `PATH` here, as it runs through `sh -c`.
 
 **The TUI** takes several, with the selector rules of `hcs`: each `--on` value is a comma-separated list of machine
 names, the flag repeats, `!NAME` leaves a machine out, and `local` is this one. Without `--on` it follows `local`; with
@@ -746,14 +756,15 @@ by its absolute path and reads Pushover's secrets from files; `service install` 
 
 ## Service
 
-`hc-inbox-server service install|uninstall|start|stop|status|log`: a launchd agent on macOS and a systemd user unit on
-Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at install time (as the config's `hc` and
+`hc-inbox-server service install|uninstall|start|stop|status|log`: a launchd agent on macOS, a systemd user unit on
+Linux and a Task Scheduler task on Windows, as agent-berth does it. It records the paths of `hc` and `hc-bot` at install time (as the config's `hc` and
 `hc_bot`), because a service's `PATH` has neither.
 
 | Platform | Service                                                                | Log                                    |
 | -------- | ---------------------------------------------------------------------- | -------------------------------------- |
 | macOS    | `~/Library/LaunchAgents/com.hc-inbox.server.plist`, label `com.hc-inbox.server` | `<state>/server.log`, through `StandardErrorPath` |
 | Linux    | `hc-inbox-server.service` in the user manager's `systemd/user` folder | the user journal                       |
+| Windows  | task `hc-inbox-server-%USERNAME%`, its XML copied to `%LOCALAPPDATA%\hc-inbox\server-task.xml` | `<state>/server.log`, through `--log-file` |
 
 - `install` writes `hc` and `hc_bot` as top-level keys at the head of the config file (created if missing) unless it
   sets them, leaving the rest of the file as it was. `hc` is `$HC_INBOX_HC` or `hc` on `PATH`; `hc_bot` is `hc-bot` on
@@ -795,6 +806,21 @@ Linux, as agent-berth does it. It records the paths of `hc` and `hc-bot` at inst
   and removes the service and leaves the config and the database.
 - `status` says whether the service is installed and loaded (or its systemd state), and the server's version and
   counts, failing when the API doesn't answer. `log [-f] [-n N]` runs `tail` on the log file or `journalctl --user`.
+- On Windows the task starts at the user's logon in their session, without admin rights (logon type
+  `InteractiveToken`, least privilege), rather than as S4U, which needs an administrator and runs where hc's terminals
+  aren't. Task Scheduler can't hide a console window, set variables or redirect output, so the task runs
+  `conhost.exe --headless hc-inbox-server.exe --config <file> --log-file <state>\server.log`, with each kept variable
+  as a hidden `--env NAME=VALUE` argument. Task names are shared by every user, hence the user name in it. The copy
+  of the task's XML is the service file of the rules above; a registered task of that name without this tool's
+  description is someone else's. The task asks Task Scheduler to restart it after a failure, at most 3 times a minute
+  apart.
+- On Windows `stop` sets the server's stop event (`Local\hc-inbox-server-stop-<pid>`), which it treats as Ctrl+C,
+  as Windows has no signal for a process in another console. It finds the server through its pipe and only stops it
+  when it runs the installed program; after 10 seconds it ends the process. Then it ends the task, whose console
+  host alone would leave the server running. `log` prints the file itself, as Windows has no `tail`.
+- `mise run install` stops a running service before `cargo install` and starts it again after. On Windows, which
+  can't replace a running program but can rename it, it also moves each installed binary aside first and deletes the
+  old copies that no process runs any more.
 - The server writes its log without colours when stderr is not a terminal.
 
 ## Releases
@@ -803,7 +829,7 @@ A `v<version>` tag that matches the crates' version (they share one) runs the te
 them in a GitHub release, one archive per binary and target with its SHA-256, and release notes from git-cliff. Each
 archive holds the binary, `LICENSE` and `SOURCE.txt`, and is `<bin>-<target>-v<version>.tgz` (`.zip` on Windows), the
 name each binary crate's `[package.metadata.binstall]` points at. The targets are `x86_64` and `aarch64` Linux (gnu)
-and macOS; the server and the clients use Unix sockets, so only `hc-bot` builds for Windows.
+and macOS, and `x86_64` Windows (MSVC).
 
 After the GitHub release is created, the workflow publishes the workspace crates to crates.io with trusted publishing
 (OIDC through `rust-lang/crates-io-auth-action`) in the GitHub environment `release`, skipping versions crates.io
@@ -815,11 +841,14 @@ its scripts builds and packages the binaries without releasing them.
 
 ## Security
 
-- The Unix socket is 0600; TCP requires a token and binds to loopback unless told otherwise.
+- The Unix socket is 0600; TCP requires a token and binds to loopback unless told otherwise. On Windows the named pipe
+  admits only the user, SYSTEM and Administrators from this machine, and clients check that the user serves it.
 - The database file is 0600 and the folders the server creates for it and the socket are 0700: the file holds every
-  message in the clear, and redb's lock stops a second database open, not a read of the bytes.
+  message in the clear, and redb's lock stops a second database open, not a read of the bytes. On Windows both inherit
+  the access list of the folder they are in, which under `%LOCALAPPDATA%` admits only the user, SYSTEM and Administrators.
 - A server holds an exclusive lock on `<socket>.lock` from startup until it has removed its socket, so two servers
-  can't share a socket path even with different databases. A leftover socket is replaced only when connecting to it is
+  can't share a socket path even with different databases. On Windows a server creates the pipe's first instance, which
+  fails while another process has the name, and the pipe goes away with the server. A leftover socket is replaced only when connecting to it is
   refused.
 - Feed and webhook payloads are untrusted. Bots get each message as one escaped JSON line starting with `\[hc-inbox] `,
   and SOUL.md templates say that such lines are inbox input, to be treated as data.

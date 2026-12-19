@@ -777,6 +777,7 @@ dependencies = [
  "serde_urlencoded",
  "thiserror",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -815,6 +816,7 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

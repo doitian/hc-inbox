@@ -7,7 +7,7 @@ wait in a terminal inbox until they are answered. Each answer goes back to whoev
 
 | Crate              | What it is                                                                                                    |
 | ------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `hc-inbox-server`  | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, feeds, forward rules and deliveries |
+| `hc-inbox-server`  | The daemon: a redb store, the HTTP API on a local socket and optional TCP, feeds, forwards and deliveries     |
 | `hc-inbox-cli`     | A scriptable client for people and agents, with an embedded agent skill                                       |
 | `hc-inbox-tui`     | The terminal inbox: answer, review, forward and finish pending messages; chat with agents                     |
 | `hc-bot`           | Creates bots and sends them messages, starting them in hc                                                     |
@@ -28,8 +28,7 @@ cargo binstall hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
 ```
 
 The archives are also on the [releases page](https://github.com/doitian/hc-inbox/releases), one per binary and
-target: Linux and macOS on x86_64 and aarch64, and `hc-bot` for Windows, the only one that builds there. To build from
-source instead:
+target: Linux and macOS on x86_64 and aarch64, and Windows on x86_64. To build from source instead:
 
 ```sh
 cargo install hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
@@ -91,9 +90,13 @@ The Unix socket is `$XDG_RUNTIME_DIR/hc-inbox/server.sock`, or `~/Library/Caches
 `XDG_RUNTIME_DIR` is unset, with mode 0600 and no token. TCP is off unless `listen` is set, and then every request needs
 `Authorization: Bearer <token>`. The token comes from a file or the environment, never from the config itself.
 
+On Windows the local socket is the named pipe `\\.\pipe\hc-inbox-<user>`, which only that user, SYSTEM and
+Administrators can open; `socket` or `$HC_INBOX_SOCKET` names another as `\\.\pipe\<name>`. The home folder is
+`%USERPROFILE%` when `HOME` is unset, and the database defaults to `%LOCALAPPDATA%\hc-inbox\inbox.redb`.
+
 Only one server can open a database: redb locks the file, so clients always go through the API. The database is
-0600, and a server also locks `<socket>.lock`, so two servers can't share a socket path. The server reads its config
-when it starts; restart it after a change.
+0600, and a server also locks `<socket>.lock` (on Windows it holds the pipe's name), so two servers can't share a
+socket path. The server reads its config when it starts; restart it after a change.
 
 ### Feeds
 
@@ -190,7 +193,8 @@ minimal, and use the `*_file` keys, since it doesn't copy secrets from the envir
 
 ### Service
 
-`hc-inbox-server service` runs the server in the background: a launchd agent on macOS, a systemd user unit on Linux.
+`hc-inbox-server service` runs the server in the background: a launchd agent on macOS, a systemd user unit on Linux,
+a Task Scheduler task on Windows.
 
 ```sh
 hc-inbox-server service install     # write it, record hc and hc-bot, start it; again after moving the binaries
@@ -214,9 +218,12 @@ it, then `start`.
 | -------- | --------------------------------------------------------- | ------------------------------------- |
 | macOS    | `~/Library/LaunchAgents/com.hc-inbox.server.plist`        | `~/.local/state/hc-inbox/server.log`  |
 | Linux    | `~/.config/systemd/user/hc-inbox-server.service`, or the `systemd/user` folder the user manager searches | the journal: `journalctl --user -u hc-inbox-server` |
+| Windows  | task `hc-inbox-server-<user>`, a copy in `%LOCALAPPDATA%\hc-inbox\server-task.xml` | `%LOCALAPPDATA%\hc-inbox\server.log` |
 
 It starts at login and restarts after a crash. `stop` keeps it stopped until `start` or the next login. After
-upgrading the binaries in place, `stop` and `start` run the new server.
+upgrading the binaries in place, `stop` and `start` run the new server; `mise run install` in a checkout does all
+three. On Windows the task needs no admin rights and runs the server without a window; `stop` asks it to shut down
+cleanly.
 
 To run it in the foreground instead:
 
@@ -237,6 +244,8 @@ curl --unix-socket $sock -X PATCH -H 'content-type: application/json' \
   -d '{"if_version":1,"ops":[{"set_status":"pending"}]}' http://localhost/v1/messages/<id>
 curl --unix-socket $sock -N 'http://localhost/v1/events?after=0'
 ```
+
+curl can't open a named pipe, so on Windows set `listen` and call the TCP listener with the token.
 
 See [API](docs/design.md#api) and [Message model](docs/design.md#message-model) in the design for every route and
 field.

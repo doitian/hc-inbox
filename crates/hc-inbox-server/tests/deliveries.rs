@@ -1,5 +1,8 @@
 //! Forward rules and deliveries, against fake `hc` and `hc-bot` programs that log what they are given and a mock
 //! HTTP receiver.
+//!
+//! The fakes are shell scripts, so these run on Unix only; what they cover doesn't depend on the platform.
+#![cfg(unix)]
 
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
@@ -101,7 +104,7 @@ impl Inbox {
     }
 
     fn client(&self) -> Client {
-        Client::new(Endpoint::Unix(self.socket.clone()))
+        Client::new(Endpoint::Local(self.socket.clone()))
     }
 
     fn fail(&self, program: &str, times: u32) {

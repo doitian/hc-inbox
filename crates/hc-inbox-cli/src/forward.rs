@@ -43,7 +43,7 @@ pub enum Resolved {
 impl From<Endpoint> for Resolved {
     fn from(endpoint: Endpoint) -> Self {
         match endpoint {
-            Endpoint::Unix(path) => Resolved::Socket(path),
+            Endpoint::Local(path) => Resolved::Socket(path),
             Endpoint::Tcp { authority, token } => Resolved::Url {
                 url: format!("http://{authority}"),
                 token,
@@ -56,7 +56,7 @@ impl From<Endpoint> for Resolved {
 impl Resolved {
     fn endpoint(self) -> Result<Endpoint> {
         Ok(match self {
-            Resolved::Socket(path) => Endpoint::Unix(path),
+            Resolved::Socket(path) => Endpoint::Local(path),
             Resolved::Url { url, token } => Endpoint::from_url(&url, token)?,
         })
     }
@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn a_resolved_server_reads_back_as_it_was() {
         for endpoint in [
-            Endpoint::Unix("/run/user/1/hc-inbox/server.sock".into()),
+            Endpoint::Local("/run/user/1/hc-inbox/server.sock".into()),
             Endpoint::Tcp {
                 authority: "127.0.0.1:7000".into(),
                 token: Some("t".into()),

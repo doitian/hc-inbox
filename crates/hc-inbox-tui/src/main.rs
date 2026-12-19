@@ -9,7 +9,8 @@ use hc_inbox_tui::Options;
 const ENVIRONMENT: &str = "\
 Environment:
   HC_INBOX_SOCKET  the server's Unix socket (default: $XDG_RUNTIME_DIR/hc-inbox/server.sock,
-                   or ~/Library/Caches/hc-inbox/server.sock on macOS)
+                   or ~/Library/Caches/hc-inbox/server.sock on macOS), or on Windows its named
+                   pipe (default: \\\\.\\pipe\\hc-inbox-%USERNAME%)
   HC_INBOX_URL     use the server's TCP listener instead, as http://host:port
   HC_INBOX_TOKEN   the bearer token for HC_INBOX_URL
   HC_TERMINAL_ID   this terminal in hc, left out of the forward and chat lists

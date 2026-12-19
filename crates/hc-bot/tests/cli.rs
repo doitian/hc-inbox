@@ -1,4 +1,7 @@
 //! Runs the hc-bot binary against a fake `hc` that records its arguments and answers from fixture files.
+//!
+//! The fakes are shell scripts, so these run on Unix only.
+#![cfg(unix)]
 
 use std::fs;
 use std::io::Write;

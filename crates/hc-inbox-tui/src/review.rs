@@ -513,6 +513,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn launcher_errors_lose_the_program_prefix() {
         let status = Command::new("false").status().unwrap();

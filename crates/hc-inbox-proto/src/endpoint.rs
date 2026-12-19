@@ -1,8 +1,9 @@
 use std::env;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Overrides the Unix socket for the server and its clients.
+/// Overrides the local socket for the server and its clients: a Unix socket's path, or on
+/// Windows a named pipe's, `\\.\pipe\<name>`.
 pub const SOCKET_ENV: &str = "HC_INBOX_SOCKET";
 /// Points clients at the server's TCP listener, as `http://host:port`.
 pub const URL_ENV: &str = "HC_INBOX_URL";
@@ -13,7 +14,8 @@ const APP: &str = "hc-inbox";
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Endpoint {
-    Unix(PathBuf),
+    /// The server's local socket: a Unix socket, or on Windows a named pipe.
+    Local(PathBuf),
     Tcp {
         /// `host:port`.
         authority: String,
@@ -31,7 +33,7 @@ pub enum Endpoint {
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Endpoint::Unix(path) => f.debug_tuple("Unix").field(path).finish(),
+            Endpoint::Local(path) => f.debug_tuple("Local").field(path).finish(),
             Endpoint::Tcp { authority, token } => f
                 .debug_struct("Tcp")
                 .field("authority", authority)
@@ -49,7 +51,8 @@ impl fmt::Debug for Endpoint {
 impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Endpoint::Unix(path) => write!(f, "unix:{}", path.display()),
+            Endpoint::Local(path) if cfg!(windows) => write!(f, "{}", path.display()),
+            Endpoint::Local(path) => write!(f, "unix:{}", path.display()),
             Endpoint::Tcp { authority, .. } => write!(f, "http://{authority}"),
             Endpoint::Machine { name, .. } => write!(f, "machine {name}"),
         }
@@ -60,7 +63,7 @@ impl fmt::Display for Endpoint {
 pub enum EndpointError {
     #[error("{URL_ENV} must look like http://host:port, got {0:?}")]
     BadUrl(String),
-    #[error("cannot find the home folder: HOME is not set")]
+    #[error("cannot find the home folder: {}", if cfg!(windows) { "neither HOME nor USERPROFILE is set" } else { "HOME is not set" })]
     NoHome,
 }
 
@@ -70,7 +73,7 @@ impl Endpoint {
         if let Some(url) = env_value(URL_ENV) {
             return Self::from_url(&url, env_value(TOKEN_ENV));
         }
-        Ok(Endpoint::Unix(socket_path()?))
+        Ok(Endpoint::Local(socket_path()?))
     }
 
     pub fn from_url(url: &str, token: Option<String>) -> Result<Self, EndpointError> {
@@ -95,8 +98,16 @@ pub fn socket_path() -> Result<PathBuf, EndpointError> {
 }
 
 /// `$XDG_RUNTIME_DIR/hc-inbox/server.sock`, else `~/Library/Caches/hc-inbox/server.sock` on
-/// macOS and `$XDG_CACHE_HOME/hc-inbox/server.sock` (or `~/.cache/…`) elsewhere.
+/// macOS and `$XDG_CACHE_HOME/hc-inbox/server.sock` (or `~/.cache/…`) elsewhere. On Windows it
+/// is the named pipe `\\.\pipe\hc-inbox-$USERNAME`: pipes share one namespace for all users.
 pub fn default_socket_path() -> Result<PathBuf, EndpointError> {
+    if cfg!(windows) {
+        let name = match env_value("USERNAME") {
+            Some(user) => format!("{APP}-{user}"),
+            None => APP.to_string(),
+        };
+        return Ok(PathBuf::from(format!("{PIPE_PREFIX}{name}")));
+    }
     let dir = match env_value("XDG_RUNTIME_DIR") {
         Some(dir) => PathBuf::from(dir),
         None if cfg!(target_os = "macos") => home()?.join("Library/Caches"),
@@ -114,11 +125,15 @@ pub fn config_dir() -> Result<PathBuf, EndpointError> {
     Ok(base.join(APP))
 }
 
-/// `$XDG_STATE_HOME/hc-inbox`, else `~/.local/state/hc-inbox`.
+/// `$XDG_STATE_HOME/hc-inbox`, else `%LOCALAPPDATA%\hc-inbox` on Windows and
+/// `~/.local/state/hc-inbox` elsewhere.
 pub fn state_dir() -> Result<PathBuf, EndpointError> {
     let base = match env_value("XDG_STATE_HOME") {
         Some(dir) => PathBuf::from(dir),
-        None => home()?.join(".local/state"),
+        None => match env_value("LOCALAPPDATA").filter(|_| cfg!(windows)) {
+            Some(dir) => PathBuf::from(dir),
+            None => home()?.join(".local/state"),
+        },
     };
     Ok(base.join(APP))
 }
@@ -130,10 +145,26 @@ fn cache_home() -> Result<PathBuf, EndpointError> {
     }
 }
 
+/// `$HOME`, else on Windows `%USERPROFILE%`.
 pub fn home() -> Result<PathBuf, EndpointError> {
     env_value("HOME")
+        .or_else(|| env_value("USERPROFILE").filter(|_| cfg!(windows)))
         .map(PathBuf::from)
         .ok_or(EndpointError::NoHome)
+}
+
+/// What a named pipe's path starts with.
+pub const PIPE_PREFIX: &str = r"\\.\pipe\";
+
+/// Whether `path` names a named pipe, `\\.\pipe\<name>` with no `\` or `/` in the name, the only local
+/// socket Windows has.
+pub fn is_pipe_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| {
+        path.get(..PIPE_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PIPE_PREFIX))
+            && path.len() > PIPE_PREFIX.len()
+            && !path[PIPE_PREFIX.len()..].contains(['\\', '/'])
+    })
 }
 
 fn env_value(name: &str) -> Option<String> {
@@ -157,6 +188,19 @@ mod tests {
         assert!(Endpoint::from_url("https://127.0.0.1:7317", None).is_err());
         assert!(Endpoint::from_url("http://127.0.0.1:7317/v1", None).is_err());
         assert!(Endpoint::from_url("http://", None).is_err());
+    }
+
+    #[test]
+    fn pipe_paths() {
+        assert!(is_pipe_path(Path::new(r"\\.\pipe\hc-inbox-me")));
+        assert!(is_pipe_path(Path::new(r"\\.\PIPE\hc-inbox")));
+        assert!(!is_pipe_path(Path::new(r"\\.\pipe\")));
+        assert!(!is_pipe_path(Path::new(r"\\.\pipe\a\b")));
+        assert!(!is_pipe_path(Path::new(r"\\.\pipe\a/b")));
+        assert!(!is_pipe_path(Path::new(r"C:\Users\me\server.sock")));
+        assert!(!is_pipe_path(Path::new(
+            "/run/user/1000/hc-inbox/server.sock"
+        )));
     }
 
     #[test]

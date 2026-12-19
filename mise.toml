@@ -17,6 +17,8 @@ run = [
   "cargo install --locked --force --path crates/hc-bot",
   "if hc-inbox-server service status >/dev/null 2>&1; then hc-inbox-server service stop && hc-inbox-server service start; fi",
 ]
+# Windows can't replace a running program: the script stops the service first and moves busy binaries aside.
+run_windows = "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1"
 
 [tasks.test]
 run = "cargo test --no-fail-fast --{% for f in usage.filters | default(value=[]) %} {{ f }}{% endfor %}"

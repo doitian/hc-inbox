@@ -1,5 +1,8 @@
-use std::fs::{OpenOptions, Permissions};
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::ops::Bound;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -135,21 +138,22 @@ pub struct Store {
 
 impl Store {
     /// Fails while another process holds the database. The file is owner-only (0600) and
-    /// missing folders are created 0700, since it holds every message in the clear.
+    /// missing folders are created 0700, since it holds every message in the clear. On Windows
+    /// both inherit the access list of the folder they are in.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
         {
             crate::create_private_dir(dir)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options
             .open(path)
             .with_context(|| format!("open {}", path.display()))?;
+        #[cfg(unix)]
         file.set_permissions(Permissions::from_mode(0o600))
             .with_context(|| format!("chmod {}", path.display()))?;
         let db = FileBackend::new(file)
@@ -829,6 +833,7 @@ mod tests {
             .0
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_fresh_database_and_its_folders_are_private() {
         let dir = tempfile::tempdir().unwrap();

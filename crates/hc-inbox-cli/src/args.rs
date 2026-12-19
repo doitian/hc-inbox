@@ -500,7 +500,10 @@ mod tests {
         assert_eq!(
             review(&["--review-file", "plan.md"], &context()).unwrap(),
             Some(ReviewRequest::File {
-                path: "/work/repo/plan.md".into(),
+                path: Path::new("/work/repo")
+                    .join("plan.md")
+                    .display()
+                    .to_string(),
                 terminal: None,
             })
         );

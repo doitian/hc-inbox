@@ -91,6 +91,7 @@ mod tests {
 
     /// A terminal whose agent has exited is left at a shell: the line must do nothing there, even with a one-letter
     /// file in the folder that the prefix would match as a glob, and a command of that name.
+    #[cfg(unix)]
     #[test]
     fn an_inbox_line_is_inert_at_a_shell() {
         const LETTERS: [&str; 8] = ["h", "c", "i", "n", "b", "o", "x", "-"];

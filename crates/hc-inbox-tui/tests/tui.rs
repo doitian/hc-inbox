@@ -1,24 +1,32 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use hc_inbox_proto::{
     Address, AddressKind, AnswerRequest, Client, Endpoint, HistoryEvent, Message, PublishRequest,
-    Resolution, ReviewRequest, Status,
+    Resolution, Status,
 };
 use hc_inbox_server::{Config, Server};
 use hc_inbox_tui::app::{App, Effect};
-use hc_inbox_tui::review::{self, ReviewEvent, Verdict};
 use hc_inbox_tui::worker::{self, Job, Request, Update};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::oneshot;
 
+/// `s.sock` in `dir`, or on Windows a pipe named after it.
+fn socket_in(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let name = dir.file_name().unwrap().to_string_lossy();
+        PathBuf::from(format!(r"\\.\pipe\hc-inbox-test-{name}"))
+    } else {
+        dir.join("s.sock")
+    }
+}
+
 const WAIT: Duration = Duration::from_secs(10);
 
 struct TestServer {
+    #[cfg_attr(not(unix), allow(dead_code))]
     dir: tempfile::TempDir,
     socket: PathBuf,
     stop: Option<oneshot::Sender<()>>,
@@ -34,7 +42,7 @@ impl TestServer {
         let dir = tempfile::Builder::new().prefix("hct").tempdir().unwrap();
         let (hc, hc_bot) = programs(dir.path());
         let config = Config {
-            socket: Some(dir.path().join("s.sock")),
+            socket: Some(socket_in(dir.path())),
             db: Some(dir.path().join("inbox.redb")),
             hc: Some(hc),
             hc_bot: Some(hc_bot),
@@ -54,7 +62,7 @@ impl TestServer {
     }
 
     fn endpoint(&self) -> Endpoint {
-        Endpoint::Unix(self.socket.clone())
+        Endpoint::Local(self.socket.clone())
     }
 
     fn client(&self) -> Client {
@@ -63,14 +71,6 @@ impl TestServer {
 
     async fn publish(&self, request: PublishRequest) -> Message {
         self.client().publish(&request).await.unwrap()
-    }
-
-    /// A stand-in for plannotator-tui: `script` runs with the arguments it was given.
-    fn fake_plannotator(&self, script: &str) -> PathBuf {
-        let path = self.dir.path().join("plannotator-tui");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
     }
 }
 
@@ -232,169 +232,185 @@ async fn x_dismisses_as_the_users_answer() {
     );
 }
 
-/// A server from before `dismiss`, at `socket`: it drops that key, so it refuses the dismissal as an answer that
-/// neither answers nor finishes, and it applies a `PATCH`. Each request is logged as its first line and its body.
-fn old_server(socket: &Path, patched: &Message) -> Arc<std::sync::Mutex<Vec<String>>> {
-    use std::io::{BufRead, BufReader, Read, Write};
+/// Dismissing on an older server. It is faked with a std Unix socket listener, so this runs on Unix
+/// only.
+#[cfg(unix)]
+mod before_dismiss {
+    use super::*;
 
-    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = log.clone();
-    let patched = serde_json::to_string(patched).unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request = String::new();
-            reader.read_line(&mut request).unwrap();
-            let mut length = 0;
-            loop {
-                let mut header = String::new();
-                reader.read_line(&mut header).unwrap();
-                let header = header.trim().to_ascii_lowercase();
-                if header.is_empty() {
-                    break;
+    /// A server from before `dismiss`, at `socket`: it drops that key, so it refuses the dismissal as an answer that
+    /// neither answers nor finishes, and it applies a `PATCH`. Each request is logged as its first line and its body.
+    fn old_server(socket: &Path, patched: &Message) -> Arc<std::sync::Mutex<Vec<String>>> {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = log.clone();
+        let patched = serde_json::to_string(patched).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let header = header.trim().to_ascii_lowercase();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
                 }
-                if let Some(value) = header.strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let (status, answer) = if request.starts_with("PATCH ") {
-                ("200 OK", patched.clone())
-            } else {
-                (
-                    "422 Unprocessable Entity",
-                    r#"{"error":"no answers"}"#.to_string(),
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let (status, answer) = if request.starts_with("PATCH ") {
+                    ("200 OK", patched.clone())
+                } else {
+                    (
+                        "422 Unprocessable Entity",
+                        r#"{"error":"no answers"}"#.to_string(),
+                    )
+                };
+                seen.lock().unwrap().push(format!(
+                    "{} {}",
+                    request.trim(),
+                    String::from_utf8(body).unwrap()
+                ));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
                 )
-            };
-            seen.lock().unwrap().push(format!(
-                "{} {}",
-                request.trim(),
-                String::from_utf8(body).unwrap()
-            ));
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                answer.len()
-            )
-            .unwrap();
-        }
-    });
-    log
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn x_still_dismisses_on_a_server_from_before_dismiss() {
-    let server = TestServer::start().await;
-    let mut dismissed = server.publish(pending("deploy")).await;
-    dismissed.status = Status::Done;
-    dismissed.resolution = Some(Resolution::Dismissed);
-    let socket = server.dir.path().join("old.sock");
-    let requests = old_server(&socket, &dismissed);
-
-    let (jobs, queued) = mpsc::channel();
-    let (send, receive) = mpsc::channel();
-    std::thread::spawn(move || worker::serve_jobs(Endpoint::Unix(socket), queued, send));
-    let updates = shared(receive);
-    jobs.send(dismiss(&dismissed.id, 7)).unwrap();
-    let Update::Saved { message: saved, .. } = next(&updates).await else {
-        panic!("the dismissal is saved");
-    };
-    assert_eq!(saved.resolution, Some(Resolution::Dismissed));
-
-    let path = format!("/v1/messages/{}", dismissed.id);
-    assert_eq!(
-        *requests.lock().unwrap(),
-        [
-            format!(
-                r#"POST {path}/answers HTTP/1.1 {{"if_version":7,"answers":[],"done":false,"dismiss":true}}"#
-            ),
-            format!(
-                r#"PATCH {path} HTTP/1.1 {{"if_version":7,"ops":[{{"set_status":"done"}},{{"set_resolution":"dismissed"}}]}}"#
-            ),
-        ],
-        "the PATCH that dismissed before, at the same version"
-    );
-}
-
-/// A program at `path` that appends its arguments, and its input when `stdin` is set, to `log`.
-fn recorder(path: &Path, log: &Path, stdin: bool) -> PathBuf {
-    let input = if stdin { "; cat" } else { "" };
-    let script = format!(
-        "#!/bin/sh\n{{ echo \"$*\"{input}; echo; }} >> '{}'\n",
-        log.display()
-    );
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path.to_path_buf()
-}
-
-async fn wait_for(log: &Path, text: &str) -> String {
-    let deadline = std::time::Instant::now() + WAIT;
-    loop {
-        let read = std::fs::read_to_string(log).unwrap_or_default();
-        if read.contains(text) || std::time::Instant::now() > deadline {
-            return read;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+                .unwrap();
+            }
+        });
+        log
     }
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_chat_box_sends_one_message_to_every_recipient() {
-    let server = TestServer::start_with(|dir| {
-        (
-            recorder(&dir.join("hc"), &dir.join("hc.log"), false),
-            recorder(&dir.join("hc-bot"), &dir.join("hc-bot.log"), true),
-        )
-    })
-    .await;
-    let (jobs, queued) = mpsc::channel();
-    let (send, receive) = mpsc::channel();
-    let endpoint = server.endpoint();
-    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
-    let updates = shared(receive);
+    #[tokio::test(flavor = "multi_thread")]
+    async fn x_still_dismisses_on_a_server_from_before_dismiss() {
+        let server = TestServer::start().await;
+        let mut dismissed = server.publish(pending("deploy")).await;
+        dismissed.status = Status::Done;
+        dismissed.resolution = Some(Resolution::Dismissed);
+        let socket = server.dir.path().join("old.sock");
+        let requests = old_server(&socket, &dismissed);
 
-    let mut app = App::new(false);
-    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-    app.update(Update::Agents(Ok(serde_json::from_value(
-        serde_json::json!([
-            { "address": "t7", "name": "fix-login", "status": "idle" },
-            { "address": "t9", "bot": "triage" }
-        ]),
-    )
-    .unwrap())));
-    let mut effect = None;
-    for c in "@login\n@triage\nship it\n".chars() {
-        let code = if c == '\n' {
-            KeyCode::Enter
-        } else {
-            KeyCode::Char(c)
+        let (jobs, queued) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || worker::serve_jobs(Endpoint::Local(socket), queued, send));
+        let updates = shared(receive);
+        jobs.send(dismiss(&dismissed.id, 7)).unwrap();
+        let Update::Saved { message: saved, .. } = next(&updates).await else {
+            panic!("the dismissal is saved");
         };
-        effect = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-    }
-    let Some(Effect::Job(job)) = effect else {
-        panic!("enter sends the text");
-    };
-    jobs.send(job).unwrap();
-    let Update::Sent {
-        result: Ok(message),
-        ..
-    } = next(&updates).await
-    else {
-        panic!("the message is published");
-    };
-    assert_eq!(message.status, Status::Done);
-    assert_eq!(message.resolution, Some(Resolution::Forwarded));
-    assert_eq!(message.body, "ship it");
-    assert_eq!(message.subscribers.len(), 3, "the user and both recipients");
+        assert_eq!(saved.resolution, Some(Resolution::Dismissed));
 
-    let hc = wait_for(&server.dir.path().join("hc.log"), "ship it").await;
-    assert!(hc.contains("send --json -- t7"), "{hc}");
-    let bot = wait_for(&server.dir.path().join("hc-bot.log"), "ship it").await;
-    assert!(bot.contains("send triage -"), "{bot}");
+        let path = format!("/v1/messages/{}", dismissed.id);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                format!(
+                    r#"POST {path}/answers HTTP/1.1 {{"if_version":7,"answers":[],"done":false,"dismiss":true}}"#
+                ),
+                format!(
+                    r#"PATCH {path} HTTP/1.1 {{"if_version":7,"ops":[{{"set_status":"done"}},{{"set_resolution":"dismissed"}}]}}"#
+                ),
+            ],
+            "the PATCH that dismissed before, at the same version"
+        );
+    }
+}
+
+/// The chat box, against fake hc and hc-bot programs. They are shell scripts, so these run on Unix
+/// only.
+#[cfg(unix)]
+mod chat {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A program at `path` that appends its arguments, and its input when `stdin` is set, to `log`.
+    fn recorder(path: &Path, log: &Path, stdin: bool) -> PathBuf {
+        let input = if stdin { "; cat" } else { "" };
+        let script = format!(
+            "#!/bin/sh\n{{ echo \"$*\"{input}; echo; }} >> '{}'\n",
+            log.display()
+        );
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+
+    async fn wait_for(log: &Path, text: &str) -> String {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            let read = std::fs::read_to_string(log).unwrap_or_default();
+            if read.contains(text) || std::time::Instant::now() > deadline {
+                return read;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_chat_box_sends_one_message_to_every_recipient() {
+        let server = TestServer::start_with(|dir| {
+            (
+                recorder(&dir.join("hc"), &dir.join("hc.log"), false),
+                recorder(&dir.join("hc-bot"), &dir.join("hc-bot.log"), true),
+            )
+        })
+        .await;
+        let (jobs, queued) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        let endpoint = server.endpoint();
+        std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+        let updates = shared(receive);
+
+        let mut app = App::new(false);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.update(Update::Agents(Ok(serde_json::from_value(
+            serde_json::json!([
+                { "address": "t7", "name": "fix-login", "status": "idle" },
+                { "address": "t9", "bot": "triage" }
+            ]),
+        )
+        .unwrap())));
+        let mut effect = None;
+        for c in "@login\n@triage\nship it\n".chars() {
+            let code = if c == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(c)
+            };
+            effect = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        let Some(Effect::Job(job)) = effect else {
+            panic!("enter sends the text");
+        };
+        jobs.send(job).unwrap();
+        let Update::Sent {
+            result: Ok(message),
+            ..
+        } = next(&updates).await
+        else {
+            panic!("the message is published");
+        };
+        assert_eq!(message.status, Status::Done);
+        assert_eq!(message.resolution, Some(Resolution::Forwarded));
+        assert_eq!(message.body, "ship it");
+        assert_eq!(message.subscribers.len(), 3, "the user and both recipients");
+
+        let hc = wait_for(&server.dir.path().join("hc.log"), "ship it").await;
+        assert!(hc.contains("send --json -- t7"), "{hc}");
+        let bot = wait_for(&server.dir.path().join("hc-bot.log"), "ship it").await;
+        assert!(bot.contains("send triage -"), "{bot}");
+    }
 }
 
 /// An app with the chat box open, `t7` picked, and the job of sending `text` to it.
@@ -637,185 +653,208 @@ async fn a_retry_after_a_publish_forwards_what_was_published() {
     assert_eq!(all.len(), 1, "nothing is published twice");
 }
 
-fn result_file_writer(record: &str) -> String {
-    format!(
-        r#"while [ $# -gt 0 ]; do
-  if [ "$1" = --result-file ]; then out="$2"; fi
-  shift
-done
-printf '%s\n' '{record}' > "$out""#
-    )
-}
+/// Reviews, against a fake plannotator-tui. The fake is a shell script, so these run on Unix only.
+#[cfg(unix)]
+mod plannotator {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_file_review_waits_for_the_result_file() {
-    let server = TestServer::start().await;
-    let program = server.fake_plannotator(&result_file_writer(
-        r#"{"decision":"approved","feedback":"1. typo"}"#,
-    ));
-    let message = server
-        .publish(PublishRequest {
-            review: Some(ReviewRequest::File {
-                path: "/plan.md".into(),
-                terminal: None,
-            }),
-            ..pending("plan")
-        })
-        .await;
-    let review = review::prepare(&message, 1).unwrap();
-    let events = tokio::task::spawn_blocking(move || {
-        let mut events = Vec::new();
-        review::run(
-            &program,
-            review,
-            &Arc::new(AtomicBool::new(false)),
-            |event| events.push(event),
-        );
-        events
-    })
-    .await
-    .unwrap();
-    assert!(matches!(
-        &events[0],
-        ReviewEvent::Opened {
-            waits: true,
-            notice: None,
-            ..
+    use hc_inbox_proto::ReviewRequest;
+    use hc_inbox_tui::review::{self, ReviewEvent, Verdict};
+
+    use super::*;
+
+    impl TestServer {
+        /// A stand-in for plannotator-tui: `script` runs with the arguments it was given.
+        fn fake_plannotator(&self, script: &str) -> PathBuf {
+            let path = self.dir.path().join("plannotator-tui");
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
         }
-    ));
-    let ReviewEvent::Decided {
-        decision, direct, ..
-    } = &events[1]
-    else {
-        panic!("then the decision: {events:?}");
-    };
-    assert_eq!(decision.decision, Verdict::Approved);
-    assert_eq!(decision.feedback.as_deref(), Some("1. typo"));
-    assert!(!direct);
-}
+    }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_diff_review_is_done_when_its_launcher_succeeds_and_failures_say_why() {
-    let server = TestServer::start().await;
-    let args_file = server.dir.path().join("args");
-    let program = server.fake_plannotator(&format!(
-        "pwd > {0}; echo \"$@\" >> {0}",
-        args_file.display()
-    ));
-    let repo = server.dir.path().join("repo");
-    std::fs::create_dir(&repo).unwrap();
-    let message = server
-        .publish(PublishRequest {
-            review: Some(ReviewRequest::Diff {
-                repo: Some(repo.display().to_string()),
-                base: Some("main".into()),
-                commit: None,
-                pr: None,
-                staged: false,
-                unstaged: false,
-                uncommitted: false,
-                terminal: Some("t12".into()),
-            }),
-            ..pending("diff")
+    fn result_file_writer(record: &str) -> String {
+        format!(
+            r#"while [ $# -gt 0 ]; do
+      if [ "$1" = --result-file ]; then out="$2"; fi
+      shift
+    done
+    printf '%s\n' '{record}' > "$out""#
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_review_waits_for_the_result_file() {
+        let server = TestServer::start().await;
+        let program = server.fake_plannotator(&result_file_writer(
+            r#"{"decision":"approved","feedback":"1. typo"}"#,
+        ));
+        let message = server
+            .publish(PublishRequest {
+                review: Some(ReviewRequest::File {
+                    path: "/plan.md".into(),
+                    terminal: None,
+                }),
+                ..pending("plan")
+            })
+            .await;
+        let review = review::prepare(&message, 1).unwrap();
+        let events = tokio::task::spawn_blocking(move || {
+            let mut events = Vec::new();
+            review::run(
+                &program,
+                review,
+                &Arc::new(AtomicBool::new(false)),
+                |event| events.push(event),
+            );
+            events
         })
-        .await;
-    let events = run_review(&program, &message).await;
-    assert_eq!(
-        events,
-        [ReviewEvent::Opened {
-            id: message.id.clone(),
-            token: 1,
-            waits: false,
-            notice: None
-        }]
-    );
-    let recorded = std::fs::read_to_string(&args_file).unwrap();
-    let mut lines = recorded.lines();
-    assert_eq!(
-        Path::new(lines.next().unwrap()).canonicalize().unwrap(),
-        std::env::current_dir().unwrap().canonicalize().unwrap(),
-        "repo is informational: the launcher runs where the inbox does"
-    );
-    assert_eq!(
-        lines.next().unwrap(),
-        "hc review --base main --gate --terminal t12"
-    );
-
-    let failing = server
-        .fake_plannotator("echo 'plannotator_tui: a review of t12 is already open' >&2; exit 1");
-    assert_eq!(
-        run_review(&failing, &message).await,
-        [ReviewEvent::Failed {
-            id: message.id.clone(),
-            token: 1,
-            error: "a review of t12 is already open".into()
-        }]
-    );
-}
-
-async fn run_review(program: &Path, message: &Message) -> Vec<ReviewEvent> {
-    let review = review::prepare(message, 1).unwrap();
-    let program = program.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let mut events = Vec::new();
-        review::run(
-            &program,
-            review,
-            &Arc::new(AtomicBool::new(false)),
-            |event| events.push(event),
-        );
-        events
-    })
-    .await
-    .unwrap()
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn r_on_a_body_ends_with_the_message_answered_on_the_server() {
-    let server = TestServer::start().await;
-    let program = server.fake_plannotator(&result_file_writer(r#"{"decision":"approved"}"#));
-    let message = server
-        .publish(PublishRequest {
-            body: "A plan worth reading.".into(),
-            ..pending("plan")
-        })
-        .await;
-    let endpoint = server.endpoint();
-    let saved = tokio::task::spawn_blocking(move || {
-        let mut app = App::new(false);
-        app.update(Update::Connected(vec![message]));
-        let Some(Effect::Review {
-            message,
-            token,
-            cancel,
-        }) = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+        .await
+        .unwrap();
+        assert!(matches!(
+            &events[0],
+            ReviewEvent::Opened {
+                waits: true,
+                notice: None,
+                ..
+            }
+        ));
+        let ReviewEvent::Decided {
+            decision, direct, ..
+        } = &events[1]
         else {
-            panic!("r reviews the body");
+            panic!("then the decision: {events:?}");
         };
-        let mut job = None;
-        review::run(
-            &program,
-            review::prepare(&message, token).unwrap(),
-            &cancel,
-            |event| {
-                if let Some(Effect::Job(next)) = app.update(Update::Review(event)) {
-                    job = Some(next);
-                }
-            },
+        assert_eq!(decision.decision, Verdict::Approved);
+        assert_eq!(decision.feedback.as_deref(), Some("1. typo"));
+        assert!(!direct);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_diff_review_is_done_when_its_launcher_succeeds_and_failures_say_why() {
+        let server = TestServer::start().await;
+        let args_file = server.dir.path().join("args");
+        let program = server.fake_plannotator(&format!(
+            "pwd > {0}; echo \"$@\" >> {0}",
+            args_file.display()
+        ));
+        let repo = server.dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let message = server
+            .publish(PublishRequest {
+                review: Some(ReviewRequest::Diff {
+                    repo: Some(repo.display().to_string()),
+                    base: Some("main".into()),
+                    commit: None,
+                    pr: None,
+                    staged: false,
+                    unstaged: false,
+                    uncommitted: false,
+                    terminal: Some("t12".into()),
+                }),
+                ..pending("diff")
+            })
+            .await;
+        let events = run_review(&program, &message).await;
+        assert_eq!(
+            events,
+            [ReviewEvent::Opened {
+                id: message.id.clone(),
+                token: 1,
+                waits: false,
+                notice: None
+            }]
         );
-        let (jobs, queued) = mpsc::channel();
-        let (send, receive) = mpsc::channel();
-        jobs.send(job.expect("an approval finishes the message"))
-            .unwrap();
-        drop(jobs);
-        worker::serve_jobs(endpoint, queued, send);
-        receive.recv().unwrap()
-    })
-    .await
-    .unwrap();
-    let Update::Saved { message, .. } = saved else {
-        panic!("saved, got {saved:?}");
-    };
-    assert_eq!(message.status, Status::Done);
-    assert_eq!(message.resolution, Some(Resolution::Answered));
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        let mut lines = recorded.lines();
+        assert_eq!(
+            Path::new(lines.next().unwrap()).canonicalize().unwrap(),
+            std::env::current_dir().unwrap().canonicalize().unwrap(),
+            "repo is informational: the launcher runs where the inbox does"
+        );
+        assert_eq!(
+            lines.next().unwrap(),
+            "hc review --base main --gate --terminal t12"
+        );
+
+        let failing = server.fake_plannotator(
+            "echo 'plannotator_tui: a review of t12 is already open' >&2; exit 1",
+        );
+        assert_eq!(
+            run_review(&failing, &message).await,
+            [ReviewEvent::Failed {
+                id: message.id.clone(),
+                token: 1,
+                error: "a review of t12 is already open".into()
+            }]
+        );
+    }
+
+    async fn run_review(program: &Path, message: &Message) -> Vec<ReviewEvent> {
+        let review = review::prepare(message, 1).unwrap();
+        let program = program.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut events = Vec::new();
+            review::run(
+                &program,
+                review,
+                &Arc::new(AtomicBool::new(false)),
+                |event| events.push(event),
+            );
+            events
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r_on_a_body_ends_with_the_message_answered_on_the_server() {
+        let server = TestServer::start().await;
+        let program = server.fake_plannotator(&result_file_writer(r#"{"decision":"approved"}"#));
+        let message = server
+            .publish(PublishRequest {
+                body: "A plan worth reading.".into(),
+                ..pending("plan")
+            })
+            .await;
+        let endpoint = server.endpoint();
+        let saved = tokio::task::spawn_blocking(move || {
+            let mut app = App::new(false);
+            app.update(Update::Connected(vec![message]));
+            let Some(Effect::Review {
+                message,
+                token,
+                cancel,
+            }) = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            else {
+                panic!("r reviews the body");
+            };
+            let mut job = None;
+            review::run(
+                &program,
+                review::prepare(&message, token).unwrap(),
+                &cancel,
+                |event| {
+                    if let Some(Effect::Job(next)) = app.update(Update::Review(event)) {
+                        job = Some(next);
+                    }
+                },
+            );
+            let (jobs, queued) = mpsc::channel();
+            let (send, receive) = mpsc::channel();
+            jobs.send(job.expect("an approval finishes the message"))
+                .unwrap();
+            drop(jobs);
+            worker::serve_jobs(endpoint, queued, send);
+            receive.recv().unwrap()
+        })
+        .await
+        .unwrap();
+        let Update::Saved { message, .. } = saved else {
+            panic!("saved, got {saved:?}");
+        };
+        assert_eq!(message.status, Status::Done);
+        assert_eq!(message.resolution, Some(Resolution::Answered));
+    }
 }
