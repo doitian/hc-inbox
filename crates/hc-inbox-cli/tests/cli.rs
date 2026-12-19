@@ -425,6 +425,39 @@ async fn text_output_escapes_control_characters_and_json_keeps_them() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn markdown_output_for_list_and_show() {
+    let server = TestServer::start().await;
+    let id = server
+        .ok(&[
+            "publish",
+            "--title",
+            "Deploy | failed",
+            "--body",
+            "It **broke**.",
+        ])
+        .await
+        .trim()
+        .to_string();
+
+    let list = server.ok(&["list", "--markdown"]).await;
+    assert!(
+        list.starts_with("| ID | Status | Updated | Source | Title |\n| --- |"),
+        "{list}"
+    );
+    assert!(list.contains(&format!("| `{id}` | ")), "{list}");
+    assert!(list.contains(" | Deploy \\| failed |\n"), "{list}");
+
+    let show = server.ok(&["show", &id, "--markdown"]).await;
+    assert!(show.starts_with("# Deploy | failed\n"), "{show}");
+    assert!(show.contains("## Body\n\n> It **broke**.\n"), "{show}");
+
+    let output = server.run(&["--json", "show", &id, "--markdown"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--markdown and --json"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn triage_works_through_the_waiting_messages() {
     let server = TestServer::start().await;
     let mut ids = Vec::new();

@@ -55,7 +55,11 @@ enum Command {
     /// List messages, the most recently updated first
     List(ListArgs),
     /// Show a message with its history
-    Show { id: String },
+    Show {
+        id: String,
+        #[command(flatten)]
+        format: MarkdownFlag,
+    },
     /// Change a message; each flag is one operation, applied in order and all together
     Update(UpdateArgs),
     /// Answer a message's questions
@@ -152,6 +156,15 @@ struct ListArgs {
     /// At most this many (default: 100)
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
+    #[command(flatten)]
+    format: MarkdownFlag,
+}
+
+#[derive(Debug, Args)]
+struct MarkdownFlag {
+    /// Print Markdown instead of text
+    #[arg(long)]
+    markdown: bool,
 }
 
 #[derive(Debug, Args)]
@@ -350,6 +363,13 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
         (false, None) => bail!("no command given; see --help"),
         (false, Some(command)) => command,
     };
+    let markdown = match &command {
+        Command::List(ListArgs { format, .. }) | Command::Show { format, .. } => format.markdown,
+        _ => false,
+    };
+    if markdown && cli.json {
+        bail!("--markdown and --json can't be used together");
+    }
     let (_, sub) = matches.subcommand().expect("a command was given");
     let client = Client::from_env()?;
     let context = Context::from_env()?;
@@ -374,14 +394,18 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             })?;
             if json {
                 print_json(out, &messages)
+            } else if args.format.markdown {
+                Ok(render::list_markdown(out, &messages)?)
             } else {
                 Ok(render::list(out, &messages)?)
             }
         }
-        Command::Show { id } => {
+        Command::Show { id, format } => {
             let message = client.get(&id)?;
             if json {
                 print_json(out, &message)
+            } else if format.markdown {
+                Ok(render::show_markdown(out, &message)?)
             } else {
                 Ok(render::show(out, &message)?)
             }
@@ -732,6 +756,27 @@ mod tests {
         let (cli, matches) = parse(&["--skill", "list"]).unwrap();
         let err = run(cli, &matches, &mut Vec::new()).unwrap_err();
         assert_eq!(err.to_string(), "--skill takes no command");
+    }
+
+    #[test]
+    fn markdown_excludes_json_and_is_only_for_list_and_show() {
+        assert!(parse(&["list", "--markdown"]).is_ok());
+        assert!(parse(&["show", "msg_x", "--markdown"]).is_ok());
+        for args in [
+            &["list", "--json", "--markdown"][..],
+            &["list", "--markdown", "--json"],
+            &["--json", "list", "--markdown"],
+            &["--json", "show", "msg_x", "--markdown"],
+        ] {
+            let (cli, matches) = parse(args).unwrap();
+            let err = run(cli, &matches, &mut Vec::new()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "--markdown and --json can't be used together",
+                "{args:?}"
+            );
+        }
+        assert!(parse(&["update", "msg_x", "--markdown"]).is_err());
     }
 
     struct ClosedPipe;

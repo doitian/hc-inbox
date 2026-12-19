@@ -24,6 +24,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = { version = "1", features = ["serde"] }
 libc = "0.2"
 minijinja = { version = "3", default-features = false, features = ["builtins", "serde", "urlencode"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 redb = "4.3.0"
 regex = "1"
