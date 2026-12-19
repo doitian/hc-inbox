@@ -413,11 +413,16 @@ runs it here. `--on` may be given once, and what follows `--` is passed on as it
 when the command ends, and hc streams only terminals, so the command goes the way hc reaches the machine, as `hc
 machine ls --json` records it: `ssh -T [-p PORT] TARGET LINE` for an ssh target (`$HC_INBOX_SSH`, else `ssh`), or the
 `--via` command with the line as its last argument. The line is the quoted command for the `hc-inbox-cli` that
-`hc exec --on d7l -- sh -c 'command -v hc-inbox-cli'` finds there; an error of hc's own, such as a machine hc can't
-run anything on, is shown as `cannot find hc-inbox-cli on d7l: …`. Everything happens there: relative paths,
-`--review-*` requests and `$HC_TERMINAL_ID` (not carried, so messages and replies go out without an hc sender) are that
-machine's. Stdin goes along when the parsed command reads it: a `-` for `--body`, `--payload` or `--text`, `triage`, or
-the hidden `api call --input`; otherwise it is closed.
+`hc exec --on d7l -- sh -c 'command -v hc-inbox-cli && command -v hc'` finds there, with only
+`HC_INBOX_ENDPOINT_FROM_HC=<that hc>` set; an error of hc's own, such as a machine hc can't run anything on, is shown as
+`cannot find hc-inbox-cli on d7l: …`. With that variable, the command there asks its hc for its server: it runs `hc
+exec -- hc-inbox-cli api endpoint` (hidden), which prints the server hc's environment names (`HC_INBOX_URL` with its
+token, else `HC_INBOX_SOCKET`, else the default socket) to the pipe it reads. So it reaches the server that `hc exec`
+there, and the TUI, would, whatever the ssh shell sets, and a token is never a command argument. A command that reads
+no stdin gets a pipe this side holds open and ends when it closes (`HC_INBOX_ENDS_WITH_STDIN`), so it ends with the
+ssh. Everything happens there: relative paths, `--review-*` requests and `$HC_TERMINAL_ID` (not carried, so messages
+and replies go out without an hc sender) are that machine's. Stdin goes along when the parsed command reads it: a `-`
+for `--body`, `--payload` or `--text`, `triage`, or the hidden `api call --input`; otherwise it is closed.
 
 **The TUI** takes several, with the selector rules of `hcs`: each `--on` value is a comma-separated list of machine
 names, the flag repeats, `!NAME` leaves a machine out, and `local` is this one. Without `--on` it follows `local`; with

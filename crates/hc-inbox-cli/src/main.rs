@@ -119,6 +119,8 @@ enum ApiCommand {
         #[arg(long, value_name = "SECONDS", default_value_t = 25)]
         wait: u64,
     },
+    /// Print the server this environment names, token included, for `--on` runs here
+    Endpoint,
 }
 
 #[derive(Debug, Args)]
@@ -442,7 +444,16 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
         bail!("--markdown and --json can't be used together");
     }
     let (_, sub) = matches.subcommand().expect("a command was given");
-    let client = Client::from_env()?;
+    if let Command::Api(ApiCommand::Endpoint) = command {
+        let resolved = forward::Resolved::from(hc_inbox_proto::Endpoint::from_env()?);
+        serde_json::to_writer(&mut *out, &resolved)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    let client = match forward::endpoint_from_hc()? {
+        Some(endpoint) => Client::new(endpoint)?,
+        None => Client::from_env()?,
+    };
     let context = Context::from_env()?;
     let json = cli.json;
 
@@ -550,6 +561,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
                 ApiCommand::Events { after, wait } => {
                     remote::serve_events(&client, after, Duration::from_secs(wait))?
                 }
+                ApiCommand::Endpoint => unreachable!("answered before the client"),
             };
             serde_json::to_writer(&mut *out, &envelope)?;
             writeln!(out)?;

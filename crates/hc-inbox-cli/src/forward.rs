@@ -4,14 +4,17 @@
 //! `hc exec` hands output back only once the command ends, and hc streams only terminals, so
 //! the command goes the way hc itself reaches the machine, as `hc machine ls` records it: `ssh
 //! TARGET LINE`, or with `via` the target command with the line as its last argument. The
-//! program it runs there is the `hc-inbox-cli` that machine's hc finds on its `PATH`.
+//! program it runs there is the `hc-inbox-cli` that machine's hc finds on its `PATH`, and it
+//! asks that hc, with `hc exec` there, for the server hc's own environment names (see
+//! [`endpoint_from_hc`]), so a shell from ssh can't point it at another, and no token is ever
+//! a command argument.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use hc_inbox_proto::endpoint;
+use hc_inbox_proto::Endpoint;
 use hc_inbox_proto::machine::{self, LOCAL, Machine, Target};
 use hc_inbox_proto::remote::{self, PROGRAM};
 
@@ -22,13 +25,67 @@ pub const SSH_ENV: &str = "HC_INBOX_SSH";
 /// the ssh from here goes away, so it doesn't outlive the command here.
 pub const ENDS_WITH_STDIN_ENV: &str = "HC_INBOX_ENDS_WITH_STDIN";
 
-/// What the command there needs from hc's environment there, which a shell from ssh may lack.
-const CARRIED: [&str; 4] = [
-    "XDG_RUNTIME_DIR",
-    endpoint::SOCKET_ENV,
-    endpoint::URL_ENV,
-    endpoint::TOKEN_ENV,
-];
+/// The hc there, set on the command run there: it reaches the server that `hc exec` there,
+/// and so the TUI, would.
+pub const ENDPOINT_FROM_HC_ENV: &str = "HC_INBOX_ENDPOINT_FROM_HC";
+
+/// A server as `hc-inbox-cli api endpoint` prints it.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Resolved {
+    Socket(PathBuf),
+    Url { url: String, token: Option<String> },
+}
+
+impl From<Endpoint> for Resolved {
+    fn from(endpoint: Endpoint) -> Self {
+        match endpoint {
+            Endpoint::Unix(path) => Resolved::Socket(path),
+            Endpoint::Tcp { authority, token } => Resolved::Url {
+                url: format!("http://{authority}"),
+                token,
+            },
+            Endpoint::Machine { .. } => unreachable!("the environment names no machine"),
+        }
+    }
+}
+
+impl Resolved {
+    fn endpoint(self) -> Result<Endpoint> {
+        Ok(match self {
+            Resolved::Socket(path) => Endpoint::Unix(path),
+            Resolved::Url { url, token } => Endpoint::from_url(&url, token)?,
+        })
+    }
+}
+
+/// With [`ENDPOINT_FROM_HC_ENV`] set, the server that hc's environment here names, read from
+/// `hc exec -- hc-inbox-cli api endpoint`'s output.
+pub fn endpoint_from_hc() -> Result<Option<Endpoint>> {
+    let Some(hc) = std::env::var_os(ENDPOINT_FROM_HC_ENV).filter(|hc| !hc.is_empty()) else {
+        return Ok(None);
+    };
+    let program = std::env::current_exe().context("cannot find this program")?;
+    let output = Command::new(&hc)
+        .arg("exec")
+        .arg("--")
+        .arg(&program)
+        .args(["api", "endpoint"])
+        .env_remove(ENDPOINT_FROM_HC_ENV)
+        .env_remove(ENDS_WITH_STDIN_ENV)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("cannot run {}", PathBuf::from(&hc).display()))?;
+    if !output.status.success() {
+        bail!(
+            "cannot ask hc here for its hc-inbox server: {}",
+            remote::hc_error(&String::from_utf8_lossy(&output.stderr))
+        );
+    }
+    let resolved: Resolved = serde_json::from_slice(&output.stdout)
+        .context("cannot read the hc-inbox server hc here names")?;
+    resolved.endpoint().map(Some)
+}
 
 /// The one machine `--on` names: `None` for this one.
 pub fn target(on: &str) -> Result<Option<Machine>> {
@@ -127,25 +184,21 @@ fn command(machine: &Machine, line: &str) -> Result<Command> {
     Ok(command)
 }
 
-/// The `hc-inbox-cli` that `machine`'s hc finds and the [`CARRIED`] variables hc has there,
-/// as `NAME=VALUE`.
-fn program(machine: &str) -> Result<(String, Vec<String>)> {
+/// The `hc-inbox-cli` and the `hc` that `machine`'s hc finds; nothing else of its environment.
+fn program(machine: &str) -> Result<(String, String)> {
     let hc = machine::hc_program();
-    let script = format!(
-        "command -v {PROGRAM} && {{ env | grep -E '^({})='; true; }}",
-        CARRIED.join("|")
-    );
+    let script = format!("command -v {PROGRAM} && command -v hc");
     let output = Command::new(&hc)
         .args(["exec", "--on", machine, "--", "sh", "-c", &script])
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("cannot run {}", hc.display()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut lines = stdout.lines();
-    if let Some(path) = lines.next().filter(|path| !path.is_empty())
+    let mut lines = stdout.lines().filter(|line| !line.is_empty());
+    if let (Some(program), Some(hc)) = (lines.next(), lines.next())
         && output.status.success()
     {
-        return Ok((path.to_string(), lines.map(str::to_string).collect()));
+        return Ok((program.to_string(), hc.to_string()));
     }
     let stderr = remote::hc_error(&String::from_utf8_lossy(&output.stderr));
     if stderr.is_empty() {
@@ -156,7 +209,8 @@ fn program(machine: &str) -> Result<(String, Vec<String>)> {
 
 /// Runs `args` on `machine` and exits as it does, passing stdin on when `stdin` is set.
 pub fn run(machine: &Machine, args: &[OsString], stdin: bool) -> Result<ExitCode> {
-    let (program, mut env) = program(&machine.name)?;
+    let (program, hc) = program(&machine.name)?;
+    let mut env = vec![format!("{ENDPOINT_FROM_HC_ENV}={hc}")];
     if !stdin {
         env.push(format!("{ENDS_WITH_STDIN_ENV}=1"));
     }
@@ -234,6 +288,21 @@ mod tests {
             String::from_utf8(output.stdout).unwrap(),
             "env\nA=b c\n/bin/hc-inbox-cli\npublish\n--title\nit's $HOME `x`\n"
         );
+    }
+
+    #[test]
+    fn a_resolved_server_reads_back_as_it_was() {
+        for endpoint in [
+            Endpoint::Unix("/run/user/1/hc-inbox/server.sock".into()),
+            Endpoint::Tcp {
+                authority: "127.0.0.1:7000".into(),
+                token: Some("t".into()),
+            },
+        ] {
+            let json = serde_json::to_string(&Resolved::from(endpoint.clone())).unwrap();
+            let back: Resolved = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.endpoint().unwrap(), endpoint, "{json}");
+        }
     }
 
     #[test]

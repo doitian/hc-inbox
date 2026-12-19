@@ -633,15 +633,20 @@ async fn a_bot_triages_a_forwarded_message_and_the_answer_comes_back() {
 /// An `hc` that knows the machines d7l (connected, its server at `remote`, reached with the
 /// stub `ssh` in `dir` at `you@d7l-host:2222`), box (the same, through a `--via` command), off
 /// (connected, but its hc can't run anything) and down (unreachable). The `ssh` runs the line
-/// here, as the real one would run it there: without this terminal's id. Each run's arguments
-/// go to `calls`, after `-i ` when stdin came along.
+/// here, as the real one would run it there: without this terminal's id, and with a shell's
+/// settings that point at no server. hc's own environment there holds [`FAKE_TOKEN`]. Each
+/// `--on` run's arguments go to `calls`, after `-i ` when stdin came along, and so does what a
+/// shell script it runs prints.
+const FAKE_TOKEN: &str = "fake-token-6b1d0c";
+
 fn stub_hc(dir: &Path, remote: &Path) -> PathBuf {
     let path = dir.join("hc");
     let cli_dir = Path::new(env!("CARGO_BIN_EXE_hc-inbox-cli"))
         .parent()
         .unwrap();
     let env = format!(
-        "PATH='{}':/usr/bin:/bin HC_INBOX_SOCKET='{}' HC_TERMINAL_ID=",
+        "PATH='{}':'{}':/usr/bin:/bin HC_INBOX_SOCKET='{}' HC_INBOX_TOKEN={FAKE_TOKEN} HC_TERMINAL_ID=",
+        dir.display(),
         cli_dir.display(),
         remote.display()
     );
@@ -655,8 +660,8 @@ machine)
   ;;
 exec)
   shift
-  machine=$2
-  shift 2
+  machine=
+  if [ "$1" = --on ]; then machine=$2; shift 2; fi
   [ "$1" = --timeout ] && shift 2
   input=
   if [ "$1" = -i ]; then shift; input='-i '; else exec < /dev/null; fi
@@ -665,7 +670,14 @@ exec)
     echo '{{"error":{{"hint":"","kind":"unreachable","message":"cannot reach off"}}}}' >&2
     exit 4
   fi
+  unset HC_INBOX_URL
+  [ "$machine" ] || {env} exec "$@"
   echo "$input$@" >> '{log}'
+  if [ "$1" = sh ]; then
+    out=$({env} "$@") || exit $?
+    printf '%s\n' "$out" | tee -a '{log}'
+    exit 0
+  fi
   {env} exec "$@"
   ;;
 *) exit 9 ;;
@@ -694,7 +706,8 @@ for word; do
   if [ -z "$shown" ]; then shown=$(basename "$word"); else shown="$shown $word"; fi
 done
 echo "$input$shown" >> '{log}'
-PATH='{cli_dir}':/usr/bin:/bin HC_TERMINAL_ID= exec perl -e \
+PATH='{cli_dir}':/usr/bin:/bin HC_TERMINAL_ID= HC_INBOX_URL=http://127.0.0.1:9 \
+  HC_INBOX_SOCKET=/nonexistent/server.sock exec perl -e \
   'setpgrp(0, 0); open my $f, ">", shift or die; print $f $$; close $f; exec @ARGV or die' \
   '{pid}' "$@"
 "#,
@@ -809,7 +822,19 @@ async fn on_another_machine_the_command_runs_there() {
     );
     let id = String::from_utf8(output.stdout).unwrap().trim().to_string();
     let message = machines.remote.client().get(&id).await.unwrap();
-    assert_eq!(message.body, "piped here, read there");
+    assert_eq!(
+        message.body, "piped here, read there",
+        "it went to the server hc there names, not the shell's"
+    );
+    let calls = machines.calls();
+    assert!(
+        calls.contains(&format!("{}\n", machines.dir.path().join("hc").display())),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains(FAKE_TOKEN),
+        "no token in a command or discovery: {calls}"
+    );
     assert_eq!(message.sender, None, "$HC_TERMINAL_ID stays here");
     assert_eq!(
         machines.local.client().get(&id).await.unwrap_err().status(),
