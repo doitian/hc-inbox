@@ -615,10 +615,6 @@ fn the_last_open_question_finishes_the_message_with_free_text() {
     let mut app = app_with(vec![answered]);
     press(&mut app, "\n");
     assert_eq!(form(&app).focus, Focus::Other, "q2 has no choices");
-    assert!(
-        press(&mut app, "\n").is_none(),
-        "empty free text sends nothing"
-    );
     press(&mut app, "the build is red");
     app.handle_key(ctrl('w'));
     let request = answer_request(press(&mut app, "pink\n"));
@@ -629,6 +625,199 @@ fn the_last_open_question_finishes_the_message_with_free_text() {
         Some("the build is pink")
     );
     assert!(request.answers[0].selected.is_empty());
+}
+
+#[test]
+fn skipping_a_blank_free_text_question_finishes_with_the_answers_given() {
+    let mut answered = rollback();
+    answered.version = 3;
+    answered.answers = vec![Answer {
+        question: "q1".into(),
+        selected: vec!["Wait".into()],
+        other: None,
+        note: None,
+    }];
+    let mut app = app_with(vec![answered]);
+    press(&mut app, "\n");
+    assert_eq!(form(&app).focus, Focus::Other, "q2 has no choices");
+    press(&mut app, "   ");
+    assert!(screen(&app).contains("enter finish"), "{}", screen(&app));
+    let request = answer_request(press(&mut app, "\n"));
+    assert_eq!(request.if_version, Some(3));
+    assert!(request.done);
+    assert_eq!(request.answers.len(), 1, "the saved q1 answer goes with it");
+    assert_eq!(request.answers[0].question, "q1");
+    assert_eq!(request.answers[0].selected, ["Wait"]);
+}
+
+#[test]
+fn blank_questions_are_skipped_in_turn_until_none_is_left_open() {
+    let msg = message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "questions": [
+                { "id": "q1", "prompt": "Why?" },
+                { "id": "q2", "prompt": "Which?", "choices": ["A", "B"] },
+                { "id": "q3", "prompt": "Anything else?" }
+            ]
+        }),
+    );
+    let mut app = app_with(vec![msg.clone()]);
+    press(&mut app, "\n");
+    assert!(screen(&app).contains("enter skip"), "{}", screen(&app));
+    assert!(press(&mut app, "\n").is_none(), "q1 is skipped");
+    assert_eq!(form(&app).current, 1);
+    press(&mut app, "\x1b");
+    press(&mut app, "\n");
+    assert_eq!(form(&app).current, 0, "skips last only for the open form");
+    assert!(press(&mut app, "\n").is_none(), "q1 is skipped again");
+    assert_eq!(form(&app).current, 1);
+    assert!(screen(&app).contains("enter send"), "{}", screen(&app));
+    let request = answer_request(press(&mut app, "\n"));
+    assert!(!request.done, "q3 is still open");
+    let saved = save(&mut app, msg, &request);
+    assert_eq!(form(&app).current, 2, "the skipped q1 does not come back");
+    assert!(screen(&app).contains("enter finish"), "{}", screen(&app));
+    let request = answer_request(press(&mut app, "\n"));
+    assert!(request.done, "the last blank question finishes the message");
+    assert_eq!(request.answers.len(), 1, "the saved q2 answer goes with it");
+    assert_eq!(request.answers[0].question, "q2");
+    save(&mut app, saved, &request);
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn clearing_a_saved_free_text_answer_does_not_erase_it() {
+    let msg = message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "version": 2,
+            "questions": [{ "id": "q1", "prompt": "Why?" }],
+            "answers": [{ "question": "q1", "selected": [], "other": "earlier" }]
+        }),
+    );
+    let mut app = app_with(vec![msg.clone()]);
+    press(&mut app, "\n");
+    assert_eq!(form(&app).entry().other, "earlier");
+    app.handle_key(ctrl('u'));
+    let request = answer_request(press(&mut app, "\n"));
+    assert!(request.done);
+    assert_eq!(request.answers.len(), 1, "the saved answer is resent");
+    assert_eq!(request.answers[0].other.as_deref(), Some("earlier"));
+    let saved = save(&mut app, msg, &request);
+    assert_eq!(saved.answers[0].other.as_deref(), Some("earlier"));
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn skipping_every_blank_question_in_a_row_finishes_the_message() {
+    let msg = message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "questions": [
+                { "id": "q1", "prompt": "Why?" },
+                { "id": "q2", "prompt": "Anything else?" }
+            ]
+        }),
+    );
+    let mut app = app_with(vec![msg.clone()]);
+    press(&mut app, "\n");
+    assert!(press(&mut app, "\n").is_none());
+    assert_eq!(form(&app).current, 1);
+    let request = answer_request(press(&mut app, "\n"));
+    assert!(request.done);
+    assert!(request.answers.is_empty());
+    save(&mut app, msg, &request);
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn a_terminal_review_finishes_with_the_saved_answers_in_both_visiting_orders() {
+    let original = message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "version": 4,
+            "questions": [
+                { "id": "q1", "prompt": "Roll back?", "choices": ["Roll back", "Wait"], "recommended": "Wait" },
+                { "id": "q2", "prompt": "Why?" }
+            ],
+            "review": { "kind": "last", "terminal": "t12" }
+        }),
+    );
+
+    let mut app = app_with(vec![original.clone()]);
+    press(&mut app, "\n");
+    let first = answer_request(press(&mut app, "\n"));
+    assert!(!first.done);
+    let saved = save(&mut app, original.clone(), &first);
+    assert_eq!(form(&app).version, 5);
+    assert_eq!(form(&app).current, 1);
+    let finish = answer_request(press(&mut app, "\n"));
+    assert_eq!(finish.if_version, Some(5));
+    assert!(finish.done);
+    assert_eq!(finish.answers, first.answers, "q1 is resent unchanged");
+    save(&mut app, saved, &finish);
+    assert_eq!(app.mode, Mode::Normal);
+
+    let mut app = app_with(vec![original]);
+    press(&mut app, "\n");
+    app.handle_key(key(KeyCode::Right));
+    assert!(press(&mut app, "\n").is_none(), "blank q2 is skipped");
+    assert_eq!(form(&app).current, 0);
+    let finish = answer_request(press(&mut app, "\n"));
+    assert!(finish.done);
+    assert_eq!(
+        finish.answers, first.answers,
+        "answering q1 last sends it too"
+    );
+}
+
+#[test]
+fn skipping_a_blank_question_then_answering_the_last_one_finishes() {
+    let msg = message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "questions": [
+                { "id": "q1", "prompt": "Why?" },
+                { "id": "q2", "prompt": "Which?", "choices": ["A", "B"] }
+            ]
+        }),
+    );
+    let mut app = app_with(vec![msg]);
+    press(&mut app, "\n");
+    assert!(press(&mut app, "\n").is_none(), "blank q1 is skipped");
+    assert_eq!(form(&app).current, 1);
+    let request = answer_request(press(&mut app, "\n"));
+    assert!(request.done, "q2 is the last open question");
+    assert_eq!(request.answers[0].question, "q2");
+}
+
+#[test]
+fn a_stale_blank_finish_closes_the_form_with_the_conflict() {
+    let msg = message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({ "questions": [{ "id": "q1", "prompt": "Why?" }] }),
+    );
+    let mut app = app_with(vec![msg.clone()]);
+    press(&mut app, "\n");
+    let finish = job(press(&mut app, "\n"));
+    assert!(form(&app).sending.is_some());
+    let mut current = msg;
+    current.version += 1;
+    app.update(Update::Rejected {
+        label: finish.label,
+        error: "409".into(),
+        current: Some(Box::new(current)),
+        ticket: finish.ticket,
+    });
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.notice.as_ref().unwrap().error);
 }
 
 #[test]

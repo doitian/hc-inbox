@@ -1627,6 +1627,134 @@ mod tests {
     }
 
     #[test]
+    fn finishing_a_terminal_review_with_saved_answers_notifies_the_sender() {
+        let (_dir, store) = store();
+        let message = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                sender: Some(Address::new(AddressKind::Hc, "t12")),
+                subscribers: vec![Address::new(AddressKind::Bot, "triage"), Address::user()],
+                status: Some(Status::Pending),
+                questions: vec![question(), question()],
+                review: Some(ReviewRequest::Last {
+                    terminal: "t12".into(),
+                    session: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        for delivery in store.deliveries().unwrap() {
+            assert!(!delivery.reply);
+            store
+                .record_attempt(delivery.seq, Outcome::Delivered)
+                .unwrap();
+        }
+        let answer = |question: &str| Answer {
+            question: question.into(),
+            selected: vec!["Yes".into()],
+            other: None,
+            note: None,
+        };
+        let after_q2 = store
+            .answer(
+                &message.id,
+                AnswerRequest {
+                    if_version: Some(message.version),
+                    answers: vec![answer("q2")],
+                    done: false,
+                    dismiss: false,
+                },
+            )
+            .unwrap();
+        let after_q1 = store
+            .answer(
+                &after_q2.id,
+                AnswerRequest {
+                    if_version: Some(after_q2.version),
+                    answers: vec![answer("q1")],
+                    done: false,
+                    dismiss: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(after_q1.answers, [answer("q2"), answer("q1")]);
+        assert!(targets(&store).is_empty(), "partial answers wait");
+
+        let done = store
+            .answer(
+                &after_q1.id,
+                AnswerRequest {
+                    if_version: Some(after_q1.version),
+                    answers: after_q1.answers.clone(),
+                    done: true,
+                    dismiss: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            done.answers,
+            [answer("q2"), answer("q1")],
+            "resending the saved answers duplicates or reorders none"
+        );
+        let expected = [
+            ("hc:t12".to_string(), Some(Resolution::Answered)),
+            ("bot:triage".to_string(), Some(Resolution::Answered)),
+        ];
+        assert_eq!(replies(&store), expected);
+
+        let err = store
+            .answer(
+                &done.id,
+                AnswerRequest {
+                    if_version: Some(after_q1.version),
+                    answers: done.answers.clone(),
+                    done: true,
+                    dismiss: false,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Conflict { .. }));
+    }
+
+    #[test]
+    fn finishing_with_a_blank_question_sends_the_answers_given() {
+        let (_dir, store) = store();
+        let message = from_agent(
+            &store,
+            PublishRequest {
+                questions: vec![question(), question()],
+                ..Default::default()
+            },
+        );
+        store
+            .answer(
+                &message.id,
+                AnswerRequest {
+                    if_version: None,
+                    answers: vec![Answer {
+                        question: "q1".into(),
+                        selected: vec!["Yes".into()],
+                        other: None,
+                        note: None,
+                    }],
+                    done: false,
+                    dismiss: false,
+                },
+            )
+            .unwrap();
+        let done = finish(&store, &message.id, false);
+        assert_eq!(done.status, Status::Done);
+        assert_eq!(done.resolution, Some(Resolution::Answered));
+        let queued = store.deliveries().unwrap();
+        assert_eq!(targets(&store), [("hc:t12".into(), true)]);
+        let reply: Reply = serde_json::from_str(&queued[0].body).unwrap();
+        assert_eq!(reply.resolution, Some(Resolution::Answered));
+        assert_eq!(reply.answers.len(), 1);
+        assert_eq!(reply.answers[0].question, "q1");
+    }
+
+    #[test]
     fn a_dismissed_question_tells_its_sender_and_the_subscribers() {
         let (_dir, store) = store();
         let message = store
