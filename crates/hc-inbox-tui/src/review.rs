@@ -139,11 +139,27 @@ fn file_stem(id: &str) -> String {
         .collect()
 }
 
-/// The title, the body, fenced as JSON when it is a JSON object or array, and the payload.
+/// The title on one line, the payload, and last the body, fenced as JSON when it is a JSON
+/// object or array. A prose body may leave Markdown open at its end, such as a code fence
+/// closed by the end of the file, so nothing generated follows it.
 fn body_document(message: &Message) -> String {
-    let mut document = format!("# {}\n", message.title.trim());
+    let title: Vec<&str> = message
+        .title
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut document = format!("# {}\n", title.join(" "));
     let body = message.body.trim_end();
-    if !body.trim().is_empty() {
+    let has_body = !body.trim().is_empty();
+    if let Some(payload) = &message.payload {
+        document.push_str("\n## Payload\n\n");
+        document.push_str(&fenced_json(&pretty::payload(payload.get())));
+        if has_body {
+            document.push_str("\n## Body\n");
+        }
+    }
+    if has_body {
         document.push('\n');
         match pretty::json_text(body) {
             Some(json) => document.push_str(&fenced_json(&json)),
@@ -152,10 +168,6 @@ fn body_document(message: &Message) -> String {
                 document.push('\n');
             }
         }
-    }
-    if let Some(payload) = &message.payload {
-        document.push_str("\n## Payload\n\n");
-        document.push_str(&fenced_json(&pretty::payload(payload.get())));
     }
     document
 }
@@ -415,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn the_review_document_indents_a_json_body_and_adds_the_payload() {
+    fn the_review_document_adds_the_payload_before_an_indented_json_body() {
         let message: Message = serde_json::from_str(
             r#"{"id":"msg_1","version":1,"status":"pending","source":"api","title":"Run",
                 "body":"{\"ok\":false}",
@@ -425,8 +437,20 @@ mod tests {
         .unwrap();
         assert_eq!(
             body_document(&message),
-            "# Run\n\n```json\n{\n  \"ok\": false\n}\n```\n\n## Payload\n\n\
-             ````json\n{\n  \"n\": 18446744073709551617,\n  \"s\": \"```\"\n}\n````\n"
+            "# Run\n\n## Payload\n\n\
+             ````json\n{\n  \"n\": 18446744073709551617,\n  \"s\": \"```\"\n}\n````\n\n\
+             ## Body\n\n```json\n{\n  \"ok\": false\n}\n```\n"
+        );
+
+        let mut open_fence = message.clone();
+        open_fence.title = "Build\n```".into();
+        open_fence.body = "```text\npartial log".into();
+        assert_eq!(
+            body_document(&open_fence),
+            "# Build ```\n\n## Payload\n\n\
+             ````json\n{\n  \"n\": 18446744073709551617,\n  \"s\": \"```\"\n}\n````\n\n\
+             ## Body\n\n```text\npartial log\n",
+            "a fence the body leaves open, or a title of several lines, can't take in the payload"
         );
 
         let mut prose = message.clone();

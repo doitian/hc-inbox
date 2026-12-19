@@ -219,14 +219,14 @@ fn detail_lines(message: &Message, show_payload: bool) -> Vec<Line<'static>> {
         match &message.payload {
             Some(payload) => {
                 out.push(Line::styled("payload (p shows the body)", dim));
-                out.extend(lines(&pretty::payload(payload.get())));
+                out.extend(lines(&pretty::on_screen(pretty::payload(payload.get()))));
             }
             None => out.push(Line::styled("no payload (p shows the body)", dim)),
         }
     } else if !message.body.trim().is_empty() {
         out.push(Line::raw(""));
         match pretty::json_text(&message.body) {
-            Some(json) => out.extend(lines(&json)),
+            Some(json) => out.extend(lines(&pretty::on_screen(json))),
             None => out.extend(lines(&message.body)),
         }
     }
