@@ -857,6 +857,47 @@ async fn on_another_machine_every_command_goes_to_its_server() {
         ])
         .await;
     assert!(review.contains("review request"), "{review}");
+
+    let reply = machines
+        .fails(&["--on", "d7l", "reply", &id, "--text", "hi"])
+        .await;
+    assert!(reply.contains("give --from"), "{reply}");
+    let replied: Message = serde_json::from_str(
+        &machines
+            .ok(&[
+                "--on", "d7l", "reply", &id, "--text", "hi", "--from", "user", "--json",
+            ])
+            .await,
+    )
+    .unwrap();
+    assert_eq!(replied.version, answered.version + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_server_is_down_fails_at_once() {
+    let local = TestServer::start().await;
+    let dir = tempfile::Builder::new().prefix("hcm").tempdir().unwrap();
+    let hc = stub_hc(dir.path(), &dir.path().join("none.sock"));
+    let run = |args: &'static [&'static str]| {
+        let mut command = local.command(args);
+        command.env("HC_INBOX_HC", &hc);
+        tokio::task::spawn_blocking(move || command.output().unwrap())
+    };
+    for args in [
+        &["--on", "d7l", "watch", "--after", "0", "--count", "1"][..],
+        &["--on", "d7l", "list"][..],
+    ] {
+        let output = timeout(Duration::from_secs(20), run(args))
+            .await
+            .expect("it fails rather than waits")
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot reach the hc-inbox server on d7l"),
+            "{stderr}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -923,6 +964,23 @@ async fn several_machines_merge_lists_and_find_each_message() {
         .ok(&["--on", "local,d7l", "--on", "!local", "list"])
         .await;
     assert_eq!(excluded.lines().count(), 1, "{excluded}");
+    let connected = machines.ok(&["--on", "!local", "list"]).await;
+    assert_eq!(
+        connected, excluded,
+        "leaving out alone starts from every connected machine"
+    );
+
+    let replied: Message = serde_json::from_str(
+        &machines
+            .ok(&[&both[..], &["reply", &old.id, "--text", "here", "--json"]].concat())
+            .await,
+    )
+    .unwrap();
+    let from = replied.history.last().unwrap();
+    assert!(
+        serde_json::to_string(from).unwrap().contains("t12"),
+        "a local message's reply is still from this terminal: {from:?}"
+    );
     let unknown = machines.fails(&["--on", "nope", "list"]).await;
     assert!(unknown.contains("unknown machine \"nope\""), "{unknown}");
     let off = machines.fails(&["--on", "off", "list"]).await;

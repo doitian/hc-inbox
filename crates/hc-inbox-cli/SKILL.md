@@ -155,6 +155,6 @@ resumes after a `seq` you saw. Filter with `--status`, `--subscriber`, `--source
 
 `--on MACHINE` runs any command against the server on another machine that hc reaches
 (`hc machine ls`); `local` is this one and the default. `--on local,d7l` lists or watches
-several at once, with a `machine` field on each message or event. There, messages and replies
-aren't sent as `hc:$HC_TERMINAL_ID` (that server can't reach your terminal), and review
-requests are refused: publish them from that machine.
+several at once, with a `machine` field on each message or event. That server can't reach
+your terminal: messages you publish there have no sender, a reply there needs `--from`, and
+review requests are refused (publish them from that machine).

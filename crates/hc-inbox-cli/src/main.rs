@@ -403,27 +403,25 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
     }
     let (_, sub) = matches.subcommand().expect("a command was given");
     let servers = servers::connect(&cli.on)?;
-    let remote = servers.iter().any(|server| server.remote);
-    let context = if remote {
-        // A terminal here can't be reached from another machine's server.
-        Context {
-            terminal: None,
-            ..Context::from_env()?
-        }
-    } else {
-        Context::from_env()?
-    };
+    let context = Context::from_env()?;
     let several = servers.len() > 1;
     let json = cli.json;
 
     match command {
         Command::Publish(args) => {
-            let client = &servers::only(&servers, "publish")?.client;
-            let request = publish_request(args, sub, &context)?;
-            if remote && request.review.is_some() {
-                bail!(REMOTE_REVIEW);
+            let server = servers::only(&servers, "publish")?;
+            let chosen_sender = args.from.is_some();
+            let mut request = publish_request(args, sub, &context)?;
+            if server.remote {
+                if request.review.is_some() {
+                    bail!(REMOTE_REVIEW);
+                }
+                // Another machine's server can't reach a terminal here.
+                if !chosen_sender {
+                    request.sender = None;
+                }
             }
-            let message = client.publish(&request)?;
+            let message = server.client.publish(&request)?;
             if json {
                 print_json(out, &message)
             } else {
@@ -477,11 +475,11 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             let id = args.id.clone();
             let if_version = args.if_version;
             let ops = update_ops(args, sub, &context)?;
-            if remote && ops.iter().any(|op| matches!(op, Op::SetReview(Some(_)))) {
+            let server = servers::find(&servers, &id)?;
+            if server.remote && ops.iter().any(|op| matches!(op, Op::SetReview(Some(_)))) {
                 bail!(REMOTE_REVIEW);
             }
-            let client = &servers::find(&servers, &id)?.client;
-            let message = update::patch(client, &id, ops, if_version, &mut io::stderr())?;
+            let message = update::patch(&server.client, &id, ops, if_version, &mut io::stderr())?;
             print_changed(out, &message, json)
         }
         Command::Answer(args) => {
@@ -500,8 +498,15 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             print_changed(out, &message, json)
         }
         Command::Reply(args) => {
-            let client = &servers::find(&servers, &args.id)?.client;
-            let message = client.reply(
+            let server = servers::find(&servers, &args.id)?;
+            if server.remote && args.from.is_none() && context.terminal.is_some() {
+                bail!(
+                    "{}'s server can't reach this terminal, so the reply can't be from it; \
+                     give --from, such as --from user",
+                    server.machine
+                );
+            }
+            let message = server.client.reply(
                 &args.id,
                 &ReplyRequest {
                     from: identity(args.from, &context),

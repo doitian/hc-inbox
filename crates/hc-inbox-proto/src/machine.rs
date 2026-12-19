@@ -2,7 +2,8 @@
 //! (`hc machine ls`) reaches, with the selector rules of `hcs`.
 //!
 //! Each `--on` value is a comma-separated list of machine names, and `!NAME` leaves one out;
-//! `local` is this computer. With no names to include, the selection is `local`.
+//! `local` is this computer. Without `--on` the selection is `local`; with only names to leave
+//! out, it starts from `local` and every connected machine, as in `hcs`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -92,14 +93,17 @@ fn parse(selectors: &[String]) -> Result<Selectors, SelectError> {
     Ok(parsed)
 }
 
-/// Whether `selectors` name a machine other than `local`, so [`select`] needs the machine list.
+/// Whether [`select`] needs the machine list: when `selectors` name a machine other than `local`
+/// or only leave machines out.
 pub fn needs_machines(selectors: &[String]) -> Result<bool, SelectError> {
     let parsed = parse(selectors)?;
-    Ok(parsed
-        .wanted
-        .iter()
-        .chain(&parsed.left_out)
-        .any(|name| name != LOCAL))
+    let only_left_out = parsed.wanted.is_empty() && !parsed.left_out.is_empty();
+    Ok(only_left_out
+        || parsed
+            .wanted
+            .iter()
+            .chain(&parsed.left_out)
+            .any(|name| name != LOCAL))
 }
 
 /// The machines `selectors` come to, in the order named, given the machines hc knows.
@@ -109,10 +113,19 @@ pub fn select(selectors: &[String], machines: &[Machine]) -> Result<Vec<Target>,
     if let Some(out) = parsed.left_out.iter().find(|name| !known(name)) {
         return Err(SelectError::Unknown(out.clone()));
     }
-    let wanted = if parsed.wanted.is_empty() {
+    let wanted = if !parsed.wanted.is_empty() {
+        parsed.wanted
+    } else if parsed.left_out.is_empty() {
         vec![LOCAL.to_string()]
     } else {
-        parsed.wanted
+        std::iter::once(LOCAL.to_string())
+            .chain(
+                machines
+                    .iter()
+                    .filter(|machine| machine.state == "connected")
+                    .map(|machine| machine.name.clone()),
+            )
+            .collect()
     };
     let mut chosen: Vec<String> = Vec::new();
     for name in wanted {
@@ -211,6 +224,7 @@ mod tests {
         assert_eq!(select(&[], &[]), Ok(vec![Target::Local]));
         assert_eq!(select(&on(&["local"]), &[]), Ok(vec![Target::Local]));
         assert!(!needs_machines(&on(&["local", "!local,"])).unwrap());
+        assert!(!needs_machines(&on(&[])).unwrap());
     }
 
     #[test]
@@ -234,6 +248,31 @@ mod tests {
     }
 
     #[test]
+    fn leaving_out_alone_starts_from_every_connected_machine() {
+        let machines = [
+            machine("d7l", "connected"),
+            machine("vps", "connected"),
+            machine("wsl", "unreachable"),
+        ];
+        assert!(needs_machines(&on(&["!local"])).unwrap());
+        assert_eq!(
+            select(&on(&["!local"]), &machines),
+            Ok(vec![
+                Target::Remote("d7l".into()),
+                Target::Remote("vps".into())
+            ])
+        );
+        assert_eq!(
+            select(&on(&["!vps"]), &machines),
+            Ok(vec![Target::Local, Target::Remote("d7l".into())])
+        );
+        assert_eq!(
+            select(&on(&["!local", "!d7l,!vps"]), &machines),
+            Err(SelectError::Nothing)
+        );
+    }
+
+    #[test]
     fn refuses_what_is_not_one_reachable_machine() {
         let machines = [machine("d7l", "connected"), machine("wsl", "unreachable")];
         assert_eq!(
@@ -253,7 +292,7 @@ mod tests {
             "machine \"wsl\" is unreachable: ssh timed out"
         );
         assert_eq!(
-            select(&on(&["!local"]), &machines),
+            select(&on(&["local", "!local"]), &machines),
             Err(SelectError::Nothing)
         );
     }

@@ -142,7 +142,7 @@ fn exec_blocking(
     if output.status.success() {
         return Ok(output.stdout);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stderr = hc_error(&String::from_utf8_lossy(&output.stderr));
     let mut error = if stderr.is_empty() {
         format!("hc exec ended with {}", output.status)
     } else {
@@ -154,6 +154,27 @@ fn exec_blocking(
         ));
     }
     Err(failed(error))
+}
+
+/// What hc wrote to stderr: its own errors are JSON (`{"error":{"message","hint"}}`), shown
+/// as their message and hint; anything else, such as the program's own stderr, as written.
+fn hc_error(stderr: &str) -> String {
+    #[derive(Deserialize)]
+    struct Wrapped {
+        error: HcError,
+    }
+    #[derive(Deserialize)]
+    struct HcError {
+        message: String,
+        #[serde(default)]
+        hint: String,
+    }
+    let stderr = stderr.trim();
+    match serde_json::from_str::<Wrapped>(stderr) {
+        Ok(Wrapped { error }) if error.hint.is_empty() => error.message,
+        Ok(Wrapped { error }) => format!("{} ({})", error.message, error.hint),
+        Err(_) => stderr.to_string(),
+    }
 }
 
 /// `api call`: one request to this machine's server, answered as an [`Envelope`].
@@ -220,6 +241,17 @@ pub fn serve_events(client: &blocking::Client, after: u64, wait: Duration) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hc_errors_show_their_message() {
+        assert_eq!(
+            hc_error(
+                r#"{"error":{"hint":"machines: d7l","kind":"machine_unknown","message":"unknown machine \"nope\""}}"#
+            ),
+            "unknown machine \"nope\" (machines: d7l)"
+        );
+        assert_eq!(hc_error(" plain\n"), "plain");
+    }
 
     #[test]
     fn an_unreadable_answer_names_the_machine() {

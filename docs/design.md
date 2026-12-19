@@ -405,7 +405,8 @@ the 1000 most recently updated messages in `triage` (the API's largest list), an
 
 `hc-inbox-cli` and `hc-inbox-tui` talk to this machine's server by default. `--on` picks the machines whose servers they
 use instead, with the selector rules of `hcs`: each value is a comma-separated list of machine names, the flag
-repeats, `!NAME` leaves a machine out, and `local` is this one. Without a name to include, the selection is `local`.
+repeats, `!NAME` leaves a machine out, and `local` is this one. Without `--on` the selection is `local`; with only
+machines to leave out, it starts, as in `hcs`, from `local` and every connected machine.
 A machine other than `local` must be one `hc machine ls` lists as `connected`; an unknown or unconnected one is an
 error naming it. The `hc` that lists and reaches them is `$HC_INBOX_HC`, else `hc` (the TUI's `--hc` too).
 
@@ -424,9 +425,11 @@ one run of a hidden command, `hc exec --on M --timeout 60 [-i] -- hc-inbox-cli a
   events, a poll apart, and resume without a gap. A client asking for only new events reads `last_seq` from `GET /v1/health` first.
 
 What the client reads (`--body -`, `--file`, `--payload -`) is read here and sent. A review request names files and
-terminals on the client's machine, which the other server can't open, so `publish` and `update` refuse one when a
-selected machine is not `local`, and `$HC_TERMINAL_ID` is not used as the sender: the other server can't reach a
-terminal here.
+terminals on the client's machine, which the other server can't open, so `publish` and `update` refuse one for a
+message on another machine. That server can't reach a terminal here either: `publish` there leaves out the sender
+`hc:$HC_TERMINAL_ID` (an explicit `--from` stays), and `reply` there from a terminal needs `--from`, so an agent's reply
+isn't recorded as the person's. The first call to another machine's events reads its `/v1/health`, so a `watch` whose
+machine or server is down fails at once rather than retrying.
 
 With several machines, the CLI's `list` asks each server, merges the lists most recently updated first and cuts them
 to `--limit`; text and Markdown add a machine column, and `--json` adds a `machine` field before each message's own.

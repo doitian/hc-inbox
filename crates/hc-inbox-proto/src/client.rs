@@ -133,10 +133,9 @@ impl Client {
     /// new ones. To resume after a disconnect, pass the last `seq` received.
     pub async fn events(&self, after: Option<u64>) -> Result<EventStream> {
         if let Endpoint::Machine { .. } = &self.endpoint {
-            let after = match after {
-                Some(seq) => seq,
-                None => self.health().await?.last_seq,
-            };
+            // Reaches the machine now, so a client that can't is told at once, as a stream's is.
+            let last_seq = self.health().await?.last_seq;
+            let after = after.unwrap_or(last_seq);
             return Ok(EventStream::Poll {
                 client: self.clone(),
                 after,
