@@ -30,7 +30,8 @@ pub struct Config {
 
 /// `[session]` in `bot.toml`: the arguments that start the agent in a session named by hc-bot and that resume it,
 /// with `{session}` standing for the session's id. An empty `resume` turns resuming off. `missing` is what the agent
-/// prints when it exits because it has no such session: only then does hc-bot start the bot in a new session.
+/// prints when it exits at start because it has no such session, `{session}` included: only then does hc-bot start
+/// the bot in a new session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub start: Vec<String>,
@@ -118,9 +119,20 @@ impl Config {
         &args[..end]
     }
 
-    /// A flag in a `claude` command that already picks the session, such as `-c`. Such a bot starts as its command
-    /// says, as it did before hc-bot resumed sessions.
+    fn runs_claude(&self) -> bool {
+        self.command
+            .first()
+            .and_then(|program| Path::new(program).file_name())
+            .is_some_and(|program| program == "claude")
+    }
+
+    /// The flag that keeps hc-bot from managing a `claude` bot's session: one in its command that already picks the
+    /// session, such as `-c`, when bot.toml has no `[session]`. Such a bot starts as its command says, as it did before
+    /// hc-bot resumed sessions.
     pub fn claude_session_flag(&self) -> Option<&str> {
+        if self.session.is_some() || !self.runs_claude() {
+            return None;
+        }
         self.options().iter().map(String::as_str).find(|arg| {
             let long = arg.split_once('=').map_or(*arg, |(flag, _)| flag);
             CLAUDE_SESSION_FLAGS.contains(&long)
@@ -146,11 +158,12 @@ impl Config {
         if let Some(session) = &self.session {
             return (!session.resume.is_empty()).then(|| session.clone());
         }
-        let program = Path::new(self.command.first()?).file_name()?;
-        (program == "claude" && self.claude_session_flag().is_none()).then(|| Session {
+        (self.runs_claude() && self.claude_session_flag().is_none()).then(|| Session {
             start: vec!["--session-id".into(), SESSION_ID.into()],
             resume: vec!["--resume".into(), SESSION_ID.into()],
-            missing: Some("No conversation found with session ID".into()),
+            missing: Some(format!(
+                "No conversation found with session ID: {SESSION_ID}"
+            )),
         })
     }
 }
@@ -162,6 +175,12 @@ impl Session {
 
     pub fn resume_args(&self, id: &str) -> Vec<String> {
         with_id(&self.resume, id)
+    }
+
+    pub fn missing(&self, id: &str) -> Option<String> {
+        self.missing
+            .as_ref()
+            .map(|missing| missing.replace(SESSION_ID, id))
     }
 }
 
@@ -516,11 +535,12 @@ mod tests {
         assert_eq!(session.start_args("u1"), ["--session-id", "u1"]);
         assert_eq!(session.resume_args("u1"), ["--resume", "u1"]);
         assert_eq!(
-            session.missing.as_deref(),
-            Some("No conversation found with session ID")
+            session.missing("u1").as_deref(),
+            Some("No conversation found with session ID: u1")
         );
-        let other: Config = toml::from_str(r#"command = ["codex"]"#).unwrap();
+        let other: Config = toml::from_str(r#"command = ["codex", "-c", "model=o3"]"#).unwrap();
         assert_eq!(other.session(), None);
+        assert_eq!(other.claude_session_flag(), None);
     }
 
     #[test]
@@ -543,6 +563,10 @@ mod tests {
             assert!(config.claude_session_flag().is_some(), "{picks:?}");
             assert_eq!(config.session(), None, "{picks:?}");
         }
+        let overridden: Config =
+            toml::from_str("command = [\"claude\", \"-c\"]\n[session]\nstart = []\nresume = []\n")
+                .unwrap();
+        assert_eq!(overridden.claude_session_flag(), None);
         let prompt: Config = toml::from_str(r#"command = ["claude", "--", "-c"]"#).unwrap();
         assert_eq!(prompt.claude_session_flag(), None);
         assert!(prompt.session().is_some());

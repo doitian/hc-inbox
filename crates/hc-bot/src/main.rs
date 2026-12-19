@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
-use crate::bot::{Bot, Config, Session};
+use crate::bot::{Bot, Config};
 use crate::hc::{Hc, Launch, Listed, Terminal};
 use crate::herdr::HerdrApp;
 
@@ -165,6 +165,14 @@ fn run(args: Args) -> Result<()> {
         }
         Cmd::Reset { name } => {
             let (bot, _lock) = bot::open_locked(&name)?;
+            if let Some(flag) = bot.config()?.claude_session_flag() {
+                bail!(
+                    "{}'s command picks its own session with {flag}, so it would start in that session again: \
+                     remove {flag} from {} for reset to start a new session",
+                    bot.name,
+                    bot.config_path().display()
+                );
+            }
             let stopped = stop(&hc, &bot)?;
             bot.forget_session()?;
             let (address, _) = deliver(&hc, &bot, None)?;
@@ -375,20 +383,40 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     let cwd = bot.cwd(&config)?;
     let session = config.session();
     if let (Some(session), Some(id)) = (&session, bot.session_id()?) {
-        let mut argv = launch_argv(&config, session.resume_args(&id));
-        argv.extend(typed.map(str::to_owned));
-        let address = launch(hc, bot, &cwd, argv)?;
-        let failed = check_started(hc, bot, &address).is_some_and(|terminal| terminal.failed());
-        if !failed {
+        // The message is typed once the agent is up rather than passed with it, so an agent that ends while
+        // resuming has not seen it and it can go to a new session instead.
+        let address = launch(
+            hc,
+            bot,
+            &cwd,
+            launch_argv(&config, session.resume_args(&id)),
+        )?;
+        let terminal = check_started(hc, bot, &address).and_then(|terminal| {
+            match terminal.booting(BOOT_SECS, now_ms()) {
+                Some(left) => {
+                    hc.wait(&address, left);
+                    hc.get(&address).ok()
+                }
+                None => Some(terminal),
+            }
+        });
+        if !terminal.as_ref().is_some_and(Terminal::finished) {
+            if let Some(typed) = typed {
+                hc.send(&address, typed)?;
+            }
             return Ok((address, true));
         }
-        if !session_missing(hc, session, &address) {
-            eprintln!(
-                "hc-bot: warning: {} in {address} exited with an error while resuming session {id}; see it with: \
+        let missing = terminal.is_some_and(|terminal| terminal.failed())
+            && session
+                .missing(&id)
+                .is_some_and(|missing| screen_has(hc, &address, &missing));
+        if !missing {
+            bail!(
+                "{} in {address} ended while resuming session {id}, before it got the message; see it with: \
                  hc read {address}. hc-bot reset {} starts it in a new session",
-                bot.name, bot.name
+                bot.name,
+                bot.name
             );
-            return Ok((address, true));
         }
         eprintln!(
             "hc-bot: warning: {} has no session {id} any more; starting it in a new session",
@@ -433,13 +461,9 @@ fn launch_argv(config: &Config, args: Vec<String>) -> Vec<String> {
     argv
 }
 
-/// Whether the agent said it has no such session as it exited: it ended before it could take in the message.
-fn session_missing(hc: &Hc, session: &Session, address: &str) -> bool {
-    let Some(missing) = &session.missing else {
-        return false;
-    };
+fn screen_has(hc: &Hc, address: &str, text: &str) -> bool {
     match hc.read(address, 200) {
-        Ok(text) => text.contains(missing.as_str()),
+        Ok(screen) => screen.contains(text),
         Err(err) => {
             eprintln!("hc-bot: warning: cannot read {address}: {err:#}");
             false

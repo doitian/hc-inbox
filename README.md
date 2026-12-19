@@ -302,12 +302,15 @@ it keeps what it learned. hc-bot names each new session with a UUID it keeps bes
 [session]
 start = ["--session-id", "{session}"]
 resume = ["--resume", "{session}"]
-missing = "No conversation found with session ID"   # optional: what the agent prints when the session is gone
+missing = "No conversation found with session ID: {session}"   # optional: what it prints when the session is gone
 ```
 
 The flags go before the command's own `--`, if it has one. A `claude` command that already picks a session, such as
-`claude -c`, keeps doing so; remove the flag to let hc-bot manage it. A bot whose agent exits with an error and prints
-`missing` is started in a new session with the message; any other exit keeps the session and isn't retried.
+`claude -c`, keeps doing so; remove the flag to let hc-bot manage it (`reset` refuses such a bot). A resumed bot gets
+the message typed once it is up, so one that ends while resuming hasn't seen it: if it exited with an error and
+printed `missing` (with the id for `{session}`), it starts in a new session with the message; any other end keeps the
+session and fails the delivery.
+
 `hc-bot reset` stops the bot and starts it in a new session; edits to `SOUL.md` reach a bot only that way, since a
 resumed session already has it.
 

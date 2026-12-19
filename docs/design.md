@@ -348,21 +348,22 @@ keeps its context. hc-bot names the session rather than finding it: hc reports n
 session in the folder could take another agent's when `cwd` is shared. Each fresh start gets a new UUID, passed through
 `session.start` with the id in place of `{session}`, and saved once `hc run` succeeds in `<name>.session` beside
 the bot's folder, like the lock, so `new --from` doesn't copy it; `new` and `rm` delete it. A later start passes
-`session.resume` instead, and the prompt is only the message (none for `start`): the session already has SOUL.md.
-Both go among the command's options: before its `--` if it has one, so the agent reads them as flags, with the prompt
-still after it.
+`session.resume` instead, with no prompt: the session already has SOUL.md. Both go among the command's options: before
+its `--` if it has one, so the agent reads them as flags, with the prompt still after it.
 
-hc-bot checks the bot as it does after any start. A resumed agent that has finished with a non-zero exit code and
-printed `session.missing`, such as Claude Code's "No conversation found with session ID", ended before it took in the
-message: the saved id is deleted and the bot starts in a new session with SOUL.md and the message. Any other end
-keeps the session and the message is not sent again, since it may have been handled: a one-shot agent that did its
-work and exited 0 is fine, and an error exit for another reason, such as a failed login, is a warning that points to
-`reset`. Without `missing`, hc-bot never replaces a session on its own.
+A resumed bot gets the message typed with `hc send`, as a running bot does, once hc-bot has checked it as after any
+start (and waited out its boot, as for a bot still starting). So an agent that ends while resuming has never seen
+the message. If it finished with a non-zero exit code and its screen shows `session.missing` with the id in place of
+`{session}`, such as Claude Code's "No conversation found with session ID: <id>", the saved id is deleted and the bot
+starts in a new session with SOUL.md and the message. Any other end keeps the session and fails the delivery, which
+the server tries again; the error points to `hc read` and to `reset`. Without `missing`, hc-bot never replaces a
+session on its own. What a resumed agent prints or how it ends after it got the message never sends it again.
 
 Without `[session]`, a command whose program is `claude` uses `--session-id {session}`, `--resume {session}` and
 that message, unless its options already pick a session (`-c`, `--continue`, `-r`, `--resume`, `--session-id`,
 `--fork-session`, `--from-pr`, `--teleport`, alone or among short flags such as `-pc`): Claude Code refuses a second
-choice, so such a bot starts as its command says, and `show` says to remove the flag to let hc-bot resume it. Other
+choice, so such a bot starts as its command says, `show` says to remove the flag to let hc-bot resume it, and `reset`
+refuses before stopping the bot, since it would start in the same session. Other
 agents start afresh each time, as does any bot whose `session.resume` is empty. When `resume` is not empty, both lists
 must contain `{session}`.
 

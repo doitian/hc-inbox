@@ -156,9 +156,13 @@ impl Terminal {
         self.labels.get(SPACE_KEY).map(String::as_str) == Some(BOTS_SPACE)
     }
 
+    pub fn finished(&self) -> bool {
+        self.state.as_deref() == Some("finished")
+    }
+
     /// The program exited with an error and the terminal finished.
     pub fn failed(&self) -> bool {
-        self.state.as_deref() == Some("finished") && self.exit_code.is_some_and(|code| code != 0)
+        self.finished() && self.exit_code.is_some_and(|code| code != 0)
     }
 
     /// Only a shell is left: the bot's program ended and the terminal was revived as a shell.
