@@ -4,9 +4,9 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 
-use crate::app::{App, Connection, Effect, Mode};
+use crate::app::{App, Connection, Effect, Mode, mention};
 use crate::review::{Decision, ReviewEvent, Verdict};
-use crate::worker::{Agent, Job, Request, Update};
+use crate::worker::{Agent, Job, Request, SendFailed, Update};
 
 fn message(id: &str, updated: &str, extra: serde_json::Value) -> Message {
     let mut value = json!({
@@ -55,6 +55,7 @@ fn press(app: &mut App, keys: &str) -> Option<Effect> {
         last = app.handle_key(key(match c {
             '\n' => KeyCode::Enter,
             '\x1b' => KeyCode::Esc,
+            '\t' => KeyCode::Tab,
             c => KeyCode::Char(c),
         }));
     }
@@ -714,6 +715,368 @@ fn prompts_draw_over_the_screen() {
     assert!(shown.contains("Other…"), "{shown}");
     press(&mut app, "\x1b?");
     assert!(screen(&app).contains("forward to an hc agent or bot"));
+}
+
+fn chat_agents() -> Vec<Agent> {
+    serde_json::from_value(json!([
+        { "address": "t1", "name": "fix-login", "agent": "claude-code", "where": "hc-inbox", "status": "idle" },
+        { "address": "t2", "agent": "pi", "where": "website", "status": "working" },
+        { "address": "t3", "name": "hc-bot-triage", "agent": "pi", "bot": "triage", "status": "idle" }
+    ]))
+    .unwrap()
+}
+
+fn chat(app: &App) -> &crate::app::Chat {
+    match &app.mode {
+        Mode::Chat(chat) => chat,
+        other => panic!("expected the chat box, got {other:?}"),
+    }
+}
+
+struct Sent {
+    token: u64,
+    message: hc_inbox_proto::PublishRequest,
+    to: Vec<hc_inbox_proto::Address>,
+    published: Option<String>,
+}
+
+fn sent(effect: Option<Effect>) -> Sent {
+    match job(effect).request {
+        Request::Send {
+            token,
+            message,
+            to,
+            published,
+        } => Sent {
+            token,
+            message: *message,
+            to,
+            published,
+        },
+        other => panic!("expected a send, got {other:?}"),
+    }
+}
+
+fn confirm(app: &mut App, sent: &Sent) {
+    let saved = message(
+        "m9",
+        "2026-01-02T05:00:00Z",
+        json!({ "status": "done", "body": sent.message.body }),
+    );
+    app.update(Update::Sent {
+        token: sent.token,
+        result: Ok(Box::new(saved)),
+    });
+}
+
+fn open_chat() -> App {
+    let mut app = app_with(vec![rollback()]);
+    assert!(matches!(press(&mut app, "c"), Some(Effect::LoadAgents)));
+    app.update(Update::Agents(Ok(chat_agents())));
+    app
+}
+
+#[test]
+fn c_sends_the_text_to_every_recipient_picked_with_at() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\n@web\t");
+    assert_eq!(
+        chat(&app).recipients,
+        ["bot:triage".parse().unwrap(), "hc:t2".parse().unwrap()]
+    );
+    assert_eq!(chat(&app).text, "");
+
+    let first = sent(press(&mut app, "deploy is done\n"));
+    let (request, to) = (first.message.clone(), first.to.clone());
+    assert_eq!(first.published, None);
+    confirm(&mut app, &first);
+    assert_eq!(app.notice.as_ref().unwrap().text, "Sent to @triage @t2");
+    assert_eq!(request.title, "deploy is done");
+    assert_eq!(request.body, "deploy is done");
+    assert_eq!(request.sender, Some(hc_inbox_proto::Address::user()));
+    assert_eq!(request.subscribers, [hc_inbox_proto::Address::user()]);
+    assert_eq!(request.source.as_deref(), Some("tui"));
+    assert_eq!(request.status, Some(Status::Done));
+    assert_eq!(to, chat(&app).recipients);
+
+    assert_eq!(chat(&app).text, "", "the text clears");
+    let again = sent(press(&mut app, "and the next one\n"));
+    assert_eq!(again.to.len(), 2, "the recipients stay");
+    assert_eq!(again.message.body, "and the next one");
+}
+
+#[test]
+fn backspace_on_empty_text_drops_the_last_recipient() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\n@login\nhi");
+    app.handle_key(key(KeyCode::Backspace));
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!(chat(&app).recipients.len(), 2, "first the text goes");
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!(chat(&app).recipients, ["bot:triage".parse().unwrap()]);
+    app.handle_key(key(KeyCode::Backspace));
+    app.handle_key(key(KeyCode::Backspace));
+    assert!(chat(&app).recipients.is_empty());
+}
+
+#[test]
+fn nothing_is_sent_without_text_or_a_recipient() {
+    let mut app = open_chat();
+    assert!(press(&mut app, "hello\n").is_none());
+    assert!(app.notice.as_ref().unwrap().error);
+    assert_eq!(chat(&app).text, "hello", "the text is kept");
+    app.handle_key(ctrl('u'));
+    press(&mut app, "@t2\n");
+    assert!(press(&mut app, "  \n").is_none());
+}
+
+#[test]
+fn an_at_word_picks_the_highlighted_candidate_or_reads_an_address() {
+    let mut app = open_chat();
+    press(&mut app, "@");
+    assert_eq!(chat(&app).candidates().len(), 3);
+    app.handle_key(ctrl('j'));
+    press(&mut app, "\n");
+    assert_eq!(chat(&app).recipients, ["hc:t2".parse().unwrap()]);
+
+    press(&mut app, "@");
+    assert_eq!(
+        chat(&app).candidates().len(),
+        2,
+        "a recipient is offered once"
+    );
+    press(&mut app, "bot:slack\n");
+    assert_eq!(chat(&app).recipients[1], "bot:slack".parse().unwrap());
+
+    press(&mut app, "mail me@t1 ");
+    assert!(chat(&app).mention().is_none(), "@ inside a word is text");
+    press(&mut app, "@nobody\n");
+    assert_eq!(
+        chat(&app).text,
+        "mail me@t1 @nobody",
+        "no match adds nothing"
+    );
+    assert!(app.notice.as_ref().unwrap().error);
+}
+
+#[test]
+fn chat_offers_running_agents_and_bots_but_not_shells() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "c");
+    let listed = serde_json::from_value(json!([
+        { "address": "t1", "agent": "claude-code", "status": "idle" },
+        { "address": "t2", "agent": "zsh", "where": "home" },
+        { "address": "t3" },
+        { "address": "t4", "name": "hc-bot-triage", "agent": "pi", "bot": "triage" }
+    ]))
+    .unwrap();
+    app.update(Update::Agents(Ok(listed)));
+    press(&mut app, "@");
+    let offered: Vec<&str> = chat(&app)
+        .candidates()
+        .iter()
+        .map(|agent| agent.address.as_str())
+        .collect();
+    assert_eq!(offered, ["t1", "t4"]);
+    press(&mut app, "zsh");
+    assert!(chat(&app).candidates().is_empty());
+}
+
+#[test]
+fn a_terminal_address_and_its_agent_are_one_recipient() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "c");
+    press(&mut app, "@hc:t3\n@hc:fix-login\n");
+    assert_eq!(
+        chat(&app).recipients.len(),
+        2,
+        "unknown until hc lists them"
+    );
+    app.update(Update::Agents(Ok(chat_agents())));
+    let named: Vec<String> = chat(&app).recipients.iter().map(mention).collect();
+    assert_eq!(
+        named,
+        ["@triage", "@fix-login"],
+        "the list names the recipients added before it"
+    );
+    press(&mut app, "@tri");
+    assert!(chat(&app).candidates().is_empty(), "the bot is a recipient");
+    app.handle_key(ctrl('u'));
+    press(&mut app, "@hc:t3\n@hc:hc-bot-triage\n@bot:triage\n");
+    assert_eq!(chat(&app).recipients.len(), 2);
+    let request = sent(press(&mut app, "hi\n"));
+    assert_eq!(request.to.len(), 2, "each agent is sent it once");
+
+    press(&mut app, "\x1b");
+    press(&mut app, "c");
+    app.update(Update::Agents(Ok(chat_agents())));
+    assert_eq!(chat(&app).recipients.len(), 2);
+}
+
+#[test]
+fn a_send_before_hc_lists_the_agents_waits_to_name_its_recipients() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\n\x1b");
+    assert!(matches!(press(&mut app, "c"), Some(Effect::LoadAgents)));
+    press(&mut app, "@hc:t3\n");
+    assert_eq!(
+        chat(&app).recipients.len(),
+        2,
+        "unknown yet: t3 is the bot's terminal"
+    );
+    assert!(press(&mut app, "hello\n").is_none(), "held");
+    assert_eq!(chat(&app).text, "");
+    assert!(press(&mut app, "again\n").is_none());
+    assert!(app.notice.as_ref().unwrap().error, "one is held at a time");
+    assert_eq!(chat(&app).text, "again", "the draft is kept");
+
+    press(&mut app, "\x1b");
+    let held = sent(app.update(Update::Agents(Ok(chat_agents()))));
+    assert_eq!(held.message.body, "hello");
+    assert_eq!(
+        held.to,
+        ["bot:triage".parse().unwrap()],
+        "the bot hears it once"
+    );
+
+    let mut app = open_chat();
+    press(&mut app, "\x1b");
+    press(&mut app, "c");
+    press(&mut app, "@hc:t3\nhello\n");
+    let held = sent(app.update(Update::Agents(Err("no hc".into()))));
+    assert_eq!(
+        held.to,
+        ["hc:t3".parse().unwrap()],
+        "without a list it goes as typed"
+    );
+
+    let mut app = open_chat();
+    press(&mut app, "\x1b");
+    press(&mut app, "c@bot:triage\n");
+    assert!(
+        press(&mut app, "no terminal to name\n").is_some(),
+        "only hc addresses wait"
+    );
+}
+
+#[test]
+fn a_failed_send_is_kept_and_ctrl_r_sends_it_again() {
+    let mut app = open_chat();
+    let first = sent(press(&mut app, "@tri\nfirst try\n"));
+    assert_eq!(chat(&app).text, "");
+    let published = "m9".to_string();
+    app.update(Update::Sent {
+        token: first.token,
+        result: Err(SendFailed {
+            error: "connection refused".into(),
+            published: Some(published.clone()),
+        }),
+    });
+    assert!(app.notice.as_ref().unwrap().error);
+    assert_eq!(app.unsent.len(), 1);
+    assert!(screen(&app).contains("1 unsent"));
+
+    press(&mut app, "the next draft");
+    let again = sent(app.handle_key(ctrl('r')));
+    assert_eq!(again.message.body, "first try");
+    assert_eq!(again.to, first.to);
+    assert_eq!(again.published, Some(published), "only the forward is left");
+    assert_eq!(chat(&app).text, "the next draft", "the draft stays");
+    assert!(app.unsent.is_empty());
+
+    app.update(Update::Sent {
+        token: again.token,
+        result: Err(SendFailed {
+            error: "still down".into(),
+            published: None,
+        }),
+    });
+    assert_eq!(
+        app.unsent[0].published.as_deref(),
+        Some("m9"),
+        "what a try published is never forgotten"
+    );
+    app.handle_key(ctrl('x'));
+    assert!(app.unsent.is_empty());
+    assert!(app.handle_key(ctrl('r')).is_none());
+}
+
+#[test]
+fn a_long_draft_shows_its_end_and_the_picked_agent() {
+    for draft in ["word ".repeat(300), "字".repeat(400)] {
+        let mut app = open_chat();
+        press(&mut app, &draft);
+        press(&mut app, " @");
+        app.handle_key(ctrl('j'));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        let shown: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(shown.contains("@▏"), "the cursor shows: {shown}");
+        let rows = highlighted(&app, 80, 24);
+        assert!(
+            rows.iter().any(|row| row.starts_with("t2")),
+            "the highlighted agent shows: {rows:?}"
+        );
+        press(&mut app, "\n");
+        assert_eq!(chat(&app).recipients, ["hc:t2".parse().unwrap()]);
+    }
+}
+
+#[test]
+fn the_chat_box_keeps_its_recipients_when_closed() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\ndraft\x1b");
+    assert!(matches!(app.mode, Mode::Normal));
+    press(&mut app, "c");
+    assert_eq!(chat(&app).recipients, ["bot:triage".parse().unwrap()]);
+    assert_eq!(chat(&app).text, "");
+}
+
+#[test]
+fn the_chat_box_shows_recipients_and_candidates() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\nhi @");
+    let shown = screen(&app);
+    assert!(shown.contains("to: @triage"), "{shown}");
+    assert!(shown.contains("hi @"), "{shown}");
+    assert!(shown.contains("fix-login"), "{shown}");
+    assert!(
+        !shown.contains("hc-bot-triage"),
+        "a recipient leaves the list: {shown}"
+    );
+}
+
+#[test]
+fn long_chat_text_wraps_with_its_end_in_view() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\n");
+    press(&mut app, &"word ".repeat(40));
+    let shown = screen(&app);
+    assert!(shown.contains('▏'), "{shown}");
+    assert!(shown.contains("drops a recipient"), "{shown}");
+    press(&mut app, "@log");
+    let shown = screen(&app);
+    assert!(shown.contains("@log▏"), "{shown}");
+    assert!(shown.contains("fix-login"), "{shown}");
+}
+
+#[test]
+fn f_forwards_to_a_running_bot_through_hc_bot() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "f");
+    app.update(Update::Agents(Ok(chat_agents())));
+    assert_eq!(
+        forward_ops(press(&mut app, "triage\n"))[0],
+        Op::AddSubscriber("bot:triage".parse().unwrap())
+    );
 }
 
 #[test]

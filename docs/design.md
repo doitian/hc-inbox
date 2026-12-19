@@ -88,7 +88,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
   "id": "msg_01J…",               // ULID
   "version": 7,                   // bumped on every change; delivery records don't change it
   "status": "pending",            // new | triage | pending | done
-  "source": "feed:github",         // where it came in: feed:<name>, cli, bot:<name>, api
+  "source": "feed:github",         // where it came in: feed:<name>, cli, tui, bot:<name>, api
   "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
   "subscribers": [{ "kind": "bot", "address": "triage" }, { "kind": "user" }],
   "title": "Deploy failed on main",
@@ -381,8 +381,37 @@ the 1000 most recently updated messages in `triage` (the API's largest list), an
 ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` answers the current
 question (choices, then an optional note, or free text); `r` opens the message's review request in plannotator-tui; `f` forwards to another
-hc agent or bot; `d` marks done; `x` dismisses. It follows `/v1/events`, so changes from bots appear without a
-refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message becomes pending.
+hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses. It follows `/v1/events`, so changes from bots
+appear without a refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message
+becomes pending.
+
+The forward list and the chat box offer the live terminals of `hc ls --json`, leaving out `$HC_TERMINAL_ID`. A terminal
+that `hc-bot list --json` names as a bot's is that bot, shown by its folder's name (`@triage`) and addressed as
+`bot:<name>`, so the server delivers through hc-bot; without a working hc-bot every terminal is a plain `hc` address.
+
+**Chat box.** In the chat box, `@` at the start of a word opens a list of those agents, filtered by the rest of the word.
+It leaves out terminals that report no status, such as a plain shell, which would get the text typed at its prompt; a
+bot is offered all the same. `enter` or `tab` takes the highlighted one out of the text and adds it to the recipients.
+`@bot:<name>` or `@hc:<terminal>` adds that address, such as a bot that is not running. A recipient is kept once: an
+`hc` address naming a listed terminal, by address or name, becomes that agent's own address, also for recipients added
+before the list arrived, so a bot's terminal and the bot are one recipient and it hears each message once. A message
+sent while hc is still listing, to an `hc` address the list may name otherwise, is held and sent once the list arrives,
+to the recipients as it names them (as typed if hc fails); one is held at a time.
+
+`enter` otherwise sends the text to every recipient as one message, the text as its body and its first line, cut to 72
+characters, as its title. The TUI publishes it from `user`, source `tui`, status `done` and the user as its only
+subscriber, so it waits on nobody in the inbox and no forward rule takes it, then forwards it to the recipients with one
+`PATCH` (`add_subscriber` each, `set_resolution` `forwarded`), which delivers it to each. A bot acts on a message the
+user forwarded to it, so it takes a chat message as its own. The text clears and the recipients stay for the next
+message. A send that fails is kept, with the id of the message when the publish went through, and the box shows it as
+unsent: `ctrl-r` sends the oldest again, leaving the draft alone, and `ctrl-x` drops it. Once published, a try reads the
+message back and looks in its history for a forward (an update that set `forwarded`). With none, it forwards it at the
+version it read. One that reached every recipient, from a try whose answer was lost, counts as sent, whatever happened
+to the message since (a recipient may have closed it), so nothing is delivered twice or undone. One that reached others
+only, such as a forward from the list, is refused, and the message stays unsent for `ctrl-x`. `backspace` in an empty box drops the last recipient. `esc` closes the box; it opens again with the same recipients.
+Long text wraps by display width, and when the box is full it shows the end of the text, where the cursor is, above
+rows kept for the list. A reply from a recipient goes, as any reply does, to the other recipients and is kept in the
+message's history.
 
 ## Forward rules
 

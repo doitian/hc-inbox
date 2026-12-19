@@ -5,8 +5,12 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use unicode_width::UnicodeWidthChar;
 
-use crate::app::{App, Connection, Mode, Typing, current_question};
+use crate::app::{
+    App, Connection, Mode, Outgoing, Typing, current_question, mention, title as chat_title,
+};
+use crate::worker::Agent;
 
 const HELP: &[(&str, &str)] = &[
     ("j/k ctrl-j/ctrl-k", "move"),
@@ -16,6 +20,7 @@ const HELP: &[(&str, &str)] = &[
         "open the review in plannotator-tui (again: stop waiting)",
     ),
     ("f", "forward to an hc agent or bot"),
+    ("c", "chat: send text to agents picked with @"),
     ("d", "mark done"),
     ("x", "dismiss"),
     ("a", "show triage and done too"),
@@ -70,7 +75,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     match &app.mode {
         Mode::Normal => {}
         Mode::Help => render_help(frame),
-        mode => render_prompt(frame, mode),
+        mode => render_prompt(frame, mode, &app.unsent),
     }
 }
 
@@ -297,7 +302,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Red),
         ),
         (None, _) => (
-            "enter answer  r review  f forward  d done  x dismiss  a all  ? help  q quit".into(),
+            "enter answer  r review  f forward  c chat  d done  x dismiss  a all  ? help  q quit"
+                .into(),
             Style::new().fg(Color::DarkGray),
         ),
     };
@@ -333,6 +339,48 @@ fn render_help(frame: &mut Frame) {
     );
 }
 
+/// The most rows the chat box gives the agents to pick from, and its recipients.
+const PICKER_ROWS: usize = 5;
+const TO_ROWS: usize = 2;
+
+/// `text` cut into lines at most `width` columns wide, so the box knows how many rows it takes
+/// and can show the end of it, where the cursor is.
+fn wrapped(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    let width = width.max(2);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let columns = c.width().unwrap_or(0);
+        if used + columns > width {
+            lines.push(Line::styled(std::mem::take(&mut line), style));
+            used = 0;
+        }
+        line.push(c);
+        used += columns;
+    }
+    lines.push(Line::styled(line, style));
+    lines
+}
+
+/// A candidate to forward or send to: a bot by its name, any other agent by its terminal.
+fn agent_line(agent: &Agent) -> Line<'static> {
+    let mut text = match &agent.bot {
+        Some(bot) => format!("@{}  bot", clean(bot)),
+        None => clean(&agent.address),
+    };
+    let address = agent.bot.as_ref().map(|_| &agent.address);
+    for part in [&agent.name, &agent.agent, &agent.place]
+        .into_iter()
+        .flatten()
+        .chain(address)
+    {
+        text.push_str("  ");
+        text.push_str(&clean(part));
+    }
+    Line::raw(text)
+}
+
 /// The rows of a list shown in `rows` lines: a window that always holds `cursor`.
 pub fn window(len: usize, cursor: usize, rows: usize) -> std::ops::Range<usize> {
     let rows = rows.max(1).min(len);
@@ -340,12 +388,15 @@ pub fn window(len: usize, cursor: usize, rows: usize) -> std::ops::Range<usize> 
     start..start + rows
 }
 
-fn render_prompt(frame: &mut Frame, mode: &Mode) {
+fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
     let reversed = Style::new().add_modifier(Modifier::REVERSED);
     let dim = Style::new().fg(Color::DarkGray);
     let mut head: Vec<Line> = Vec::new();
     let mut items: Vec<Line> = Vec::new();
     let mut cursor = None;
+    let mut prewrapped = false;
+    let screen = frame.area();
+    let max_height = screen.height.saturating_sub(2).max(3);
     let (title, hint) = match mode {
         Mode::Choose(choose) => {
             for (index, choice) in choose
@@ -389,17 +440,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode) {
                 None => head.push(Line::styled("listing hc terminals…", dim)),
                 Some(Err(err)) => head.push(Line::styled(clean(err), Style::new().fg(Color::Red))),
                 Some(Ok(_)) => {
-                    for agent in forward.matches() {
-                        let mut text = clean(&agent.address);
-                        for part in [&agent.name, &agent.agent, &agent.place]
-                            .into_iter()
-                            .flatten()
-                        {
-                            text.push_str("  ");
-                            text.push_str(&clean(part));
-                        }
-                        items.push(Line::raw(text));
-                    }
+                    items.extend(forward.matches().into_iter().map(agent_line));
                     cursor = Some(forward.cursor);
                 }
             }
@@ -408,10 +449,67 @@ fn render_prompt(frame: &mut Frame, mode: &Mode) {
                 "type to filter or bot:name, hc:t12  ctrl-j/ctrl-k move  enter forward  esc cancel",
             )
         }
+        Mode::Chat(chat) => {
+            prewrapped = true;
+            let width = usize::from(popup(screen, 1).width.saturating_sub(2));
+            let to = if chat.recipients.is_empty() {
+                "to: type @ to add a recipient".to_string()
+            } else {
+                let names: Vec<String> =
+                    chat.recipients.iter().map(|r| clean(&mention(r))).collect();
+                format!("to: {}", names.join(" "))
+            };
+            let mut below = Vec::new();
+            let picking = chat.mention().is_some();
+            if picking {
+                match &chat.agents {
+                    None => below.push(Line::styled("listing hc terminals…", dim)),
+                    Some(Err(err)) => {
+                        below.push(Line::styled(clean(err), Style::new().fg(Color::Red)))
+                    }
+                    Some(Ok(_)) => {
+                        items.extend(chat.candidates().into_iter().map(agent_line));
+                        if items.is_empty() {
+                            below.push(Line::styled("no running agent matches", dim));
+                        } else {
+                            cursor = Some(chat.cursor);
+                        }
+                    }
+                }
+            }
+            if let Some(oldest) = unsent.first() {
+                below.push(Line::styled(
+                    format!(
+                        "{} unsent, oldest \"{}\": ctrl-r sends it again, ctrl-x drops it",
+                        unsent.len(),
+                        clean(&chat_title(&oldest.text))
+                    ),
+                    Style::new().fg(Color::Red),
+                ));
+            }
+            // Rows inside the borders, less the hint, the picker's rows and the lines below the text.
+            let picker = items.len().min(PICKER_ROWS);
+            let free = usize::from(max_height).saturating_sub(3 + picker + below.len());
+            let to = wrapped(&to, width, Style::new().fg(Color::Cyan));
+            let to_rows = to.len().min(TO_ROWS).min(free.saturating_sub(1)).max(1);
+            head.extend(to.into_iter().rev().take(to_rows).rev());
+            let text = wrapped(&format!("{}▏", clean(&chat.text)), width, Style::new());
+            let text_rows = free.saturating_sub(to_rows).max(1);
+            head.extend(
+                text.iter()
+                    .skip(text.len().saturating_sub(text_rows))
+                    .cloned(),
+            );
+            head.extend(below);
+            let hint = if picking {
+                "ctrl-j/k move  enter/tab add  or @bot:name, @hc:t12  esc close"
+            } else {
+                "enter send  backspace on empty text drops a recipient  esc close"
+            };
+            ("Chat".to_string(), hint)
+        }
         Mode::Normal | Mode::Help => return,
     };
-    let screen = frame.area();
-    let max_height = screen.height.saturating_sub(2).max(3);
     let fixed = head.len() as u16 + 3;
     let rows = usize::from(max_height.saturating_sub(fixed).max(1));
     let mut body = head;
@@ -434,7 +532,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode) {
         .borders(Borders::ALL)
         .title(format!(" {title} "));
     let paragraph = Paragraph::new(body).block(block);
-    let paragraph = if cursor.is_none() {
+    let paragraph = if cursor.is_none() && !prewrapped {
         paragraph.wrap(Wrap { trim: false })
     } else {
         paragraph

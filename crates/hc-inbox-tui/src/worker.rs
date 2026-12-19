@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::{
-    AnswerRequest, Endpoint, Event, ListQuery, Message, PatchRequest, ReplyRequest, Status,
+    Address, AddressKind, AnswerRequest, Endpoint, Event, HistoryEvent, ListQuery, Message, Op,
+    PatchRequest, PublishRequest, ReplyRequest, Resolution, Status,
 };
 use serde::Deserialize;
 
@@ -30,17 +31,35 @@ pub enum Request {
         if_version: u64,
         finish: bool,
     },
+    /// A new message, published done, then forwarded to `to`: the server delivers it to each,
+    /// and a bot takes a message the user forwarded as its own to act on. Its outcome comes
+    /// back as [`Update::Sent`] with `token`.
+    Send {
+        token: u64,
+        message: Box<PublishRequest>,
+        to: Vec<Address>,
+        /// The id of the message an earlier try published: only the forward may be left.
+        published: Option<String>,
+    },
+}
+
+/// Why a [`Request::Send`] failed, and what it published before it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendFailed {
+    pub error: String,
+    pub published: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Job {
+    /// The message the request changes; empty for [`Request::Send`].
     pub id: String,
     /// What the change does, for the status line.
     pub label: String,
     pub request: Request,
 }
 
-/// An hc terminal that a message can be forwarded to.
+/// An hc terminal that a message can be forwarded or sent to.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Agent {
     pub address: String,
@@ -50,6 +69,32 @@ pub struct Agent {
     pub agent: Option<String>,
     #[serde(default, rename = "where")]
     pub place: Option<String>,
+    /// What the agent last reported, such as `idle`; a plain shell reports nothing.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The hc-bot running in this terminal, named after its folder.
+    #[serde(default)]
+    pub bot: Option<String>,
+}
+
+impl Agent {
+    /// Whether an agent runs here, one that reports its status or a bot, rather than a shell.
+    pub fn is_agent(&self) -> bool {
+        self.bot.is_some() || self.status.is_some()
+    }
+
+    /// Where the server delivers to it: a bot through hc-bot, which restarts it when needed,
+    /// any other agent through its terminal.
+    pub fn target(&self) -> Address {
+        match &self.bot {
+            Some(bot) => Address::new(AddressKind::Bot, bot),
+            None => Address {
+                kind: AddressKind::Hc,
+                address: Some(self.address.clone()),
+                name: self.name.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -69,6 +114,10 @@ pub enum Update {
     },
     Review(ReviewEvent),
     Agents(Result<Vec<Agent>, String>),
+    Sent {
+        token: u64,
+        result: Result<Box<Message>, SendFailed>,
+    },
 }
 
 /// Runs each job in order until `jobs` closes.
@@ -81,6 +130,19 @@ pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Updat
         }
     };
     for job in jobs {
+        if let Request::Send {
+            token,
+            message,
+            to,
+            published,
+        } = job.request
+        {
+            let result = send(&client, &message, &to, published).map(Box::new);
+            if updates.send(Update::Sent { token, result }).is_err() {
+                return;
+            }
+            continue;
+        }
         let update = match run_job(&client, &job) {
             Ok(message) => Update::Saved {
                 label: job.label,
@@ -127,7 +189,87 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
                 },
             )
         }
+        Request::Send { .. } => unreachable!("serve_jobs sends these"),
     }
+}
+
+fn send(
+    client: &Client,
+    message: &PublishRequest,
+    to: &[Address],
+    published: Option<String>,
+) -> Result<Message, SendFailed> {
+    let current = match published {
+        Some(id) => client.get(&id).map_err(failed(Some(id)))?,
+        None => client.publish(message).map_err(failed(None))?,
+    };
+    let id = current.id.clone();
+    forward(client, current, to).map_err(|error| SendFailed {
+        error,
+        published: Some(id),
+    })
+}
+
+fn failed(published: Option<String>) -> impl FnOnce(hc_inbox_proto::client::Error) -> SendFailed {
+    move |err| SendFailed {
+        error: err.to_string(),
+        published,
+    }
+}
+
+/// Forwards `current` to `to` at the version read, unless its history shows a forward already:
+/// a try whose answer was lost. That counts as sent, whatever happened to the message since,
+/// such as a recipient closing it, so nothing is delivered twice or undone. A forward that
+/// reached only some of `to` is refused rather than sent again over it.
+fn forward(client: &Client, current: Message, to: &[Address]) -> Result<Message, String> {
+    let reached = forwarded_to(&current);
+    let missing: Vec<&Address> = to
+        .iter()
+        .filter(|address| !reached.iter().any(|r| r.same_target(address)))
+        .collect();
+    if !reached.is_empty() {
+        if missing.is_empty() {
+            return Ok(current);
+        }
+        let missing: Vec<String> = missing.iter().map(ToString::to_string).collect();
+        return Err(format!(
+            "it was forwarded already, but not to {}; not forwarding it again",
+            missing.join(", ")
+        ));
+    }
+    let request = PatchRequest {
+        if_version: current.version,
+        ops: to
+            .iter()
+            .cloned()
+            .map(Op::AddSubscriber)
+            .chain([Op::SetResolution(Resolution::Forwarded)])
+            .collect(),
+    };
+    client
+        .patch(&current.id, &request)
+        .map_err(|err| err.to_string())
+}
+
+/// Everyone a forward in the message's history added.
+fn forwarded_to(message: &Message) -> Vec<&Address> {
+    message
+        .history
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            HistoryEvent::Updated { ops }
+                if ops.contains(&Op::SetResolution(Resolution::Forwarded)) =>
+            {
+                Some(ops)
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|op| match op {
+            Op::AddSubscriber(address) => Some(address),
+            _ => None,
+        })
+        .collect()
 }
 
 fn conflict(current: Message) -> hc_inbox_proto::client::Error {
@@ -205,8 +347,9 @@ fn connect(
     Ok((messages, events))
 }
 
-/// The live terminals in hc, from `hc ls --json`, without `own`.
-pub fn agents(hc: &Path, own: Option<&str>) -> Result<Vec<Agent>, String> {
+/// The live terminals in hc, from `hc ls --json`, without `own`, each bot among them marked
+/// from `hc-bot list --json`. Without a working hc-bot, bots are listed as plain terminals.
+pub fn agents(hc: &Path, hc_bot: &Path, own: Option<&str>) -> Result<Vec<Agent>, String> {
     let output = Command::new(hc)
         .args(["ls", "--json"])
         .stdin(Stdio::null())
@@ -216,7 +359,42 @@ pub fn agents(hc: &Path, own: Option<&str>) -> Result<Vec<Agent>, String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("hc ls failed: {}", stderr.trim()));
     }
-    parse_agents(&output.stdout, own)
+    let mut agents = parse_agents(&output.stdout, own)?;
+    let bots = Command::new(hc_bot)
+        .args(["list", "--json"])
+        .env("HC_INBOX_HC", hc)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(output) = bots
+        && output.status.success()
+    {
+        mark_bots(&mut agents, &output.stdout);
+    }
+    Ok(agents)
+}
+
+fn mark_bots(agents: &mut [Agent], json: &[u8]) {
+    #[derive(Deserialize)]
+    struct Bot {
+        name: String,
+        terminal: Option<Running>,
+    }
+    #[derive(Deserialize)]
+    struct Running {
+        address: String,
+    }
+    let Ok(bots) = serde_json::from_slice::<Vec<Bot>>(json) else {
+        return;
+    };
+    for bot in bots {
+        let Some(running) = bot.terminal else {
+            continue;
+        };
+        if let Some(agent) = agents.iter_mut().find(|a| a.address == running.address) {
+            agent.bot = Some(bot.name);
+        }
+    }
 }
 
 fn parse_agents(json: &[u8], own: Option<&str>) -> Result<Vec<Agent>, String> {
@@ -250,5 +428,25 @@ mod tests {
         assert_eq!(agents[0].place.as_deref(), Some("app"));
         assert_eq!(agents[1].name.as_deref(), Some("fix-login"));
         assert!(parse_agents(b"nope", None).is_err());
+    }
+
+    #[test]
+    fn running_bots_are_marked_by_their_terminal() {
+        let mut agents = parse_agents(
+            br#"{"terminals":[{"address":"t1"},{"address":"t2"}]}"#,
+            None,
+        )
+        .unwrap();
+        mark_bots(
+            &mut agents,
+            br#"[{"name":"triage","terminal":{"address":"t2","status":"idle"}},
+                 {"name":"slack","terminal":null}]"#,
+        );
+        assert_eq!(agents[0].bot, None);
+        assert_eq!(agents[1].bot.as_deref(), Some("triage"));
+        assert_eq!(agents[1].target().to_string(), "bot:triage");
+        assert_eq!(agents[0].target().to_string(), "hc:t1");
+        mark_bots(&mut agents, b"not json");
+        assert_eq!(agents[1].bot.as_deref(), Some("triage"));
     }
 }

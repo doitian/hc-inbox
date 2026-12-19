@@ -24,6 +24,7 @@ pub struct Options {
     pub endpoint: Endpoint,
     pub plannotator: PathBuf,
     pub hc: PathBuf,
+    pub hc_bot: PathBuf,
     pub show_all: bool,
 }
 
@@ -97,8 +98,18 @@ fn carry_out(
     match effect {
         Effect::Quit => return false,
         Effect::Job(job) => {
-            if jobs.send(job).is_err() {
-                app.connection = app::Connection::Lost("the request thread stopped".into());
+            if let Err(mpsc::SendError(job)) = jobs.send(job) {
+                let error = "the request thread stopped";
+                app.connection = app::Connection::Lost(error.into());
+                if let worker::Request::Send { token, .. } = job.request {
+                    app.update(Update::Sent {
+                        token,
+                        result: Err(worker::SendFailed {
+                            error: error.into(),
+                            published: None,
+                        }),
+                    });
+                }
             }
         }
         Effect::Review {
@@ -128,10 +139,12 @@ fn carry_out(
         }
         Effect::LoadAgents => {
             let hc = options.hc.clone();
+            let hc_bot = options.hc_bot.clone();
             let updates = updates.clone();
             std::thread::spawn(move || {
                 let own = std::env::var("HC_TERMINAL_ID").ok();
-                let _ = updates.send(Update::Agents(worker::agents(&hc, own.as_deref())));
+                let agents = worker::agents(&hc, &hc_bot, own.as_deref());
+                let _ = updates.send(Update::Agents(agents));
             });
         }
     }

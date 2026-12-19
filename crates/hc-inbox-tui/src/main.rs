@@ -11,7 +11,7 @@ Environment:
                    or ~/Library/Caches/hc-inbox/server.sock on macOS)
   HC_INBOX_URL     use the server's TCP listener instead, as http://host:port
   HC_INBOX_TOKEN   the bearer token for HC_INBOX_URL
-  HC_TERMINAL_ID   this terminal in hc, left out of the forward list
+  HC_TERMINAL_ID   this terminal in hc, left out of the forward and chat lists
   HC_INBOX_HC      the hc to run when it is not on PATH";
 
 /// Work through pending hc-inbox messages: answer, review, forward, finish.
@@ -27,6 +27,9 @@ struct Cli {
     /// The hc that lists terminals to forward to (default: $HC_INBOX_HC, else hc)
     #[arg(long, value_name = "PATH")]
     hc: Option<PathBuf>,
+    /// The hc-bot that tells which terminals are bots
+    #[arg(long, value_name = "PATH", default_value = "hc-bot")]
+    hc_bot: PathBuf,
 }
 
 fn main() -> ExitCode {
@@ -46,6 +49,7 @@ fn main() -> ExitCode {
                 .filter(|path| !path.is_empty())
                 .map_or_else(|| PathBuf::from("hc"), PathBuf::from)
         }),
+        hc_bot: cli.hc_bot,
         show_all: cli.all,
     };
     match hc_inbox_tui::run(options) {

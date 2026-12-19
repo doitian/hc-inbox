@@ -6,7 +6,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use hc_inbox_proto::{
-    AnswerRequest, Client, Endpoint, Message, PublishRequest, Resolution, ReviewRequest, Status,
+    Address, AddressKind, AnswerRequest, Client, Endpoint, Message, PublishRequest, Resolution,
+    ReviewRequest, Status,
 };
 use hc_inbox_server::{Config, Server};
 use hc_inbox_tui::app::{App, Effect};
@@ -25,12 +26,18 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Self {
+        Self::start_with(|_| ("/usr/bin/false".into(), "/usr/bin/false".into())).await
+    }
+
+    /// `programs` gives the hc and hc-bot the server delivers with, made in the server's folder.
+    async fn start_with(programs: impl FnOnce(&Path) -> (PathBuf, PathBuf)) -> Self {
         let dir = tempfile::Builder::new().prefix("hct").tempdir().unwrap();
+        let (hc, hc_bot) = programs(dir.path());
         let config = Config {
             socket: Some(dir.path().join("s.sock")),
             db: Some(dir.path().join("inbox.redb")),
-            hc: Some("/usr/bin/false".into()),
-            hc_bot: Some("/usr/bin/false".into()),
+            hc: Some(hc),
+            hc_bot: Some(hc_bot),
             ..Default::default()
         };
         let server = Server::bind(&config).await.unwrap();
@@ -167,6 +174,324 @@ async fn jobs_report_saves_and_conflicts() {
     };
     assert_eq!(saved.status, Status::Done);
     assert_eq!(saved.resolution, Some(Resolution::Answered));
+}
+
+/// A program at `path` that appends its arguments, and its input when `stdin` is set, to `log`.
+fn recorder(path: &Path, log: &Path, stdin: bool) -> PathBuf {
+    let input = if stdin { "; cat" } else { "" };
+    let script = format!(
+        "#!/bin/sh\n{{ echo \"$*\"{input}; echo; }} >> '{}'\n",
+        log.display()
+    );
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_path_buf()
+}
+
+async fn wait_for(log: &Path, text: &str) -> String {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let read = std::fs::read_to_string(log).unwrap_or_default();
+        if read.contains(text) || std::time::Instant::now() > deadline {
+            return read;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chat_box_sends_one_message_to_every_recipient() {
+    let server = TestServer::start_with(|dir| {
+        (
+            recorder(&dir.join("hc"), &dir.join("hc.log"), false),
+            recorder(&dir.join("hc-bot"), &dir.join("hc-bot.log"), true),
+        )
+    })
+    .await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let mut app = App::new(false);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.update(Update::Agents(Ok(serde_json::from_value(
+        serde_json::json!([
+            { "address": "t7", "name": "fix-login", "status": "idle" },
+            { "address": "t9", "bot": "triage" }
+        ]),
+    )
+    .unwrap())));
+    let mut effect = None;
+    for c in "@login\n@triage\nship it\n".chars() {
+        let code = if c == '\n' {
+            KeyCode::Enter
+        } else {
+            KeyCode::Char(c)
+        };
+        effect = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    let Some(Effect::Job(job)) = effect else {
+        panic!("enter sends the text");
+    };
+    jobs.send(job).unwrap();
+    let Update::Sent {
+        result: Ok(message),
+        ..
+    } = next(&updates).await
+    else {
+        panic!("the message is published");
+    };
+    assert_eq!(message.status, Status::Done);
+    assert_eq!(message.resolution, Some(Resolution::Forwarded));
+    assert_eq!(message.body, "ship it");
+    assert_eq!(message.subscribers.len(), 3, "the user and both recipients");
+
+    let hc = wait_for(&server.dir.path().join("hc.log"), "ship it").await;
+    assert!(hc.contains("send --json -- t7"), "{hc}");
+    let bot = wait_for(&server.dir.path().join("hc-bot.log"), "ship it").await;
+    assert!(bot.contains("send triage -"), "{bot}");
+}
+
+/// An app with the chat box open, `t7` picked, and the job of sending `text` to it.
+fn chat_to_t7(text: &str) -> (App, Job) {
+    let mut app = App::new(false);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.update(Update::Agents(Ok(serde_json::from_value(
+        serde_json::json!([{ "address": "t7", "status": "idle" }]),
+    )
+    .unwrap())));
+    let mut effect = None;
+    for c in format!("@t7\n{text}\n").chars() {
+        let code = if c == '\n' {
+            KeyCode::Enter
+        } else {
+            KeyCode::Char(c)
+        };
+        effect = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    let Some(Effect::Job(job)) = effect else {
+        panic!("enter sends the text");
+    };
+    (app, job)
+}
+
+/// The message's history without delivery attempts, which the server records as it goes,
+/// at no new version.
+fn changes(message: &Message) -> Vec<&hc_inbox_proto::HistoryEntry> {
+    message
+        .history
+        .iter()
+        .filter(|entry| !matches!(entry.event, hc_inbox_proto::HistoryEvent::Delivered { .. }))
+        .collect()
+}
+
+fn token(job: &Job) -> u64 {
+    match &job.request {
+        Request::Send { token, .. } => *token,
+        other => panic!("expected a send, got {other:?}"),
+    }
+}
+
+/// Tells `app` its send failed after publishing `id`, then takes the job `ctrl-r` makes of it.
+fn fail_and_retry(app: &mut App, job: &Job, id: &str) -> Job {
+    app.update(Update::Sent {
+        token: token(job),
+        result: Err(worker::SendFailed {
+            error: "the connection dropped".into(),
+            published: Some(id.to_string()),
+        }),
+    });
+    assert_eq!(app.unsent.len(), 1);
+    match app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)) {
+        Some(Effect::Job(retry)) => retry,
+        other => panic!("ctrl-r sends it again, got {other:?}"),
+    }
+}
+
+async fn run(
+    jobs: &mpsc::Sender<Job>,
+    updates: &Arc<std::sync::Mutex<Receiver<Update>>>,
+    job: Job,
+) -> Update {
+    jobs.send(job).unwrap();
+    next(updates).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_after_a_forward_whose_answer_was_lost_sends_nothing_again() {
+    let server = TestServer::start().await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let (mut app, job) = chat_to_t7("ship it");
+    let Update::Sent {
+        result: Ok(forwarded),
+        ..
+    } = run(&jobs, &updates, job.clone()).await
+    else {
+        panic!("the send goes through");
+    };
+    let retry = fail_and_retry(&mut app, &job, &forwarded.id);
+    let update = run(&jobs, &updates, retry).await;
+    let Update::Sent {
+        result: Ok(message),
+        ..
+    } = &update
+    else {
+        panic!("the retry finds it forwarded: {update:?}");
+    };
+    assert_eq!(message.version, forwarded.version, "nothing changed");
+    let stored = server.client().get(&forwarded.id).await.unwrap();
+    assert_eq!(changes(&stored), changes(&forwarded), "no second forward");
+    app.update(update);
+    assert!(app.unsent.is_empty());
+    assert!(!app.notice.as_ref().unwrap().error);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_leaves_a_forward_a_recipient_closed_since_alone() {
+    let server = TestServer::start().await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let (mut app, job) = chat_to_t7("ship it");
+    let Update::Sent {
+        result: Ok(forwarded),
+        ..
+    } = run(&jobs, &updates, job.clone()).await
+    else {
+        panic!("the send goes through");
+    };
+    let closed = server
+        .client()
+        .patch(
+            &forwarded.id,
+            &hc_inbox_proto::PatchRequest {
+                if_version: forwarded.version,
+                ops: vec![hc_inbox_proto::Op::SetResolution(Resolution::Dismissed)],
+            },
+        )
+        .await
+        .unwrap();
+
+    let retry = fail_and_retry(&mut app, &job, &forwarded.id);
+    let update = run(&jobs, &updates, retry).await;
+    let Update::Sent {
+        result: Ok(message),
+        ..
+    } = &update
+    else {
+        panic!("the retry finds the forward in the history: {update:?}");
+    };
+    assert_eq!(
+        message.resolution,
+        Some(Resolution::Dismissed),
+        "left as closed"
+    );
+    let stored = server.client().get(&forwarded.id).await.unwrap();
+    assert_eq!(stored.version, closed.version, "nothing written");
+    assert_eq!(changes(&stored), changes(&closed));
+    app.update(update);
+    assert!(app.unsent.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_refuses_a_message_forwarded_elsewhere() {
+    let server = TestServer::start().await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let (mut app, job) = chat_to_t7("ship it");
+    let Request::Send { message, .. } = &job.request else {
+        unreachable!();
+    };
+    let published = server.publish((**message).clone()).await;
+    let elsewhere = server
+        .client()
+        .patch(
+            &published.id,
+            &hc_inbox_proto::PatchRequest {
+                if_version: published.version,
+                ops: vec![
+                    hc_inbox_proto::Op::AddSubscriber(Address::new(AddressKind::Hc, "t8")),
+                    hc_inbox_proto::Op::SetResolution(Resolution::Forwarded),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+    let retry = fail_and_retry(&mut app, &job, &published.id);
+    let update = run(&jobs, &updates, retry).await;
+    let Update::Sent {
+        result: Err(failed),
+        ..
+    } = &update
+    else {
+        panic!("a forward to others is not forwarded over: {update:?}");
+    };
+    assert!(failed.error.contains("hc:t7"), "{}", failed.error);
+    let stored = server.client().get(&published.id).await.unwrap();
+    assert_eq!(stored.version, elsewhere.version, "nothing written");
+    app.update(update);
+    assert_eq!(app.unsent.len(), 1, "kept for ctrl-x");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_after_a_publish_forwards_what_was_published() {
+    let server = TestServer::start().await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let (mut app, job) = chat_to_t7("ship it");
+    let Request::Send { message, .. } = &job.request else {
+        unreachable!();
+    };
+    let published = server.publish((**message).clone()).await;
+    let changed = server
+        .client()
+        .patch(
+            &published.id,
+            &hc_inbox_proto::PatchRequest {
+                if_version: published.version,
+                ops: vec![hc_inbox_proto::Op::AddLabel("seen".into())],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(changed.version > published.version);
+
+    let retry = fail_and_retry(&mut app, &job, &published.id);
+    let Update::Sent {
+        result: Ok(message),
+        ..
+    } = run(&jobs, &updates, retry).await
+    else {
+        panic!("the retry forwards it at its current version");
+    };
+    assert_eq!(message.id, published.id);
+    assert_eq!(message.resolution, Some(Resolution::Forwarded));
+    assert!(message.has_subscriber(&Address::new(AddressKind::Hc, "t7")));
+    let all = server
+        .client()
+        .list(&hc_inbox_proto::ListQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 1, "nothing is published twice");
 }
 
 fn result_file_writer(record: &str) -> String {

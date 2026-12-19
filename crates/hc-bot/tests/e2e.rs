@@ -418,6 +418,7 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
     // The terminal inbox loads both, most recently updated first, and forwards the flaky test to the agent in t7.
     let endpoint = inbox.endpoint();
     let hc = inbox.dir.path().join("hc");
+    let hc_bot = inbox.dir.path().join("hc-bot");
     let (mut app, forwarded) = tokio::task::spawn_blocking({
         let endpoint = endpoint.clone();
         move || {
@@ -434,7 +435,14 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
                 app.handle_key(key(KeyCode::Char('f'))),
                 Some(Effect::LoadAgents)
             ));
-            app.update(Update::Agents(worker::agents(&hc, None)));
+            let agents = worker::agents(&hc, &hc_bot, None).unwrap();
+            let bot = agents.iter().find(|agent| agent.address == "t9").unwrap();
+            assert_eq!(
+                bot.bot.as_deref(),
+                Some("triage"),
+                "hc-bot names its terminal"
+            );
+            app.update(Update::Agents(Ok(agents)));
             typed(&mut app, "fix");
             let effect = app.handle_key(key(KeyCode::Enter));
             let forwarded = run_job(&mut app, &endpoint, effect);

@@ -9,7 +9,7 @@ wait in a terminal inbox until they are answered. Each answer goes back to whoev
 | ------------------ | ------------------------------------------------------------------------------------------------------------- |
 | `hc-inbox-server`  | The daemon: a redb store, the HTTP API on a Unix socket and optional TCP, feeds, forward rules and deliveries |
 | `hc-inbox-cli`     | A scriptable client for people and agents, with an embedded agent skill                                       |
-| `hc-inbox-tui`     | The terminal inbox: answer, review, forward and finish pending messages                                       |
+| `hc-inbox-tui`     | The terminal inbox: answer, review, forward and finish pending messages; chat with agents                     |
 | `hc-bot`           | Creates bots and sends them messages, starting them in hc                                                     |
 | `hc-inbox-proto`   | The message model, `PATCH` operations, API types and a client (async and blocking)                            |
 | `hc-inbox-webhook` | A Cloudflare Worker that queues webhooks until the server's feed acknowledges them                            |
