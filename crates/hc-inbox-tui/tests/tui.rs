@@ -239,7 +239,9 @@ async fn the_chat_box_sends_one_message_to_every_recipient() {
         panic!("the message is published");
     };
     assert_eq!(message.status, Status::Done);
+    assert_eq!(message.resolution, Some(Resolution::Forwarded));
     assert_eq!(message.body, "ship it");
+    assert_eq!(message.subscribers.len(), 3, "the user and both recipients");
 
     let hc = wait_for(&server.dir.path().join("hc.log"), "ship it").await;
     assert!(hc.contains("send --json -- t7"), "{hc}");

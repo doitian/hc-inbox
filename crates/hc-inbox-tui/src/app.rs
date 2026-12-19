@@ -208,9 +208,9 @@ pub fn mention(address: &Address) -> String {
 
 const CHAT_TITLE_CHARS: usize = 72;
 
-/// The text as a message from the user to every recipient. It is published done: it waits on
-/// nobody in the inbox, and the recipients get it all the same.
-fn chat_request(recipients: &[Address], text: &str) -> PublishRequest {
+/// The text as a message from the user, published done with the user as its only subscriber,
+/// so no forward rule takes it, for [`Request::Send`] to forward to the recipients.
+fn chat_request(text: &str) -> PublishRequest {
     let text = text.trim();
     let first = text.lines().next().unwrap_or_default();
     let title = match first.char_indices().nth(CHAT_TITLE_CHARS) {
@@ -222,7 +222,7 @@ fn chat_request(recipients: &[Address], text: &str) -> PublishRequest {
         body: text.to_string(),
         source: Some("tui".into()),
         sender: Some(Address::user()),
-        subscribers: recipients.to_vec(),
+        subscribers: vec![Address::user()],
         status: Some(Status::Done),
         ..Default::default()
     }
@@ -835,7 +835,10 @@ impl App {
         match key.code {
             KeyCode::Esc => return None,
             KeyCode::Enter | KeyCode::Tab if picking => {
-                chat.pick();
+                if !chat.pick() && chat.agents.is_some() {
+                    let word = chat.mention().unwrap_or_default().to_string();
+                    self.warn(format!("No agent matches @{word}"));
+                }
             }
             KeyCode::Enter => effect = self.send_chat(&mut chat),
             KeyCode::Backspace if chat.text.is_empty() => {
@@ -871,13 +874,16 @@ impl App {
             return None;
         }
         let to: Vec<String> = chat.recipients.iter().map(mention).collect();
-        let request = chat_request(&chat.recipients, &chat.text);
+        let request = Request::Send {
+            message: Box::new(chat_request(&chat.text)),
+            to: chat.recipients.clone(),
+        };
         chat.text.clear();
         chat.cursor = 0;
         Some(Effect::Job(Job {
             id: String::new(),
             label: format!("Sent to {}", to.join(" ")),
-            request: Request::Publish(Box::new(request)),
+            request,
         }))
     }
 

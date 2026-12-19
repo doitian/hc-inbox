@@ -733,11 +733,17 @@ fn chat(app: &App) -> &crate::app::Chat {
     }
 }
 
-fn published(effect: Option<Effect>) -> (String, hc_inbox_proto::PublishRequest) {
+fn sent(
+    effect: Option<Effect>,
+) -> (
+    String,
+    hc_inbox_proto::PublishRequest,
+    Vec<hc_inbox_proto::Address>,
+) {
     let job = job(effect);
     match job.request {
-        Request::Publish(request) => (job.label, *request),
-        other => panic!("expected a publish, got {other:?}"),
+        Request::Send { message, to } => (job.label, *message, to),
+        other => panic!("expected a send, got {other:?}"),
     }
 }
 
@@ -758,18 +764,19 @@ fn c_sends_the_text_to_every_recipient_picked_with_at() {
     );
     assert_eq!(chat(&app).text, "");
 
-    let (label, request) = published(press(&mut app, "deploy is done\n"));
+    let (label, request, to) = sent(press(&mut app, "deploy is done\n"));
     assert_eq!(label, "Sent to @triage @t2");
     assert_eq!(request.title, "deploy is done");
     assert_eq!(request.body, "deploy is done");
     assert_eq!(request.sender, Some(hc_inbox_proto::Address::user()));
+    assert_eq!(request.subscribers, [hc_inbox_proto::Address::user()]);
     assert_eq!(request.source.as_deref(), Some("tui"));
     assert_eq!(request.status, Some(Status::Done));
-    assert_eq!(request.subscribers, chat(&app).recipients);
+    assert_eq!(to, chat(&app).recipients);
 
     assert_eq!(chat(&app).text, "", "the text clears");
-    let (_, again) = published(press(&mut app, "and the next one\n"));
-    assert_eq!(again.subscribers.len(), 2, "the recipients stay");
+    let (_, again, to) = sent(press(&mut app, "and the next one\n"));
+    assert_eq!(to.len(), 2, "the recipients stay");
     assert_eq!(again.body, "and the next one");
 }
 
@@ -824,6 +831,7 @@ fn an_at_word_picks_the_highlighted_candidate_or_reads_an_address() {
         "mail me@t1 @nobody",
         "no match adds nothing"
     );
+    assert!(app.notice.as_ref().unwrap().error);
 }
 
 #[test]
@@ -848,6 +856,20 @@ fn the_chat_box_shows_recipients_and_candidates() {
         !shown.contains("hc-bot-triage"),
         "a recipient leaves the list: {shown}"
     );
+}
+
+#[test]
+fn long_chat_text_wraps_with_its_end_in_view() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\n");
+    press(&mut app, &"word ".repeat(40));
+    let shown = screen(&app);
+    assert!(shown.contains('▏'), "{shown}");
+    assert!(shown.contains("drops a recipient"), "{shown}");
+    press(&mut app, "@log");
+    let shown = screen(&app);
+    assert!(shown.contains("@log▏"), "{shown}");
+    assert!(shown.contains("fix-login"), "{shown}");
 }
 
 #[test]

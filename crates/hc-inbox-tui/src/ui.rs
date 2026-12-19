@@ -336,6 +336,16 @@ fn render_help(frame: &mut Frame) {
     );
 }
 
+/// `text` cut into lines of `width` characters, so the box around it is as tall as it is
+/// drawn and the end of the text, where the cursor is, always shows.
+fn wrapped(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .chunks(width.max(1))
+        .map(|chunk| Line::styled(chunk.iter().collect::<String>(), style))
+        .collect()
+}
+
 /// A candidate to forward or send to: a bot by its name, any other agent by its terminal.
 fn agent_line(agent: &Agent) -> Line<'static> {
     let mut text = match &agent.bot {
@@ -420,15 +430,20 @@ fn render_prompt(frame: &mut Frame, mode: &Mode) {
             )
         }
         Mode::Chat(chat) => {
+            let width = usize::from(popup(frame.area(), 1).width.saturating_sub(2));
             let to = if chat.recipients.is_empty() {
-                Span::styled("type @ to add a recipient", dim)
+                "to: type @ to add a recipient".to_string()
             } else {
                 let names: Vec<String> =
                     chat.recipients.iter().map(|r| clean(&mention(r))).collect();
-                Span::styled(names.join(" "), Style::new().fg(Color::Cyan))
+                format!("to: {}", names.join(" "))
             };
-            head.push(Line::from(vec![Span::raw("to: "), to]));
-            head.push(Line::raw(format!("{}▏", clean(&chat.text))));
+            head.extend(wrapped(&to, width, Style::new().fg(Color::Cyan)));
+            head.extend(wrapped(
+                &format!("{}▏", clean(&chat.text)),
+                width,
+                Style::new(),
+            ));
             let hint = if chat.mention().is_some() {
                 match &chat.agents {
                     None => head.push(Line::styled("listing hc terminals…", dim)),

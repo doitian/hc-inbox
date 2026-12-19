@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, Endpoint, Event, ListQuery, Message, PatchRequest,
-    PublishRequest, ReplyRequest, Status,
+    Address, AddressKind, AnswerRequest, Endpoint, Event, ListQuery, Message, Op, PatchRequest,
+    PublishRequest, ReplyRequest, Resolution, Status,
 };
 use serde::Deserialize;
 
@@ -31,13 +31,17 @@ pub enum Request {
         if_version: u64,
         finish: bool,
     },
-    /// A new message, such as one written in the chat box.
-    Publish(Box<PublishRequest>),
+    /// A new message, published done, then forwarded to `to`: the server delivers it to each,
+    /// and a bot takes a message the user forwarded as its own to act on.
+    Send {
+        message: Box<PublishRequest>,
+        to: Vec<Address>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Job {
-    /// The message the request changes; empty for [`Request::Publish`].
+    /// The message the request changes; empty for [`Request::Send`].
     pub id: String,
     /// What the change does, for the status line.
     pub label: String,
@@ -149,7 +153,22 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
                 },
             )
         }
-        Request::Publish(publish) => client.publish(publish),
+        Request::Send { message, to } => {
+            let published = client.publish(message)?;
+            let ops = to
+                .iter()
+                .cloned()
+                .map(Op::AddSubscriber)
+                .chain([Op::SetResolution(Resolution::Forwarded)])
+                .collect();
+            client.patch(
+                &published.id,
+                &PatchRequest {
+                    if_version: published.version,
+                    ops,
+                },
+            )
+        }
     }
 }
 
