@@ -70,6 +70,10 @@ pub struct Listed {
 #[derive(Debug, Deserialize)]
 pub struct Terminal {
     #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
     pub created_ms: Option<u64>,
@@ -97,6 +101,12 @@ pub struct Foreground {
     pub pid: u32,
     #[serde(default)]
     pub argv: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Screen {
+    #[serde(default)]
+    text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +156,15 @@ impl Terminal {
         self.labels.get(SPACE_KEY).map(String::as_str) == Some(BOTS_SPACE)
     }
 
+    pub fn finished(&self) -> bool {
+        self.state.as_deref() == Some("finished")
+    }
+
+    /// The program exited with an error and the terminal finished.
+    pub fn failed(&self) -> bool {
+        self.finished() && self.exit_code.is_some_and(|code| code != 0)
+    }
+
     /// Only a shell is left: the bot's program ended and the terminal was revived as a shell.
     pub fn is_bare_shell(&self) -> bool {
         let (Some(foreground), None) = (&self.foreground, &self.status) else {
@@ -193,6 +212,13 @@ impl Hc {
 
     pub fn get(&self, address: &str) -> Result<Terminal> {
         self.json(&["get", "--json", address])
+    }
+
+    /// The terminal's screen and up to `lines` lines of history above it.
+    pub fn read(&self, address: &str, lines: u32) -> Result<String> {
+        let screen: Screen =
+            self.json(&["read", "--json", "--lines", &lines.to_string(), address])?;
+        Ok(screen.text)
     }
 
     pub fn unlabel(&self, address: &str) -> Result<()> {
@@ -324,6 +350,15 @@ mod tests {
         let reported = terminal(r#"{"created_ms":100000,"reported":true}"#);
         assert_eq!(reported.booting(60, 101_000), None);
         assert_eq!(terminal("{}").booting(60, 101_000), None);
+    }
+
+    #[test]
+    fn only_an_error_exit_has_failed() {
+        assert!(terminal(r#"{"state":"finished","exit_code":1}"#).failed());
+        assert!(!terminal(r#"{"state":"finished","exit_code":0}"#).failed());
+        assert!(!terminal(r#"{"state":"finished","exit_code":null}"#).failed());
+        assert!(!terminal(r#"{"state":"live","pid":7,"status":{"state":"idle"}}"#).failed());
+        assert!(!terminal("{}").failed());
     }
 
     #[test]

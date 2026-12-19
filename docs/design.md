@@ -319,7 +319,8 @@ A bot is a folder, `~/.config/hc-inbox/bots/<name>/`:
 
 ```
 SOUL.md      the bot's instructions, sent as its first prompt
-bot.toml     command = ["claude", "--permission-mode", "auto"], cwd = "…", env = {…}
+bot.toml     command = ["claude", "--permission-mode", "auto"], cwd = "…", env = {…},
+             [session] start = ["--session-id", "{session}"], resume = ["--resume", "{session}"], missing = "…"
 ```
 
 A folder is a bot only when it has both files. `list` passes over folders that lack either, and the commands that take
@@ -331,7 +332,8 @@ a name refuse such a folder with an error that names the missing file.
 | `hc-bot new <name> --from <dir>`             | Create a bot as a copy of a bot's folder, such as an example; the copy appears under its name only once complete |
 | `hc-bot list`, `show <name>`, `rm <name>`    | Inspect or remove                                          |
 | `hc-bot send <name> <text \| ->`             | Deliver a message. Starts the bot first if it isn't live.  |
-| `hc-bot start <name>`, `stop <name>`         | Explicit control                                           |
+| `hc-bot start <name>`, `stop <name>`         | Explicit control; a bot started again resumes its session  |
+| `hc-bot reset <name>`                        | Stop the bot and start it in a new session                 |
 
 `send` finds the bot by its hc label `hc-bot=<name>` (a terminal's name stays taken by terminals it outlived, so the
 label is the identity). If none is live, it runs
@@ -340,6 +342,37 @@ The prompt is the program's own argument, so it arrives with the program: `send`
 reports `first_message` only for template runs). It then checks the bot's hc status and warns, without failing, if the
 bot is blocked, such as at a prompt to trust its folder. A live but busy bot gets the message through `hc send`, which
 waits for its turn.
+
+**Sessions.** A bot that starts again, after `stop`, a crash or its tab closing, resumes the agent's session, so it
+keeps its context. hc-bot names the session rather than finding it: hc reports no session id, and resuming the latest
+session in the folder could take another agent's when `cwd` is shared. Each fresh start gets a new UUID, passed through
+`session.start` with the id in place of `{session}`, and saved once `hc run` succeeds in `<name>.session` beside
+the bot's folder, like the lock, so `new --from` doesn't copy it; `new` and `rm` delete it. A later start passes
+`session.resume` instead, with no prompt: the session already has SOUL.md. Both go among the command's options: before
+its `--` if it has one, so the agent reads them as flags, with the prompt still after it.
+
+A resumed bot gets the message typed with `hc send`, as a running bot does, so its agent must be interactive. hc-bot
+types it only once a check after the start (and after waiting out the agent's boot, as for a bot still starting)
+finds the agent itself running: a lookup that fails, a finished terminal or one revived as a shell fails the delivery
+instead, and such a shell loses the bot's label as in `send`. So an agent that ends while resuming has never seen the
+message. If it finished with a non-zero exit code and its screen shows `session.missing` with the id in place of
+`{session}`, such as Claude Code's "No conversation found with session ID: <id>", the saved id is deleted and the bot
+starts in a new session with SOUL.md and the message. Any other end keeps the session and fails the delivery, which
+the server tries again; the error points to `hc read` and to `reset`. Without `missing`, hc-bot never replaces a
+session on its own. What a resumed agent prints or how it ends after it got the message never sends it again.
+
+Without `[session]`, a command whose program is `claude` uses `--session-id {session}`, `--resume {session}` and
+that message, unless its options already pick a session (`-c`, `--continue`, `-r`, `--resume`, `--session-id`,
+`--fork-session`, `--from-pr`, `--teleport`, alone or among short flags such as `-pc`): Claude Code refuses a second
+choice, so such a bot starts as its command says, `show` says to remove the flag to let hc-bot resume it, and `reset`
+refuses before stopping the bot, since it would start in the same session. Nor does a `claude` command with `-p` or
+`--print`: in print mode each message must be the prompt, so such a bot starts afresh each time with SOUL.md and the
+message, as before. Other
+agents start afresh each time, as does any bot whose `session.resume` is empty. When `resume` is not empty, both lists
+must contain `{session}`.
+
+`reset` takes the bot's lock, stops it as `stop` does, deletes the saved id and starts it like `start`, in a new
+session. A changed SOUL.md reaches the bot only through `reset`.
 
 The `herdr.*` labels show each bot as a tab of one space in Herdr, the herdr-core window: it takes in any terminal
 labeled with a space and a tab, and makes the space or tab when it has no such id, without moving the user's focus.

@@ -38,6 +38,7 @@ if [ "$cmd" = ls ]; then
     esac
   done
 fi
+if [ "$cmd" = kill ]; then rm -f "$dir/ls.json"; fi
 if [ -f "$dir/$cmd.err" ]; then cat "$dir/$cmd.err" >&2; exit 1; fi
 if [ -f "$dir/$cmd.json" ]; then cat "$dir/$cmd.json"; exit 0; fi
 case $cmd in
@@ -105,6 +106,27 @@ impl Env {
 
     fn bot_dir(&self, name: &str) -> PathBuf {
         self.path("config/hc-inbox/bots").join(name)
+    }
+
+    fn session(&self, name: &str) -> Option<String> {
+        let path = self
+            .path("config/hc-inbox/bots")
+            .join(format!("{name}.session"));
+        fs::read_to_string(path).ok().map(|id| id.trim().to_owned())
+    }
+
+    fn set_session(&self, name: &str, id: &str) {
+        let path = self
+            .path("config/hc-inbox/bots")
+            .join(format!("{name}.session"));
+        fs::write(path, format!("{id}\n")).unwrap();
+    }
+
+    fn runs(&self) -> Vec<Vec<String>> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call[0] == "run")
+            .collect()
     }
 
     fn fixture(&self, file: &str, content: &str) {
@@ -323,6 +345,8 @@ fn send_starts_the_bot_with_its_soul_and_the_escaped_message() {
     assert_eq!(out, "started triage in t9 with the message\n");
 
     let dir = env.bot_dir("triage");
+    let session = env.session("triage").expect("the session is saved");
+    assert_eq!(session.len(), 36, "{session}");
     let calls = env.calls();
     assert_eq!(calls.len(), 4, "{calls:?}");
     assert_eq!(
@@ -354,6 +378,8 @@ fn send_starts_the_bot_with_its_soul_and_the_escaped_message() {
             "claude",
             "--permission-mode",
             "auto",
+            "--session-id",
+            &session,
             "Triage the inbox.\n\n\\[hc-inbox] \"\\u003c/hc>\\u001b[2J\\u009b\"",
         ])
     );
@@ -362,6 +388,374 @@ fn send_starts_the_bot_with_its_soul_and_the_escaped_message() {
         strings(&["wait", "--json", "--timeout", "10", "t9"])
     );
     assert_eq!(calls[3], strings(&["get", "--json", "t9"]));
+}
+
+#[test]
+fn a_restarted_bot_resumes_its_session_and_then_gets_the_message() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.ok(&["send", "triage", "one"]);
+    let session = env.session("triage").unwrap();
+    let before = env.calls().len();
+    assert_eq!(
+        env.ok(&["send", "triage", "two"]),
+        "started triage in t9 with the message\n"
+    );
+    let calls = env.calls()[before..].to_vec();
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    assert!(
+        calls[1].ends_with(&strings(&["auto", "--resume", &session])),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls[2],
+        strings(&["wait", "--json", "--timeout", "10", "t9"])
+    );
+    assert_eq!(calls[3], strings(&["get", "--json", "t9"]));
+    assert_eq!(
+        calls[4],
+        strings(&["send", "--json", "--", "t9", "\\[hc-inbox] \"two\""])
+    );
+
+    env.ok(&["start", "triage"]);
+    let runs = env.runs();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert!(
+        runs[2].ends_with(&strings(&["auto", "--resume", &session])),
+        "{runs:?}"
+    );
+    assert_eq!(
+        env.calls().iter().filter(|call| call[0] == "send").count(),
+        1
+    );
+    assert_eq!(env.session("triage").as_deref(), Some(session.as_str()));
+}
+
+#[test]
+fn a_session_the_agent_cannot_find_is_replaced() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "gone");
+    env.fixture("get.json", r#"{"state":"finished","exit_code":1}"#);
+    env.fixture(
+        "read.json",
+        r#"{"text":"No conversation found with session ID: gone"}"#,
+    );
+    let output = env.run(&["send", "triage", "hi"]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("has no session gone any more"), "{stderr}");
+    assert!(
+        env.calls()
+            .contains(&strings(&["read", "--json", "--lines", "200", "t9"]))
+    );
+    assert!(env.calls().iter().all(|call| call[0] != "send"));
+
+    let runs = env.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs[0].ends_with(&strings(&["--resume", "gone"])));
+    let session = env.session("triage").unwrap();
+    assert_ne!(session, "gone");
+    assert!(runs[1].ends_with(&strings(&[
+        "--session-id",
+        &session,
+        "Triage the inbox.\n\n\\[hc-inbox] \"hi\"",
+    ])));
+}
+
+/// A resumed agent that has not ended when hc-bot looks gets the message, and whatever it prints or how it ends
+/// afterwards never sends the message again.
+#[test]
+fn output_after_a_resume_never_replays_the_message() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "kept");
+    env.fixture(
+        "read.json",
+        r#"{"text":"No conversation found with session ID: kept"}"#,
+    );
+    env.ok(&["send", "triage", "hi"]);
+    assert_eq!(env.runs().len(), 1);
+    assert!(env.calls().iter().all(|call| call[0] != "read"));
+    assert_eq!(env.session("triage").as_deref(), Some("kept"));
+}
+
+#[test]
+fn an_error_exit_whose_output_only_resembles_a_missing_session_keeps_it() {
+    for text in [
+        "Invalid API key · Please run /login",
+        "repository not found",
+        "No conversation found with session ID: other",
+    ] {
+        let env = Env::new();
+        env.new_bot("triage", "Triage the inbox.\n");
+        env.set_session("triage", "kept");
+        env.fixture("get.json", r#"{"state":"finished","exit_code":1}"#);
+        env.fixture(
+            "read.json",
+            &serde_json::json!({ "text": text }).to_string(),
+        );
+        let stderr = env.fails(&["send", "triage", "hi"]);
+        assert!(
+            stderr.contains("ended while resuming session kept, before it got the message"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("hc-bot reset triage"), "{stderr}");
+        assert_eq!(env.runs().len(), 1, "{text}");
+        assert!(env.calls().iter().all(|call| call[0] != "send"));
+        assert_eq!(env.session("triage").as_deref(), Some("kept"));
+    }
+}
+
+#[test]
+fn a_resumed_bot_that_exits_cleanly_at_once_keeps_its_session() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "kept");
+    env.fixture("get.json", r#"{"state":"finished","exit_code":0}"#);
+    env.fixture(
+        "read.json",
+        r#"{"text":"No conversation found with session ID: kept"}"#,
+    );
+    let stderr = env.fails(&["send", "triage", "hi"]);
+    assert!(stderr.contains("before it got the message"), "{stderr}");
+    assert_eq!(env.runs().len(), 1);
+    assert!(
+        env.calls()
+            .iter()
+            .all(|call| call[0] != "read" && call[0] != "send")
+    );
+    assert_eq!(env.session("triage").as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_claude_command_that_picks_its_session_starts_as_before() {
+    let env = Env::new();
+    env.ok(&["new", "own", "--", "claude", "-p", "-c"]);
+    env.ok(&["send", "own", "one"]);
+    env.ok(&["send", "own", "two"]);
+    assert_eq!(env.session("own"), None);
+    assert!(
+        env.ok(&["show", "own"])
+            .contains("session  picked by the command's -c"),
+        "{}",
+        env.ok(&["show", "own"])
+    );
+    let runs = env.runs();
+    let dash = runs[1].iter().position(|arg| arg == "--").unwrap();
+    assert_eq!(
+        runs[1][dash + 1..],
+        strings(&["claude", "-p", "-c", runs[1].last().unwrap()])
+    );
+    assert!(runs[1].last().unwrap().ends_with("\\[hc-inbox] \"two\""));
+}
+
+#[test]
+fn session_flags_go_before_the_commands_own_end_of_options() {
+    let env = Env::new();
+    env.ok(&["new", "ended", "--", "claude", "--model", "opus", "--"]);
+    env.ok(&["send", "ended", "one"]);
+    let first = env.session("ended").unwrap();
+    env.ok(&["send", "ended", "two"]);
+    let runs = env.runs();
+    let tail = |run: &[String]| {
+        let dash = run.iter().position(|arg| arg == "--").unwrap();
+        run[dash + 1..].to_vec()
+    };
+    let started = tail(&runs[0]);
+    assert_eq!(
+        started[..6],
+        strings(&["claude", "--model", "opus", "--session-id", &first, "--"])
+    );
+    assert_eq!(started.len(), 7, "{started:?}");
+    assert_eq!(
+        tail(&runs[1]),
+        strings(&["claude", "--model", "opus", "--resume", &first, "--"])
+    );
+}
+
+#[test]
+fn reset_stops_the_bot_and_starts_a_new_session() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "old");
+    env.fixture("ls.json", &live("t5"));
+    assert_eq!(
+        env.ok(&["reset", "triage"]),
+        "started triage in t9 in a new session\n"
+    );
+
+    let calls = env.calls();
+    let kill = calls.iter().position(|call| call[0] == "kill").unwrap();
+    let run = calls.iter().position(|call| call[0] == "run").unwrap();
+    assert_eq!(calls[kill], strings(&["kill", "--json", "t5"]));
+    assert!(kill < run, "{calls:?}");
+    let session = env.session("triage").unwrap();
+    assert_ne!(session, "old");
+    assert!(calls[run].ends_with(&strings(&["--session-id", &session, "Triage the inbox."])));
+}
+
+#[test]
+fn reset_refuses_a_claude_command_that_picks_its_session() {
+    let env = Env::new();
+    env.ok(&["new", "own", "--", "claude", "--resume", "abc"]);
+    env.fixture("ls.json", &live("t5"));
+    let stderr = env.fails(&["reset", "own"]);
+    assert!(
+        stderr.contains("picks its own session with --resume"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("remove --resume from"), "{stderr}");
+    assert!(
+        env.calls()
+            .iter()
+            .all(|call| call[0] != "kill" && call[0] != "run"),
+        "{:?}",
+        env.calls()
+    );
+}
+
+#[test]
+fn show_explains_only_a_claude_session_flag() {
+    let env = Env::new();
+    env.ok(&["new", "codex", "--", "codex", "-c", "model=o3"]);
+    assert!(!env.ok(&["show", "codex"]).contains("session  "));
+    env.ok(&["new", "own", "--", "claude", "-c"]);
+    fs::write(
+        env.bot_dir("own").join("bot.toml"),
+        "command = [\"claude\", \"-c\"]\n[session]\nstart = []\nresume = []\n",
+    )
+    .unwrap();
+    assert!(!env.ok(&["show", "own"]).contains("session  "));
+}
+
+#[test]
+fn reset_starts_a_stopped_bot_in_a_new_session() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.set_session("triage", "old");
+    let out: serde_json::Value =
+        serde_json::from_str(&env.ok(&["reset", "triage", "--json"])).unwrap();
+    assert_eq!(out["address"], "t9");
+    assert_eq!(out["stopped"], serde_json::json!([]));
+    let session = env.session("triage").unwrap();
+    assert_eq!(out["session"], session.as_str());
+    assert_ne!(session, "old");
+}
+
+#[test]
+fn an_agent_without_session_settings_starts_afresh() {
+    let env = Env::new();
+    env.ok(&["new", "plain", "--", "codex"]);
+    env.ok(&["send", "plain", "one"]);
+    env.ok(&["send", "plain", "two"]);
+    assert_eq!(env.session("plain"), None);
+    let runs = env.runs();
+    assert!(
+        runs[1].iter().all(|arg| !arg.contains("resume")),
+        "{runs:?}"
+    );
+    assert!(runs[1].last().unwrap().ends_with("\\[hc-inbox] \"two\""));
+}
+
+#[test]
+fn session_settings_in_bot_toml_name_and_resume_the_session() {
+    let env = Env::new();
+    env.ok(&["new", "pi", "--", "pi"]);
+    fs::write(
+        env.bot_dir("pi").join("bot.toml"),
+        "command = [\"pi\"]\n[session]\nstart = [\"--session\", \"s-{session}\"]\nresume = [\"--session\", \"s-{session}\"]\n",
+    )
+    .unwrap();
+    env.ok(&["start", "pi"]);
+    let session = env.session("pi").unwrap();
+    env.ok(&["start", "pi"]);
+    let runs = env.runs();
+    let named = format!("s-{session}");
+    let soul = runs[0].last().unwrap();
+    assert!(
+        runs[0].ends_with(&strings(&["pi", "--session", &named, soul])),
+        "{runs:?}"
+    );
+    assert!(
+        runs[1].ends_with(&strings(&["pi", "--session", &named])),
+        "{runs:?}"
+    );
+
+    // A resumed agent takes messages typed into it, so it must be interactive.
+    env.ok(&["send", "pi", "hi"]);
+    let calls = env.calls();
+    assert!(
+        calls.last().unwrap().ends_with(&strings(&[
+            "send",
+            "--json",
+            "--",
+            "t9",
+            "\\[hc-inbox] \"hi\""
+        ])),
+        "{calls:?}"
+    );
+    assert!(env.runs()[2].ends_with(&strings(&["pi", "--session", &named])));
+}
+
+#[test]
+fn a_resume_that_leaves_a_shell_gets_no_message() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "kept");
+    env.fixture(
+        "get.json",
+        r#"{"state":"live","pid":1,"foreground":{"name":"zsh","pid":1,"argv":["zsh"]}}"#,
+    );
+    let stderr = env.fails(&["send", "triage", "hi"]);
+    assert!(stderr.contains("before it got the message"), "{stderr}");
+    assert!(
+        env.calls().iter().all(|call| call[0] != "send"),
+        "{:?}",
+        env.calls()
+    );
+    assert_eq!(env.runs().len(), 1);
+    assert_eq!(env.session("triage").as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_resume_that_cannot_be_checked_gets_no_message() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "kept");
+    env.fixture("get.err", r#"{"error":{"message":"core unreachable"}}"#);
+    let stderr = env.fails(&["send", "triage", "hi"]);
+    assert!(
+        stderr.contains("cannot tell whether triage in t9 resumed session kept"),
+        "{stderr}"
+    );
+    assert!(
+        env.calls().iter().all(|call| call[0] != "send"),
+        "{:?}",
+        env.calls()
+    );
+    assert_eq!(env.runs().len(), 1);
+    assert_eq!(env.session("triage").as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_claude_print_bot_gets_each_message_as_its_prompt() {
+    let env = Env::new();
+    env.ok(&["new", "oneshot", "--", "claude", "-p"]);
+    env.ok(&["send", "oneshot", "one"]);
+    env.ok(&["send", "oneshot", "two"]);
+    assert_eq!(env.session("oneshot"), None);
+    let runs = env.runs();
+    let dash = runs[1].iter().position(|arg| arg == "--").unwrap();
+    let prompt = runs[1].last().unwrap();
+    assert_eq!(runs[1][dash + 1..], strings(&["claude", "-p", prompt]));
+    assert!(prompt.ends_with("\\[hc-inbox] \"two\""), "{prompt}");
+    assert!(env.calls().iter().all(|call| call[0] != "send"));
+    assert!(
+        env.ok(&["show", "oneshot"])
+            .contains("session  new for each start, since the command's -p"),
+    );
+    env.ok(&["reset", "oneshot"]);
 }
 
 #[test]
@@ -646,8 +1040,10 @@ fn rm_stops_the_bot_and_deletes_its_folder() {
     let env = Env::new();
     env.new_bot("triage", "Triage.\n");
     env.fixture("ls.json", &live("t5"));
+    env.set_session("triage", "old");
     env.ok(&["rm", "triage"]);
     assert!(!env.bot_dir("triage").exists());
+    assert_eq!(env.session("triage"), None);
     assert_eq!(env.calls()[2], strings(&["kill", "--json", "t5"]));
 }
 
@@ -722,6 +1118,9 @@ fn list_and_show_report_the_terminal() {
         serde_json::from_str(&env.ok(&["show", "triage", "--json"])).unwrap();
     assert_eq!(show["soul"], "Triage the inbox.\n");
     assert_eq!(show["env"]["MODE"], "triage");
+    assert_eq!(show["session"], serde_json::Value::Null);
+    env.set_session("triage", "s1");
+    assert!(env.ok(&["show", "triage"]).contains("session  s1"));
     assert_eq!(show["cwd"], env.bot_dir("triage").to_str().unwrap());
     assert!(env.ok(&["show", "triage"]).contains("Triage the inbox."));
 }

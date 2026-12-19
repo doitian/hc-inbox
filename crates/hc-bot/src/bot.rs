@@ -24,7 +24,33 @@ pub struct Config {
     pub cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Session>,
 }
+
+/// `[session]` in `bot.toml`: the arguments that start the agent in a session named by hc-bot and that resume it,
+/// with `{session}` standing for the session's id. An empty `resume` turns resuming off. `missing` is what the agent
+/// prints when it exits at start because it has no such session, `{session}` included: only then does hc-bot start
+/// the bot in a new session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub start: Vec<String>,
+    pub resume: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+}
+
+const SESSION_ID: &str = "{session}";
+
+/// Claude Code's flags that pick a session, which it refuses alongside another `--session-id` or `--resume`.
+const CLAUDE_SESSION_FLAGS: &[&str] = &[
+    "--continue",
+    "--resume",
+    "--session-id",
+    "--fork-session",
+    "--from-pr",
+    "--teleport",
+];
 
 #[derive(Debug)]
 pub struct Bot {
@@ -67,8 +93,115 @@ impl Config {
         if self.command.is_empty() {
             bail!("command is empty");
         }
-        self.env.keys().try_for_each(|key| validate_env(key))
+        self.env.keys().try_for_each(|key| validate_env(key))?;
+        if let Some(session) = &self.session
+            && !session.resume.is_empty()
+        {
+            for (key, args) in [("start", &session.start), ("resume", &session.resume)] {
+                if !args.iter().any(|arg| arg.contains(SESSION_ID)) {
+                    bail!("session.{key} must pass the session's id as {SESSION_ID}");
+                }
+            }
+            if session.missing.as_deref() == Some("") {
+                bail!("session.missing is empty: leave it out instead");
+            }
+        }
+        Ok(())
     }
+
+    /// The command's own arguments, up to the `--` that ends its options.
+    fn options(&self) -> &[String] {
+        let args = self.command.get(1..).unwrap_or_default();
+        let end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        &args[..end]
+    }
+
+    fn runs_claude(&self) -> bool {
+        self.command
+            .first()
+            .and_then(|program| Path::new(program).file_name())
+            .is_some_and(|program| program == "claude")
+    }
+
+    /// The flag that keeps hc-bot from managing a `claude` bot's session: one in its command that already picks the
+    /// session, such as `-c`, when bot.toml has no `[session]`. Such a bot starts as its command says, as it did before
+    /// hc-bot resumed sessions.
+    pub fn claude_session_flag(&self) -> Option<&str> {
+        self.claude_flag(CLAUDE_SESSION_FLAGS, &['c', 'r'])
+    }
+
+    /// `-p` or `--print` in a `claude` command without `[session]`: a one-shot agent takes each message as its prompt,
+    /// which a resumed bot, typed into once it is up, can't. Such a bot starts afresh each time, as it did before.
+    pub fn claude_print_flag(&self) -> Option<&str> {
+        self.claude_flag(&["--print"], &['p'])
+    }
+
+    /// The first of the command's options that is one of `long`, or a cluster of short flags with one of `short`.
+    fn claude_flag(&self, long: &[&str], short: &[char]) -> Option<&str> {
+        if self.session.is_some() || !self.runs_claude() {
+            return None;
+        }
+        self.options().iter().map(String::as_str).find(|arg| {
+            let flag = arg.split_once('=').map_or(*arg, |(flag, _)| flag);
+            long.contains(&flag)
+                || (arg.len() > 1
+                    && arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && arg[1..].contains(short))
+        })
+    }
+
+    /// The command with `args` among its options: before its `--`, so the agent reads them as flags, else at the end.
+    pub fn command_with(&self, args: Vec<String>) -> Vec<String> {
+        let end = 1 + self.options().len();
+        let mut command = self.command.clone();
+        command.splice(end..end, args);
+        command
+    }
+
+    /// How the agent names and resumes its session: `[session]`, else Claude Code's flags when the command runs
+    /// `claude`. None when the bot starts afresh each time.
+    pub fn session(&self) -> Option<Session> {
+        if let Some(session) = &self.session {
+            return (!session.resume.is_empty()).then(|| session.clone());
+        }
+        let managed = self.claude_session_flag().is_none() && self.claude_print_flag().is_none();
+        (self.runs_claude() && managed).then(|| Session {
+            start: vec!["--session-id".into(), SESSION_ID.into()],
+            resume: vec!["--resume".into(), SESSION_ID.into()],
+            missing: Some(format!(
+                "No conversation found with session ID: {SESSION_ID}"
+            )),
+        })
+    }
+}
+
+impl Session {
+    pub fn start_args(&self, id: &str) -> Vec<String> {
+        with_id(&self.start, id)
+    }
+
+    pub fn resume_args(&self, id: &str) -> Vec<String> {
+        with_id(&self.resume, id)
+    }
+
+    pub fn missing(&self, id: &str) -> Option<String> {
+        self.missing
+            .as_ref()
+            .map(|missing| missing.replace(SESSION_ID, id))
+    }
+}
+
+fn with_id(args: &[String], id: &str) -> Vec<String> {
+    args.iter().map(|arg| arg.replace(SESSION_ID, id)).collect()
+}
+
+pub fn new_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 impl Bot {
@@ -123,6 +256,7 @@ impl Bot {
         config.validate()?;
         let _lock = self.lock()?;
         self.create_dir()?;
+        self.forget_session()?;
         fs::write(self.soul_path(), soul)
             .with_context(|| format!("writing {}", self.soul_path().display()))?;
         fs::write(self.config_path(), toml::to_string(config)?)
@@ -174,7 +308,8 @@ impl Bot {
             self.check_free()?;
             fs::rename(&staging, &self.dir).with_context(|| {
                 format!("renaming {} to {}", staging.display(), self.dir.display())
-            })
+            })?;
+            self.forget_session().map(drop)
         });
         if copied.is_err() {
             let _ = fs::remove_dir_all(&staging);
@@ -226,7 +361,41 @@ impl Bot {
     }
 
     pub fn remove(&self) -> Result<()> {
-        fs::remove_dir_all(&self.dir).with_context(|| format!("removing {}", self.dir.display()))
+        fs::remove_dir_all(&self.dir)
+            .with_context(|| format!("removing {}", self.dir.display()))?;
+        self.forget_session().map(drop)
+    }
+
+    /// The id of the agent's session sits beside the bot's folder, like the lock, so a copy of the folder doesn't
+    /// take the session with it.
+    fn session_path(&self) -> PathBuf {
+        let parent = self.dir.parent().expect("a bot folder has a parent");
+        parent.join(format!("{}.session", self.name))
+    }
+
+    /// The id of the session the bot's last start began, if any.
+    pub fn session_id(&self) -> Result<Option<String>> {
+        let path = self.session_path();
+        match fs::read_to_string(&path) {
+            Ok(id) => Ok(Some(id.trim().to_owned()).filter(|id| !id.is_empty())),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn save_session_id(&self, id: &str) -> Result<()> {
+        let path = self.session_path();
+        fs::write(&path, format!("{id}\n")).with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Whether there was a session to forget.
+    pub fn forget_session(&self) -> Result<bool> {
+        let path = self.session_path();
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
+        }
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -350,6 +519,7 @@ mod tests {
             command: vec!["claude".into(), "--permission-mode".into(), "auto".into()],
             cwd: None,
             env: BTreeMap::new(),
+            session: None,
         };
         let text = toml::to_string(&config).unwrap();
         assert_eq!(
@@ -367,6 +537,110 @@ mod tests {
         for key in ["", "-i", "1A", "A=B", "A B"] {
             assert!(validate_env(key).is_err(), "{key:?} should be refused");
         }
+    }
+
+    #[test]
+    fn claude_resumes_its_session_by_default() {
+        let config: Config =
+            toml::from_str(r#"command = ["/usr/local/bin/claude", "--model", "opus"]"#).unwrap();
+        let session = config.session().unwrap();
+        assert_eq!(session.start_args("u1"), ["--session-id", "u1"]);
+        assert_eq!(session.resume_args("u1"), ["--resume", "u1"]);
+        assert_eq!(
+            session.missing("u1").as_deref(),
+            Some("No conversation found with session ID: u1")
+        );
+        let other: Config = toml::from_str(r#"command = ["codex", "-c", "model=o3"]"#).unwrap();
+        assert_eq!(other.session(), None);
+        assert_eq!(other.claude_session_flag(), None);
+    }
+
+    #[test]
+    fn a_claude_command_that_picks_its_session_keeps_it() {
+        for picks in [
+            &["claude", "-p", "-c"][..],
+            &["claude", "--continue"],
+            &["claude", "-pc"],
+            &["claude", "-r", "abc"],
+            &["claude", "--resume=abc"],
+            &["claude", "--session-id", "u1"],
+            &["claude", "--fork-session"],
+        ] {
+            let config = Config {
+                command: picks.iter().map(|arg| arg.to_string()).collect(),
+                cwd: None,
+                env: BTreeMap::new(),
+                session: None,
+            };
+            assert!(config.claude_session_flag().is_some(), "{picks:?}");
+            assert_eq!(config.session(), None, "{picks:?}");
+        }
+        let overridden: Config =
+            toml::from_str("command = [\"claude\", \"-c\"]\n[session]\nstart = []\nresume = []\n")
+                .unwrap();
+        assert_eq!(overridden.claude_session_flag(), None);
+        for print in [
+            &["claude", "-p"][..],
+            &["claude", "--print"],
+            &["claude", "-dp"],
+        ] {
+            let config = Config {
+                command: print.iter().map(|arg| arg.to_string()).collect(),
+                cwd: None,
+                env: BTreeMap::new(),
+                session: None,
+            };
+            assert!(config.claude_print_flag().is_some(), "{print:?}");
+            assert_eq!(config.claude_session_flag(), None, "{print:?}");
+            assert_eq!(config.session(), None, "{print:?}");
+        }
+        let prompt: Config = toml::from_str(r#"command = ["claude", "--", "-c"]"#).unwrap();
+        assert_eq!(prompt.claude_session_flag(), None);
+        assert!(prompt.session().is_some());
+    }
+
+    #[test]
+    fn session_flags_go_before_the_end_of_options() {
+        let args = || vec!["--resume".to_owned(), "u1".to_owned()];
+        let ended: Config = toml::from_str(r#"command = ["claude", "--x", "--", "y"]"#).unwrap();
+        assert_eq!(
+            ended.command_with(args()),
+            ["claude", "--x", "--resume", "u1", "--", "y"]
+        );
+        let open: Config = toml::from_str(r#"command = ["claude", "--x"]"#).unwrap();
+        assert_eq!(
+            open.command_with(args()),
+            ["claude", "--x", "--resume", "u1"]
+        );
+    }
+
+    #[test]
+    fn session_settings_override_the_default() {
+        let config: Config = toml::from_str(
+            "command = [\"agent\"]\n[session]\nstart = [\"--id={session}\"]\nresume = [\"--resume\", \"{session}\"]\n",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let session = config.session().unwrap();
+        assert_eq!(session.start_args("u1"), ["--id=u1"]);
+        assert_eq!(session.resume_args("u1"), ["--resume", "u1"]);
+
+        let off: Config =
+            toml::from_str("command = [\"claude\"]\n[session]\nstart = []\nresume = []\n").unwrap();
+        off.validate().unwrap();
+        assert_eq!(off.session(), None);
+
+        let empty: Config = toml::from_str(
+            "command = [\"agent\"]\n[session]\nstart = [\"{session}\"]\nresume = [\"{session}\"]\nmissing = \"\"\n",
+        )
+        .unwrap();
+        assert!(empty.validate().is_err());
+
+        let unnamed: Config = toml::from_str(
+            "command = [\"agent\"]\n[session]\nstart = []\nresume = [\"--continue\"]\n",
+        )
+        .unwrap();
+        assert!(unnamed.validate().is_err());
     }
 
     #[test]

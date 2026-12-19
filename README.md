@@ -285,12 +285,35 @@ hc-bot list
 hc-bot show triage
 hc-bot send triage '{"id":"msg_01J…"}'       # or - to read stdin
 hc-bot start triage; hc-bot stop triage; hc-bot rm triage
+hc-bot reset triage                          # stop it and start it again in a new session
 ```
 
 Without `--soul` or `--from-template`, `new` writes a starting `SOUL.md` to edit. The terminal carries the label
 `hc-bot=<name>`, which is how `send` finds it. When no terminal has it, `send` starts the bot with `hc run`, passing
 `SOUL.md` and the message as its first prompt, and warns if the new bot stops at a prompt of its own, such as whether
 to trust its folder. Otherwise it types the message with `hc send`.
+
+A bot that starts again, after `stop`, a crash or its tab closing, resumes its session with only the new message, so
+it keeps what it learned. hc-bot names each new session with a UUID it keeps beside the bot's folder, in
+`<name>.session`, and passes it to Claude Code as `--session-id`, then `--resume`. For another agent, say how in
+`bot.toml`, with `{session}` for the id; an empty `resume` starts each run afresh:
+
+```toml
+[session]
+start = ["--session-id", "{session}"]
+resume = ["--resume", "{session}"]
+missing = "No conversation found with session ID: {session}"   # optional: what it prints when the session is gone
+```
+
+The flags go before the command's own `--`, if it has one. A `claude` command that already picks a session, such as
+`claude -c`, keeps doing so; remove the flag to let hc-bot manage it (`reset` refuses such a bot). `claude -p` takes
+each message as its prompt, so it starts afresh each time. A resumed bot gets the message typed once it is up, so an
+agent that `[session]` resumes must be interactive. One that ends while resuming hasn't seen the message: if it
+exited with an error and printed `missing` (with the id for `{session}`), it starts in a new session with the message;
+any other end, or a shell left in its place, keeps the session and fails the delivery.
+
+`hc-bot reset` stops the bot and starts it in a new session; edits to `SOUL.md` reach a bot only that way, since a
+resumed session already has it.
 
 Bots show up in Herdr as tabs of one space, through the labels `herdr.space=hc-bots` and `herdr.tab=…` on their
 terminals, without taking the focus. `hc-bot start` brings an already running bot into that space. Closing a bot's tab
