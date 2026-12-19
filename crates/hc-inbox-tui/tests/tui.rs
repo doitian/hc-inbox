@@ -138,6 +138,7 @@ async fn jobs_report_saves_and_conflicts() {
     let updates = shared(receive);
 
     let stale = Job {
+        ticket: None,
         id: message.id.clone(),
         label: "Marked done".into(),
         request: Request::Answer(AnswerRequest {
@@ -153,6 +154,7 @@ async fn jobs_report_saves_and_conflicts() {
     assert_eq!(current.unwrap().version, message.version);
 
     let reply = |if_version| Job {
+        ticket: None,
         id: message.id.clone(),
         label: "Replied".into(),
         request: Request::Reply {

@@ -91,6 +91,7 @@ mod tests {
 
     fn send(to: &[&str]) -> Job {
         Job {
+            ticket: None,
             id: String::new(),
             label: "Sent".into(),
             request: Request::Send {
@@ -148,6 +149,7 @@ mod tests {
     #[test]
     fn a_change_goes_to_its_message_machine() {
         let forward = |to: &str| Job {
+            ticket: None,
             id: "msg_1".into(),
             label: "Forwarded".into(),
             request: Request::Patch(PatchRequest {

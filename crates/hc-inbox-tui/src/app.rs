@@ -40,46 +40,191 @@ pub struct Notice {
     pub error: bool,
 }
 
-/// Picking among a question's choices. The entry after the last choice is free text.
+/// Answering a message's questions: left and right move between them, and each answer is sent
+/// as it is picked, after which the form moves on to the next question without an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Choose {
+pub struct Answering {
     pub id: String,
-    /// The message's version when the prompt opened: the answer is sent against it, so a
-    /// change made meanwhile is a conflict rather than overwritten.
+    /// The message's version when the form opened or last saved an answer: the next answer is
+    /// sent against it, so a change made meanwhile is a conflict rather than overwritten.
     pub version: u64,
-    pub question: Question,
-    pub cursor: usize,
-    pub picked: Vec<bool>,
+    pub questions: Vec<Question>,
+    /// Whether each question has an answer at [`Answering::version`].
+    pub answered: Vec<bool>,
+    pub entries: Vec<Entry>,
+    pub current: usize,
+    pub focus: Focus,
+    /// The [`Job::ticket`] of the answer sent and not yet saved or refused; keys wait for it.
+    pub sending: Option<u64>,
 }
 
-impl Choose {
+/// What is picked and typed for one question. The entry after the last choice is free text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Entry {
+    pub cursor: usize,
+    pub picked: Vec<bool>,
+    pub note: String,
+    pub other: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Choices,
+    Note,
+    /// The free text: the whole answer to a question without choices, or the "other" of one with.
+    Other,
+}
+
+impl Answering {
+    fn open(message: &Message) -> Self {
+        let questions = message.questions.clone();
+        let answer_to = |question: &Question| {
+            message
+                .answers
+                .iter()
+                .find(|answer| answer.question == question.id)
+        };
+        let answered = questions.iter().map(|q| answer_to(q).is_some()).collect();
+        let entries = questions
+            .iter()
+            .map(|question| Entry::new(question, answer_to(question)))
+            .collect();
+        let mut answering = Self {
+            id: message.id.clone(),
+            version: message.version,
+            questions,
+            answered,
+            entries,
+            current: 0,
+            focus: Focus::Choices,
+            sending: None,
+        };
+        answering.go_to(answering.next_unanswered().unwrap_or(0));
+        answering
+    }
+
+    pub fn question(&self) -> &Question {
+        &self.questions[self.current]
+    }
+
+    pub fn entry(&self) -> &Entry {
+        &self.entries[self.current]
+    }
+
     pub fn other_index(&self) -> usize {
-        self.question.choices.len()
+        self.question().choices.len()
+    }
+
+    fn go_to(&mut self, index: usize) {
+        self.current = index.min(self.questions.len() - 1);
+        self.focus = if self.question().choices.is_empty() {
+            Focus::Other
+        } else {
+            Focus::Choices
+        };
+    }
+
+    /// Moves to the question `delta` away; at either end it stays where it is, focus included.
+    fn step(&mut self, delta: isize) {
+        let index = self
+            .current
+            .saturating_add_signed(delta)
+            .min(self.questions.len() - 1);
+        if index != self.current {
+            self.go_to(index);
+        }
+    }
+
+    /// The first question without an answer from the current one on, wrapping around.
+    fn next_unanswered(&self) -> Option<usize> {
+        let len = self.questions.len();
+        (0..len)
+            .map(|offset| (self.current + offset) % len)
+            .find(|&index| !self.answered[index])
+    }
+
+    /// The answer the current entry makes, or `None` while it needs free text first.
+    fn answer(&self) -> Option<Answer> {
+        let question = self.question();
+        let entry = self.entry();
+        let text = |text: &str| (!text.trim().is_empty()).then(|| text.to_string());
+        let picked: Vec<String> = question
+            .choices
+            .iter()
+            .zip(&entry.picked)
+            .filter(|(_, picked)| **picked)
+            .map(|(choice, _)| choice.clone())
+            .collect();
+        let on_other = entry.cursor == self.other_index();
+        let (selected, other) = if question.multi {
+            let other = text(&entry.other);
+            if on_other && other.is_none() {
+                return None;
+            }
+            if picked.is_empty() && !on_other {
+                (vec![question.choices[entry.cursor].clone()], other)
+            } else {
+                (picked, other)
+            }
+        } else if on_other {
+            (Vec::new(), Some(text(&entry.other)?))
+        } else {
+            (vec![question.choices[entry.cursor].clone()], None)
+        };
+        Some(Answer {
+            question: question.id.clone(),
+            selected,
+            other,
+            note: text(&entry.note),
+        })
+    }
+
+    /// Takes in the message as the server saved the answer sent; `false` once none is left open.
+    fn saved(&mut self, message: &Message) -> bool {
+        self.sending = None;
+        self.version = message.version;
+        for (answered, question) in self.answered.iter_mut().zip(&self.questions) {
+            *answered = message.answers.iter().any(|a| a.question == question.id);
+        }
+        if message.status == Status::Done {
+            return false;
+        }
+        match self.next_unanswered() {
+            Some(index) => {
+                self.go_to(index);
+                true
+            }
+            None => false,
+        }
     }
 }
 
-/// An answer being put together.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Draft {
-    pub id: String,
-    /// As [`Choose::version`].
-    pub version: u64,
-    pub question: Question,
-    pub selected: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Typing {
-    /// Free text: the whole answer to a question without choices, or the "other" of one with.
-    Other(Draft),
-    /// The optional note on the choices picked.
-    Note(Draft),
+impl Entry {
+    fn new(question: &Question, answer: Option<&Answer>) -> Self {
+        let position = |choice: &String| question.choices.iter().position(|c| c == choice);
+        let picked = question
+            .choices
+            .iter()
+            .map(|choice| answer.is_some_and(|a| a.selected.contains(choice)))
+            .collect();
+        let cursor = match answer {
+            Some(answer) if answer.other.is_some() => Some(question.choices.len()),
+            Some(answer) => answer.selected.first().and_then(position),
+            None => question.recommended.as_ref().and_then(position),
+        };
+        Self {
+            cursor: cursor.unwrap_or(0),
+            picked,
+            note: answer.and_then(|a| a.note.clone()).unwrap_or_default(),
+            other: answer.and_then(|a| a.other.clone()).unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forward {
     pub id: String,
-    /// As [`Choose::version`].
+    /// The message's version when the list opened: the forward is sent against it.
     pub version: u64,
     pub query: String,
     /// `None` until hc has listed them.
@@ -300,8 +445,7 @@ fn chat_request(text: &str) -> PublishRequest {
 pub enum Mode {
     Normal,
     Help,
-    Choose(Choose),
-    Text { typing: Typing, text: String },
+    Answer(Answering),
     Forward(Forward),
     Chat(Chat),
 }
@@ -563,8 +707,13 @@ impl App {
                     update: Box::new(update),
                 });
             }
-            Update::Saved { label, message } => {
+            Update::Saved {
+                label,
+                message,
+                ticket,
+            } => {
                 self.pin_selection();
+                self.answer_saved(&message, ticket);
                 self.upsert(*message);
                 self.say(label);
             }
@@ -572,8 +721,14 @@ impl App {
                 label,
                 error,
                 current,
+                ticket,
             } => {
                 self.pin_selection();
+                if ticket.is_some()
+                    && matches!(&self.mode, Mode::Answer(form) if form.sending == ticket)
+                {
+                    self.mode = Mode::Normal;
+                }
                 let changed = current.is_some();
                 if let Some(current) = current {
                     self.upsert(*current);
@@ -733,6 +888,7 @@ impl App {
             Outcome::Nothing => return None,
         };
         Some(Effect::Job(Job {
+            ticket: None,
             id: id.to_string(),
             label,
             request,
@@ -752,8 +908,7 @@ impl App {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.normal_key(key),
             Mode::Help => None,
-            Mode::Choose(choose) => self.choose_key(choose, key),
-            Mode::Text { typing, text } => self.text_key(typing, text, key),
+            Mode::Answer(answering) => self.answer_key(answering, key),
             Mode::Forward(forward) => self.forward_key(forward, key),
             Mode::Chat(chat) => self.chat_key(chat, key),
         }
@@ -810,6 +965,7 @@ impl App {
             KeyCode::Char('d') => {
                 let message = self.open_selected("mark done")?;
                 return Some(Effect::Job(Job {
+                    ticket: None,
                     id: message.id.clone(),
                     label: "Marked done".into(),
                     request: Request::Answer(AnswerRequest {
@@ -822,6 +978,7 @@ impl App {
             KeyCode::Char('x') => {
                 let message = self.open_selected("dismiss")?;
                 return Some(Effect::Job(Job {
+                    ticket: None,
                     id: message.id.clone(),
                     label: "Dismissed".into(),
                     request: Request::Patch(PatchRequest {
@@ -850,167 +1007,126 @@ impl App {
 
     fn start_answer(&mut self) -> Option<Effect> {
         let message = self.selected()?.clone();
-        let Some(question) = current_question(&message) else {
-            if message.questions.is_empty() {
-                self.warn("No question to answer: d marks it done, r reviews it");
-            } else {
-                self.warn("Every question is answered: d marks it done");
-            }
-            return None;
-        };
-        let draft = Draft {
-            id: message.id.clone(),
-            version: message.version,
-            question: question.clone(),
-            selected: Vec::new(),
-        };
-        if question.choices.is_empty() {
-            self.mode = Mode::Text {
-                typing: Typing::Other(draft),
-                text: String::new(),
-            };
+        if message.questions.is_empty() {
+            self.warn("No question to answer: d marks it done, r reviews it");
             return None;
         }
-        let cursor = question
-            .recommended
-            .as_ref()
-            .and_then(|recommended| question.choices.iter().position(|c| c == recommended))
-            .unwrap_or(0);
-        self.mode = Mode::Choose(Choose {
-            id: message.id.clone(),
-            version: message.version,
-            picked: vec![false; question.choices.len()],
-            question: question.clone(),
-            cursor,
-        });
+        if message.status == Status::Done {
+            self.warn("Cannot answer: the message is already done");
+            return None;
+        }
+        self.mode = Mode::Answer(Answering::open(&message));
         None
     }
 
-    fn choose_key(&mut self, mut choose: Choose, key: KeyEvent) -> Option<Effect> {
-        if let Some(delta) = movement(key, true) {
-            choose.cursor = choose
-                .cursor
-                .saturating_add_signed(delta)
-                .min(choose.other_index());
-            self.mode = Mode::Choose(choose);
+    fn answer_key(&mut self, mut form: Answering, key: KeyEvent) -> Option<Effect> {
+        if form.sending.is_some() {
+            if key.code != KeyCode::Esc {
+                self.mode = Mode::Answer(form);
+            }
             return None;
         }
-        let on_other = choose.cursor == choose.other_index();
-        let picked: Vec<String> = choose
-            .question
-            .choices
-            .iter()
-            .zip(&choose.picked)
-            .filter(|(_, picked)| **picked)
-            .map(|(choice, _)| choice.clone())
-            .collect();
-        match key.code {
-            KeyCode::Esc => {}
-            KeyCode::Char(' ') if choose.question.multi && !on_other => {
-                choose.picked[choose.cursor] = !choose.picked[choose.cursor];
-                self.mode = Mode::Choose(choose);
-            }
-            KeyCode::Enter | KeyCode::Char(' ') if on_other => {
-                self.mode = Mode::Text {
-                    typing: Typing::Other(Draft {
-                        id: choose.id,
-                        version: choose.version,
-                        question: choose.question,
-                        selected: picked,
-                    }),
-                    text: String::new(),
-                };
-            }
-            KeyCode::Enter => {
-                let selected = if choose.question.multi && !picked.is_empty() {
-                    picked
-                } else {
-                    vec![choose.question.choices[choose.cursor].clone()]
-                };
-                self.mode = Mode::Text {
-                    typing: Typing::Note(Draft {
-                        id: choose.id,
-                        version: choose.version,
-                        question: choose.question,
-                        selected,
-                    }),
-                    text: String::new(),
-                };
-            }
-            _ => self.mode = Mode::Choose(choose),
-        }
-        None
-    }
-
-    fn text_key(&mut self, typing: Typing, mut text: String, key: KeyEvent) -> Option<Effect> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let has_choices = !form.question().choices.is_empty();
+        let focus = form.focus;
         match key.code {
-            KeyCode::Esc => return None,
-            KeyCode::Enter => {
-                let (draft, other, note) = match typing {
-                    Typing::Other(draft) => {
-                        if text.trim().is_empty() {
-                            self.mode = Mode::Text {
-                                typing: Typing::Other(draft),
-                                text,
-                            };
-                            return None;
-                        }
-                        (draft, Some(text), None)
-                    }
-                    Typing::Note(draft) => {
-                        let note = (!text.trim().is_empty()).then_some(text);
-                        (draft, None, note)
-                    }
+            KeyCode::Left => form.step(-1),
+            KeyCode::Right => form.step(1),
+            KeyCode::Esc if focus == Focus::Choices || !has_choices => return None,
+            KeyCode::Esc => form.focus = Focus::Choices,
+            KeyCode::Tab if has_choices => {
+                form.focus = match focus {
+                    Focus::Note => Focus::Choices,
+                    Focus::Choices | Focus::Other => Focus::Note,
                 };
-                return self.submit_answer(draft, other, note);
             }
-            KeyCode::Backspace => {
-                text.pop();
+            KeyCode::Enter => return self.submit_answer(form),
+            _ if focus == Focus::Choices => {
+                let other = form.other_index();
+                let multi = form.question().multi;
+                let entry = &mut form.entries[form.current];
+                if let Some(delta) = movement(key, true) {
+                    entry.cursor = entry.cursor.saturating_add_signed(delta).min(other);
+                } else if key.code == KeyCode::Char(' ') {
+                    if entry.cursor == other {
+                        form.focus = Focus::Other;
+                    } else if multi {
+                        entry.picked[entry.cursor] = !entry.picked[entry.cursor];
+                    }
+                }
             }
-            KeyCode::Char('u') if control => text.clear(),
-            KeyCode::Char('w') if control => delete_word(&mut text),
-            KeyCode::Char(c) if !control => text.push(c),
-            _ => {}
+            _ => {
+                let other = form.other_index();
+                let entry = &mut form.entries[form.current];
+                if let Some(delta) = movement(key, false).filter(|_| has_choices) {
+                    entry.cursor = entry.cursor.saturating_add_signed(delta).min(other);
+                    if focus == Focus::Other {
+                        form.focus = Focus::Choices;
+                    }
+                } else {
+                    let text = match focus {
+                        Focus::Note => &mut entry.note,
+                        _ => &mut entry.other,
+                    };
+                    match key.code {
+                        KeyCode::Backspace => {
+                            text.pop();
+                        }
+                        KeyCode::Char('u') if control => text.clear(),
+                        KeyCode::Char('w') if control => delete_word(text),
+                        KeyCode::Char(c) if !control => text.push(c),
+                        _ => {}
+                    }
+                }
+            }
         }
-        self.mode = Mode::Text { typing, text };
+        self.mode = Mode::Answer(form);
         None
     }
 
-    fn submit_answer(
-        &mut self,
-        draft: Draft,
-        other: Option<String>,
-        note: Option<String>,
-    ) -> Option<Effect> {
-        let Some(message) = self.message(&draft.id) else {
-            self.warn("The message is no longer listed");
+    /// Sends the current question's answer, finishing the message when it is the last one open.
+    /// "Other…" without its text yet goes to the text instead.
+    fn submit_answer(&mut self, mut form: Answering) -> Option<Effect> {
+        let Some(answer) = form.answer() else {
+            form.focus = Focus::Other;
+            self.mode = Mode::Answer(form);
             return None;
         };
-        let done = message.questions.iter().all(|question| {
-            question.id == draft.question.id
-                || message.answers.iter().any(|a| a.question == question.id)
-        });
-        let answer = Answer {
-            question: draft.question.id.clone(),
-            selected: draft.selected,
-            other,
-            note,
-        };
+        let done = form
+            .answered
+            .iter()
+            .enumerate()
+            .all(|(index, answered)| *answered || index == form.current);
         let label = if done {
             "Answered; marked done"
         } else {
             "Answered"
         };
-        Some(Effect::Job(Job {
-            id: draft.id,
+        let ticket = self.next_token;
+        self.next_token += 1;
+        let job = Job {
+            id: form.id.clone(),
             label: label.into(),
             request: Request::Answer(AnswerRequest {
-                if_version: Some(draft.version),
+                if_version: Some(form.version),
                 answers: vec![answer],
                 done,
             }),
-        }))
+            ticket: Some(ticket),
+        };
+        form.sending = Some(ticket);
+        self.mode = Mode::Answer(form);
+        Some(Effect::Job(job))
+    }
+
+    /// Moves the answer form on once the server has saved the answer it sent.
+    fn answer_saved(&mut self, message: &Message, ticket: Option<u64>) {
+        let Mode::Answer(form) = &mut self.mode else {
+            return;
+        };
+        if ticket.is_some() && form.sending == ticket && !form.saved(message) {
+            self.mode = Mode::Normal;
+        }
     }
 
     fn forward_key(&mut self, mut forward: Forward, key: KeyEvent) -> Option<Effect> {
@@ -1029,6 +1145,7 @@ impl App {
                     return None;
                 };
                 return Some(Effect::Job(Job {
+                    ticket: None,
                     id: forward.id.clone(),
                     label: format!("Forwarded to {target}"),
                     request: Request::Patch(PatchRequest {
@@ -1178,6 +1295,7 @@ impl App {
         self.say(format!("Sending to {}…", mentions(&outgoing.recipients)));
         self.sending.insert(token, outgoing);
         Effect::Job(Job {
+            ticket: None,
             id: String::new(),
             label: String::new(),
             request,

@@ -120,31 +120,14 @@ fn carry_out(
     match effect {
         Effect::Quit => return false,
         Effect::Job(job) => {
-            let token = match &job.request {
-                worker::Request::Send { token, .. } => Some(*token),
-                _ => None,
-            };
-            let label = job.label.clone();
+            let unrouted = job.clone();
             let routed = route::route(job, app.machines(), app.home(), |id| {
                 app.machine_of(id).to_string()
             });
             let (machine, job) = match routed {
                 Ok(routed) => routed,
                 Err(error) => {
-                    app.update(match token {
-                        Some(token) => Update::Sent {
-                            token,
-                            result: Err(worker::SendFailed {
-                                error,
-                                published: None,
-                            }),
-                        },
-                        None => Update::Rejected {
-                            label,
-                            error,
-                            current: None,
-                        },
-                    });
+                    app.update(unrouted.unsent(error));
                     return true;
                 }
             };
@@ -155,15 +138,7 @@ fn carry_out(
             if let Err(mpsc::SendError(job)) = sent {
                 let error = "the request thread stopped";
                 app.connection = app::Connection::Lost(error.into());
-                if let worker::Request::Send { token, .. } = job.request {
-                    app.update(Update::Sent {
-                        token,
-                        result: Err(worker::SendFailed {
-                            error: error.into(),
-                            published: None,
-                        }),
-                    });
-                }
+                app.update(job.unsent(error.into()));
             }
         }
         Effect::Review {

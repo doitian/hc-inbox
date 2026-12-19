@@ -475,7 +475,7 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
         assert_eq!(app.selected().unwrap().title, "Deploy failed on main");
         assert!(app.handle_key(key(KeyCode::Enter)).is_none());
         assert!(app.handle_key(key(KeyCode::Up)).is_none());
-        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(app.handle_key(key(KeyCode::Tab)).is_none());
         typed(&mut app, "after 5pm");
         let effect = app.handle_key(key(KeyCode::Enter));
         run_job(&mut app, &endpoint, effect)

@@ -58,6 +58,29 @@ pub struct Job {
     /// What the change does, for the status line.
     pub label: String,
     pub request: Request,
+    /// Given back with the job's result, so the answer form can tell its own answer's.
+    pub ticket: Option<u64>,
+}
+
+impl Job {
+    /// What the app hears of a job that never reached a server.
+    pub fn unsent(self, error: String) -> Update {
+        match self.request {
+            Request::Send { token, .. } => Update::Sent {
+                token,
+                result: Err(SendFailed {
+                    error,
+                    published: None,
+                }),
+            },
+            _ => Update::Rejected {
+                label: self.label,
+                error,
+                current: None,
+                ticket: self.ticket,
+            },
+        }
+    }
 }
 
 /// An hc terminal that a message can be forwarded or sent to.
@@ -120,11 +143,15 @@ pub enum Update {
     Saved {
         label: String,
         message: Box<Message>,
+        /// As [`Job::ticket`].
+        ticket: Option<u64>,
     },
     Rejected {
         label: String,
         error: String,
         current: Option<Box<Message>>,
+        /// As [`Job::ticket`].
+        ticket: Option<u64>,
     },
     Review(ReviewEvent),
     Agents(Result<Vec<Agent>, String>),
@@ -161,11 +188,13 @@ pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Updat
             Ok(message) => Update::Saved {
                 label: job.label,
                 message: Box::new(message),
+                ticket: job.ticket,
             },
             Err(err) => Update::Rejected {
                 label: job.label,
                 error: err.to_string(),
                 current: err.current().cloned().map(Box::new),
+                ticket: job.ticket,
             },
         };
         if updates.send(update).is_err() {
