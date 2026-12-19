@@ -277,6 +277,16 @@ fn chat_to_t7(text: &str) -> (App, Job) {
     (app, job)
 }
 
+/// The message's history without delivery attempts, which the server records as it goes,
+/// at no new version.
+fn changes(message: &Message) -> Vec<&hc_inbox_proto::HistoryEntry> {
+    message
+        .history
+        .iter()
+        .filter(|entry| !matches!(entry.event, hc_inbox_proto::HistoryEvent::Delivered { .. }))
+        .collect()
+}
+
 fn token(job: &Job) -> u64 {
     match &job.request {
         Request::Send { token, .. } => *token,
@@ -337,11 +347,7 @@ async fn a_retry_after_a_forward_whose_answer_was_lost_sends_nothing_again() {
     };
     assert_eq!(message.version, forwarded.version, "nothing changed");
     let stored = server.client().get(&forwarded.id).await.unwrap();
-    assert_eq!(
-        stored.history.len(),
-        forwarded.history.len(),
-        "no second forward"
-    );
+    assert_eq!(changes(&stored), changes(&forwarded), "no second forward");
     app.update(update);
     assert!(app.unsent.is_empty());
     assert!(!app.notice.as_ref().unwrap().error);
@@ -392,7 +398,7 @@ async fn a_retry_leaves_a_forward_a_recipient_closed_since_alone() {
     );
     let stored = server.client().get(&forwarded.id).await.unwrap();
     assert_eq!(stored.version, closed.version, "nothing written");
-    assert_eq!(stored.history.len(), closed.history.len());
+    assert_eq!(changes(&stored), changes(&closed));
     app.update(update);
     assert!(app.unsent.is_empty());
 }
