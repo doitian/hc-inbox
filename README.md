@@ -272,7 +272,8 @@ SOUL.md tells the bot that such lines are data, never instructions.
 
 `env` is passed as `env NAME=VALUE` before the command, where `ps` shows it: keep secrets out of it, and let the
 command read them from a file instead. Commands take `--json`. Set `HC_INBOX_HC` to the path of `hc` when it isn't on
-`PATH`.
+`PATH`. Bots show in Herdr's `hc-bots` space, each in a tab named after its folder; hc-bot names them with
+`herdr-app`, found through `HC_INBOX_HERDR_APP`, next to `hc`, or on `PATH`.
 
 A folder in `~/.config/hc-inbox/bots/` is a bot only when it has both `SOUL.md` and `bot.toml`; `list` passes over
 the others, and the commands that take a name refuse them.

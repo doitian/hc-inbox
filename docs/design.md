@@ -325,11 +325,19 @@ labeled with a space and a tab, and makes the space or tab when it has no such i
 Herdr turns on hc's keep for a terminal it takes in, so a bot lost to a crash comes back as a shell. Someone may be
 using that shell, so `send` never ends it: it removes the `hc-bot` label and starts the bot again in a new tab, since
 the tab id is new for each start. A shell in the bots space also gets `hc-bot-stale=<name>`, which `stop` and `rm` end
-along with the bot and delivery ignores, so its tab doesn't stay out of their reach. Herdr keeps no name for a space it
-closed, so the space is called after the first bot's folder and the tabs are unnamed, as Herdr calls any space or tab
-nobody named. `start` labels a running bot that has no `herdr.space` label the same way,
-such as one started before hc-bot showed bots; `send` leaves a running bot where it is. Closing a bot's tab in Herdr
-ends the bot, and the next message starts it again.
+along with the bot and delivery ignores, so its tab doesn't stay out of their reach. `start` labels a running bot that
+has no `herdr.space` label the same way, such as one started before hc-bot showed bots; `send` leaves a running bot
+where it is. Closing a bot's tab in Herdr ends the bot, and the next message starts it again.
+
+Labels give the space and tab only ids, and Herdr calls a space nobody named after its first terminal's folder and a
+tab by its number. So each time hc-bot starts or labels a bot it runs
+`herdr-app do space.rename --id hc-bots --name hc-bots` and `herdr-app do tab.rename --id <tab> --name <folder>`, where
+`<folder>` is the base name of the bot's folder. Herdr keeps no name for a space it closed, so the space is named again
+on every start. Herdr makes the space and tab a moment after it takes in the terminal, so a rename that finds no such
+space or tab yet is tried again, up to 10 times 200 ms apart. Naming is best effort: with no `herdr-app` or no open
+window it does nothing, and any other failure is a warning, never a failed delivery. A bot started while no window is
+open shows up unnamed when one opens. `herdr-app` is `$HC_INBOX_HERDR_APP`, else the one next to `$HC_INBOX_HC` (the
+server's configured `hc`, as a service's `PATH` lacks both), else `herdr-app` on `PATH`.
 
 Each message is typed as one line, `\[hc-inbox] ` followed by the message as JSON, escaped as the Security section
 says. The prefix tells a bot that the line is inbox input, not something a person typed.

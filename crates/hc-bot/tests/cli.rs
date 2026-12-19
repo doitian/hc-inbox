@@ -48,6 +48,20 @@ case $cmd in
 esac
 "#;
 
+/// Records its arguments like the fake `hc`. It answers that the space is not there yet as many times as
+/// `herdr-notyet` has lines, and `herdr.err` or `herdr.stderr` as a failure.
+const FAKE_HERDR_APP: &str = r#"#!/bin/sh
+dir=$FAKE_HC
+n=$(ls "$dir/herdr" | wc -l | tr -d ' ')
+printf '%s\0' "$@" > "$dir/herdr/$(printf %03d "$n")"
+if [ -f "$dir/herdr-notyet" ] && [ "$n" -lt "$(wc -l < "$dir/herdr-notyet")" ]; then
+  echo '{"error":"no space \"hc-bots\""}'; exit 1
+fi
+if [ -f "$dir/herdr.err" ]; then cat "$dir/herdr.err"; exit 1; fi
+if [ -f "$dir/herdr.stderr" ]; then cat "$dir/herdr.stderr" >&2; exit 2; fi
+echo '{"ok":true}'
+"#;
+
 struct Env {
     root: TempDir,
 }
@@ -68,12 +82,14 @@ impl Env {
     fn new() -> Self {
         let root = TempDir::new().unwrap();
         let env = Env { root };
-        for dir in ["home", "config", "fake/bin", "fake/calls"] {
+        for dir in ["home", "config", "fake/bin", "fake/calls", "fake/herdr"] {
             fs::create_dir_all(env.path(dir)).unwrap();
         }
-        let hc = env.path("fake/bin/hc");
-        fs::write(&hc, FAKE_HC).unwrap();
-        fs::set_permissions(&hc, fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, script) in [("hc", FAKE_HC), ("herdr-app", FAKE_HERDR_APP)] {
+            let path = env.path("fake/bin").join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         env
     }
 
@@ -95,6 +111,7 @@ impl Env {
             .args(args)
             .env_remove("HC_TERMINAL_ID")
             .env_remove("HC_INBOX_HC")
+            .env_remove("HC_INBOX_HERDR_APP")
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.path("fake/bin").display()),
@@ -150,7 +167,15 @@ impl Env {
 
     /// Every call to `hc`, in order.
     fn calls(&self) -> Vec<Vec<String>> {
-        let mut files: Vec<_> = fs::read_dir(self.path("fake/calls"))
+        self.recorded("fake/calls")
+    }
+
+    fn herdr_calls(&self) -> Vec<Vec<String>> {
+        self.recorded("fake/herdr")
+    }
+
+    fn recorded(&self, dir: &str) -> Vec<Vec<String>> {
+        let mut files: Vec<_> = fs::read_dir(self.path(dir))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
@@ -887,4 +912,110 @@ fn the_slack_triage_example_is_a_bot() {
     ] {
         assert!(soul.contains(needed), "SOUL.md should mention {needed}");
     }
+}
+
+fn renames(tab: &str, name: &str) -> Vec<Vec<String>> {
+    vec![
+        strings(&["do", "space.rename", "--id", "hc-bots", "--name", "hc-bots"]),
+        strings(&["do", "tab.rename", "--id", tab, "--name", name]),
+    ]
+}
+
+fn run_tab(calls: &[Vec<String>]) -> String {
+    let run = calls.iter().find(|call| call[0] == "run").unwrap();
+    let tab = run
+        .iter()
+        .find(|arg| arg.starts_with("herdr.tab="))
+        .unwrap();
+    tab.trim_start_matches("herdr.tab=").to_owned()
+}
+
+#[test]
+fn a_started_bot_gets_the_bots_space_and_a_tab_named_after_its_folder() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    let output = env.run(&["send", "triage", "hi"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    let tab = run_tab(&env.calls());
+    assert_eq!(env.herdr_calls(), renames(&tab, "triage"));
+}
+
+#[test]
+fn start_names_the_tab_of_a_running_bot_it_shows() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("ls.json", &live("t5"));
+    env.ok(&["start", "triage"]);
+    let calls = env.calls();
+    let label = calls.iter().find(|call| call[0] == "label").unwrap();
+    let tab = label[3].trim_start_matches("herdr.tab=");
+    assert_eq!(env.herdr_calls(), renames(tab, "triage"));
+}
+
+#[test]
+fn naming_waits_for_herdr_to_make_the_space() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("herdr-notyet", "1\n2\n");
+    let output = env.run(&["send", "triage", "hi"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    let tab = run_tab(&env.calls());
+    let calls = env.herdr_calls();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(
+        calls[..3]
+            .iter()
+            .all(|call| *call == renames(&tab, "triage")[0])
+    );
+    assert_eq!(calls[3], renames(&tab, "triage")[1]);
+}
+
+#[test]
+fn a_bot_starts_quietly_without_a_herdr_window_or_herdr_app() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture(
+        "herdr.stderr",
+        "herdr-app: no Herdr window at /x/herdr-app.sock: No such file or directory (os error 2)\n",
+    );
+    let output = env.run(&["send", "triage", "hi"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(env.herdr_calls().len(), 1);
+
+    let output = env
+        .command(&["send", "triage", "hi"])
+        .env("HC_INBOX_HERDR_APP", env.path("nowhere/herdr-app"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+#[test]
+fn a_failed_rename_warns_and_still_delivers() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("herdr.err", r#"{"error":"names can't be that long"}"#);
+    let output = env.run(&["send", "triage", "hi"]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("warning: cannot name hc-bots"), "{stderr}");
+    assert_eq!(env.herdr_calls().len(), 1);
+}
+
+#[test]
+fn herdr_app_is_found_next_to_the_configured_hc() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    let output = env
+        .command(&["send", "triage", "hi"])
+        .env("HC_INBOX_HC", env.path("fake/bin/hc"))
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(env.herdr_calls().len(), 2);
 }

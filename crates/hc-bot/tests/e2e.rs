@@ -153,6 +153,11 @@ impl Inbox {
         let dir = tempfile::Builder::new().prefix("hce").tempdir().unwrap();
         let root = dir.path().display().to_string();
         script(&dir.path().join("hc"), &FAKE_HC.replace("DIR", &root));
+        // hc-bot finds herdr-app next to hc, so it never renames anything in the real Herdr window.
+        script(
+            &dir.path().join("herdr-app"),
+            "#!/bin/sh\necho '{\"ok\":true}'\n",
+        );
         script(
             &dir.path().join("hc-bot"),
             &HC_BOT
