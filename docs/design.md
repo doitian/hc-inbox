@@ -533,8 +533,8 @@ already had) or only records a delivery notifies no one.
 ```toml
 [[notify]]
 name = "desktop"
-command = ["/opt/homebrew/bin/terminal-notifier", "-title", "hc-inbox", "-subtitle", "{{ source }}", "-group", "{{ id }}"]
-stdin = "{{ title }}"
+command = ["/opt/homebrew/bin/terminal-notifier", "-title", "hc-inbox", "-group", "{{ id }}"]
+stdin = "{{ source }}: {{ title }}"
 
 [[notify]]
 name = "phone"
@@ -565,6 +565,10 @@ incomplete or names a status.
 Notifications are best effort, unlike deliveries: the store hands each message that becomes pending to a notifier
 task after the change commits, each matching method is tried once with a 30-second limit, and a failure is logged.
 They aren't queued in the database, so one not yet sent when the server stops is not sent after it starts again.
+The work is bounded so a slow method can't use up the server's memory, files or processes: the hand-off never waits,
+and while 64 messages already wait to be notified of, a message that becomes pending is skipped with a warning; at
+most 8 notifications run at once. A command's stdin is written while its output is read, and a command that closes
+its stdin without reading it is judged by its exit status alone.
 The service's `PATH` is minimal and it copies no secrets from the environment, so a service config names a command
 by its absolute path and reads Pushover's secrets from files; `service install` refuses relative `command`,
 `token_file` and `user_file` paths as it does the others.
@@ -658,8 +662,10 @@ its scripts builds and packages the binaries without releasing them.
 - Secrets come from the environment or files named in the config, never from the config itself. That includes
   Pushover's application token and user key.
 - A notification command runs without a shell and gets each templated argument as one argument, so a title can't
-  add arguments or commands. A program that reads options from its arguments may still take a title starting with
-  `-` for one; pass untrusted text on stdin (terminal-notifier reads its message there) or after `--`.
+  add arguments or commands. A program that reads options from its arguments may still take a value starting with
+  `-` for one, and terminal-notifier looks for some options anywhere in its arguments. Publishers choose a message's
+  title, source, labels and body, so the examples pass them on stdin (terminal-notifier reads its message there)
+  and keep only the server's own `id` in the arguments.
 
 ## Steps
 

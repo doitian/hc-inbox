@@ -157,9 +157,8 @@ running a command, or through [Pushover](https://pushover.net):
 ```toml
 [[notify]]
 name = "desktop"
-command = ["/opt/homebrew/bin/terminal-notifier", "-title", "hc-inbox", "-subtitle", "{{ source }}",
-           "-group", "{{ id }}"]
-stdin = "{{ title }}"             # terminal-notifier reads the text from stdin; default: the message as JSON
+command = ["/opt/homebrew/bin/terminal-notifier", "-title", "hc-inbox", "-group", "{{ id }}"]
+stdin = "{{ source }}: {{ title }}"   # terminal-notifier reads the text from stdin; default: the message as JSON
 
 [[notify]]
 name = "phone"
@@ -172,8 +171,10 @@ A command runs without a shell, and each of its arguments, and `stdin`, is a min
 application token comes from `token_file`, else the variable named by `token_env` (default
 `HC_INBOX_PUSHOVER_TOKEN`), and the user key from `user_file`, else `user_env` (default `HC_INBOX_PUSHOVER_USER`).
 Its `message` is the message's title unless a `message` template says otherwise, `title` is a template too, and
-`sound`, `device` and `priority` (-2 to 1) are passed on. Notifications are best effort: each is tried once and a
-failure is logged. Under the [service](#service), give a command's absolute path, since the service's `PATH` is
+`sound`, `device` and `priority` (-2 to 1) are passed on. Notifications are best effort: each is tried once, at most 8 at a time, and a
+failure is logged. Publishers choose a message's title, source and labels, so keep them out of a program's options
+and pass them on stdin, as above: terminal-notifier looks for some options anywhere in its arguments. Under the
+[service](#service), give a command's absolute path, since the service's `PATH` is
 minimal, and use the `*_file` keys, since it doesn't copy secrets from the environment. See
 [Notifications](docs/design.md#notifications).
 
