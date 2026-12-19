@@ -405,8 +405,10 @@ subscriber, so it waits on nobody in the inbox and no forward rule takes it, the
 user forwarded to it, so it takes a chat message as its own. The text clears and the recipients stay for the next
 message. A send that fails is kept, with the id of the message when the publish went through, and the box shows it as
 unsent: `ctrl-r` sends the oldest again, leaving the draft alone, and `ctrl-x` drops it. Once published, a try reads the
-message and forwards it, at the version it read, only to the recipients it hasn't been forwarded to; a message already
-forwarded to all of them, by a try whose answer was lost, counts as sent and nothing is delivered again. `backspace` in an empty box drops the last recipient. `esc` closes the box; it opens again with the same recipients.
+message back and looks in its history for a forward (an update that set `forwarded`). With none, it forwards it at the
+version it read. One that reached every recipient, from a try whose answer was lost, counts as sent, whatever happened
+to the message since (a recipient may have closed it), so nothing is delivered twice or undone. One that reached others
+only, such as a forward from the list, is refused, and the message stays unsent for `ctrl-x`. `backspace` in an empty box drops the last recipient. `esc` closes the box; it opens again with the same recipients.
 Long text wraps by display width, and when the box is full it shows the end of the text, where the cursor is, above
 rows kept for the list. A reply from a recipient goes, as any reply does, to the other recipients and is kept in the
 message's history.

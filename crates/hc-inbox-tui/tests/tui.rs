@@ -348,6 +348,101 @@ async fn a_retry_after_a_forward_whose_answer_was_lost_sends_nothing_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retry_leaves_a_forward_a_recipient_closed_since_alone() {
+    let server = TestServer::start().await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let (mut app, job) = chat_to_t7("ship it");
+    let Update::Sent {
+        result: Ok(forwarded),
+        ..
+    } = run(&jobs, &updates, job.clone()).await
+    else {
+        panic!("the send goes through");
+    };
+    let closed = server
+        .client()
+        .patch(
+            &forwarded.id,
+            &hc_inbox_proto::PatchRequest {
+                if_version: forwarded.version,
+                ops: vec![hc_inbox_proto::Op::SetResolution(Resolution::Dismissed)],
+            },
+        )
+        .await
+        .unwrap();
+
+    let retry = fail_and_retry(&mut app, &job, &forwarded.id);
+    let update = run(&jobs, &updates, retry).await;
+    let Update::Sent {
+        result: Ok(message),
+        ..
+    } = &update
+    else {
+        panic!("the retry finds the forward in the history: {update:?}");
+    };
+    assert_eq!(
+        message.resolution,
+        Some(Resolution::Dismissed),
+        "left as closed"
+    );
+    let stored = server.client().get(&forwarded.id).await.unwrap();
+    assert_eq!(stored.version, closed.version, "nothing written");
+    assert_eq!(stored.history.len(), closed.history.len());
+    app.update(update);
+    assert!(app.unsent.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_refuses_a_message_forwarded_elsewhere() {
+    let server = TestServer::start().await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let (mut app, job) = chat_to_t7("ship it");
+    let Request::Send { message, .. } = &job.request else {
+        unreachable!();
+    };
+    let published = server.publish((**message).clone()).await;
+    let elsewhere = server
+        .client()
+        .patch(
+            &published.id,
+            &hc_inbox_proto::PatchRequest {
+                if_version: published.version,
+                ops: vec![
+                    hc_inbox_proto::Op::AddSubscriber(Address::new(AddressKind::Hc, "t8")),
+                    hc_inbox_proto::Op::SetResolution(Resolution::Forwarded),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+    let retry = fail_and_retry(&mut app, &job, &published.id);
+    let update = run(&jobs, &updates, retry).await;
+    let Update::Sent {
+        result: Err(failed),
+        ..
+    } = &update
+    else {
+        panic!("a forward to others is not forwarded over: {update:?}");
+    };
+    assert!(failed.error.contains("hc:t7"), "{}", failed.error);
+    let stored = server.client().get(&published.id).await.unwrap();
+    assert_eq!(stored.version, elsewhere.version, "nothing written");
+    app.update(update);
+    assert_eq!(app.unsent.len(), 1, "kept for ctrl-x");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_retry_after_a_publish_forwards_what_was_published() {
     let server = TestServer::start().await;
     let (jobs, queued) = mpsc::channel();

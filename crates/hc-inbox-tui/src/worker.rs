@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, Endpoint, Event, ListQuery, Message, Op, PatchRequest,
-    PublishRequest, ReplyRequest, Resolution, Status,
+    Address, AddressKind, AnswerRequest, Endpoint, Event, HistoryEvent, ListQuery, Message, Op,
+    PatchRequest, PublishRequest, ReplyRequest, Resolution, Status,
 };
 use serde::Deserialize;
 
@@ -204,7 +204,10 @@ fn send(
         None => client.publish(message).map_err(failed(None))?,
     };
     let id = current.id.clone();
-    forward(client, current, to).map_err(failed(Some(id)))
+    forward(client, current, to).map_err(|error| SendFailed {
+        error,
+        published: Some(id),
+    })
 }
 
 fn failed(published: Option<String>) -> impl FnOnce(hc_inbox_proto::client::Error) -> SendFailed {
@@ -214,32 +217,59 @@ fn failed(published: Option<String>) -> impl FnOnce(hc_inbox_proto::client::Erro
     }
 }
 
-/// Forwards `current` to those of `to` it hasn't been forwarded to yet, against the version
-/// read, so a try after one whose forward went through but whose answer was lost sends
-/// nothing again.
-fn forward(
-    client: &Client,
-    current: Message,
-    to: &[Address],
-) -> hc_inbox_proto::client::Result<Message> {
-    let forwarded = current.resolution == Some(Resolution::Forwarded);
-    let missing: Vec<Op> = to
+/// Forwards `current` to `to` at the version read, unless its history shows a forward already:
+/// a try whose answer was lost. That counts as sent, whatever happened to the message since,
+/// such as a recipient closing it, so nothing is delivered twice or undone. A forward that
+/// reached only some of `to` is refused rather than sent again over it.
+fn forward(client: &Client, current: Message, to: &[Address]) -> Result<Message, String> {
+    let reached = forwarded_to(&current);
+    let missing: Vec<&Address> = to
         .iter()
-        .filter(|address| !(forwarded && current.has_subscriber(address)))
-        .cloned()
-        .map(Op::AddSubscriber)
+        .filter(|address| !reached.iter().any(|r| r.same_target(address)))
         .collect();
-    if forwarded && missing.is_empty() {
-        return Ok(current);
+    if !reached.is_empty() {
+        if missing.is_empty() {
+            return Ok(current);
+        }
+        let missing: Vec<String> = missing.iter().map(ToString::to_string).collect();
+        return Err(format!(
+            "it was forwarded already, but not to {}; not forwarding it again",
+            missing.join(", ")
+        ));
     }
     let request = PatchRequest {
         if_version: current.version,
-        ops: missing
-            .into_iter()
+        ops: to
+            .iter()
+            .cloned()
+            .map(Op::AddSubscriber)
             .chain([Op::SetResolution(Resolution::Forwarded)])
             .collect(),
     };
-    client.patch(&current.id, &request)
+    client
+        .patch(&current.id, &request)
+        .map_err(|err| err.to_string())
+}
+
+/// Everyone a forward in the message's history added.
+fn forwarded_to(message: &Message) -> Vec<&Address> {
+    message
+        .history
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            HistoryEvent::Updated { ops }
+                if ops.contains(&Op::SetResolution(Resolution::Forwarded)) =>
+            {
+                Some(ops)
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|op| match op {
+            Op::AddSubscriber(address) => Some(address),
+            _ => None,
+        })
+        .collect()
 }
 
 fn conflict(current: Message) -> hc_inbox_proto::client::Error {
