@@ -98,6 +98,7 @@ impl From<StoreError> for ApiError {
         let status = match &err {
             StoreError::NotFound(_) => StatusCode::NOT_FOUND,
             StoreError::Conflict { .. } => StatusCode::CONFLICT,
+            StoreError::Purged { .. } => StatusCode::GONE,
             StoreError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             StoreError::Db(_) | StoreError::Data(_) => {
                 tracing::error!("{err}");
@@ -247,8 +248,8 @@ async fn events(
             }
             let reader = store.clone();
             let after = last;
-            let batch = match tokio::task::spawn_blocking(move || reader.events_after(after, EVENT_BATCH)).await {
-                Ok(Ok(batch)) => batch,
+            let (batch, newest) = match tokio::task::spawn_blocking(move || reader.events_since(after, EVENT_BATCH)).await {
+                Ok(Ok(read)) => read,
                 Ok(Err(err)) => {
                     tracing::error!("read events: {err}");
                     break;
@@ -267,6 +268,7 @@ async fn events(
                 yield Ok(to_sse(&event));
             }
             if caught_up {
+                last = last.max(newest);
                 let target = last;
                 let next = async { committed.wait_for(|seq| *seq > target).await.is_ok() };
                 let stop = async { shutdown.wait_for(|stop| *stop).await.map(|_| ()) };

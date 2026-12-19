@@ -10,6 +10,7 @@ mod http;
 pub mod notify;
 #[cfg(windows)]
 mod pipe;
+pub mod purge;
 pub mod store;
 
 #[cfg(unix)]
@@ -67,6 +68,7 @@ pub struct Server {
     deliverer: deliver::Deliverer,
     notifiers: Vec<Arc<notify::Notifier>>,
     notify_start: Option<notify::Start>,
+    retention: purge::Retention,
 }
 
 impl Server {
@@ -133,6 +135,7 @@ impl Server {
             deliverer,
             notifiers,
             notify_start,
+            retention: config.retention(),
         })
     }
 
@@ -158,7 +161,7 @@ impl Server {
         self.deliverer.set_timing(timing);
     }
 
-    /// Serves, runs the feeds, delivers and notifies until `shutdown` completes. Then it stops accepting,
+    /// Serves, runs the feeds, delivers, notifies and purges until `shutdown` completes. Then it stops accepting,
     /// ends the event streams, the feeds and the deliveries, gives open connections the shutdown grace to finish,
     /// closes the rest, and removes the socket before releasing its lock (a named pipe goes away
     /// with its last handle).
@@ -187,6 +190,11 @@ impl Server {
                 stopped.clone(),
             ))
         });
+        let purges = tokio::spawn(purge::run(
+            self.store.clone(),
+            self.retention,
+            stopped.clone(),
+        ));
         let app = http::router(http::AppState {
             store: self.store,
             shutdown: stopped.clone(),
@@ -212,6 +220,9 @@ impl Server {
         while feeds.join_next().await.is_some() {}
         if let Err(err) = deliveries.await {
             tracing::error!("deliveries: {err}");
+        }
+        if let Err(err) = purges.await {
+            tracing::error!("purges: {err}");
         }
         if let Some(notifications) = notifications
             && let Err(err) = notifications.await

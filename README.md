@@ -191,6 +191,20 @@ and pass them on stdin, as above: terminal-notifier looks for some options anywh
 minimal, and use the `*_file` keys, since it doesn't copy secrets from the environment. See
 [Notifications](docs/design.md#notifications).
 
+### Retention
+
+Done messages, whether answered, dismissed, forwarded or marked done, are deleted once they haven't changed for
+`purge_after` (30 days by default). The server purges them every `purge_interval` (7 days by default, at most once
+a minute), counted from the last purge, which the database keeps across restarts. Messages in any other status are
+kept. A publish retried with the idempotency key of a purged message answers 410 instead of publishing it again.
+
+```toml
+purge_after = "90d"
+purge_interval = "1d"
+```
+
+See [Retention](docs/design.md#retention).
+
 ### Service
 
 `hc-inbox-server service` runs the server in the background: a launchd agent on macOS, a systemd user unit on Linux,

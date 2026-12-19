@@ -20,7 +20,7 @@ answered, and each answer goes back to whoever is waiting on it.
 | Crate / folder      | Kind                                 | Role                                                                      |
 | ------------------- | ------------------------------------ | ------------------------------------------------------------------------- |
 | `hc-inbox-proto`    | library                              | Message model, API types and a blocking/async client                      |
-| `hc-inbox-server`   | daemon                               | Owns the database. Serves the API, runs feeds, forwards, delivers replies |
+| `hc-inbox-server`   | daemon                               | Owns the database. Serves the API, runs feeds, forwards, delivers replies, purges old done messages |
 | `hc-inbox-cli`      | binary                               | Scriptable API wrapper for people and agents; `--skill`                   |
 | `hc-inbox-tui`      | binary                               | Works through pending messages                                            |
 | `hc-bot`            | binary                               | Creates bots and sends them messages, starting them in hc                 |
@@ -38,7 +38,8 @@ to them, which the TUI needs anyway.
 
 Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `events` (seq → event), `idempotency`
 (publish key → message id), `feeds` (feed name → checkpoint), `feed_items` ((feed name, item id) → message id, for
-replay protection), `deliveries` (sequence number → a message or reply waiting to reach one address, for retries), `meta` (schema version). A change writes the
+replay protection), `deliveries` (sequence number → a message or reply waiting to reach one address, for retries), `meta` (schema
+version, the last event's sequence number once a [purge](#retention) removed events, and when the last purge ran). A change writes the
 message, its `by_status` entry and its event in one transaction; a feed item also writes its item id and the feed's
 checkpoint in that transaction. The server refuses to open a database with a schema version other than its own; until
 the first release an older one is not migrated, and the error says to move it aside.
@@ -73,12 +74,12 @@ already keeps its bots.
 | `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
 | `GET /v1/health`                 | Version and counts                                                     |
 
-Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 415 (no JSON content type) or 422
+Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 410, 415 (no JSON content type) or 422
 (invalid values). A publish body with a key it doesn't know, or a list with an unknown query parameter, is malformed
 (400) rather than having the key dropped, so an obsolete or misspelled `subscribers` can't send the message through the
 forward rules instead. A 409 also carries `current`, the message as it is now, so a client can show what changed and
 retry. A publish that creates a message answers 201; a retry with a known `idempotency_key` answers 200 with the message
-the first one created. Lists (most recently updated first, `limit` 100 by default) and events carry messages without
+the first one created, or 410 once that message has been [purged](#retention). Lists (most recently updated first, `limit` 100 by default) and events carry messages without
 their history.
 
 Each event is `{"seq": n, "change": <history entry>, "message": …}`; the SSE `id` is `seq` and the SSE `event` is the
@@ -709,7 +710,7 @@ match = { label = "urgent" }
 pushover = { token_file = "~/.config/hc-inbox/pushover-token", user_env = "PUSHOVER_USER", priority = 1 }
 ```
 
-`notify_after` and `notify_interval` are durations such as `90s`, `15m`, `1h 30m` or ISO 8601's `PT15M`, not negative;
+`notify_after` and `notify_interval` are durations such as `90s`, `15m`, `1h 30m`, `1d` or ISO 8601's `PT15M`, not negative;
 `notify_after = "0s"` tells of a message at once, still at most once per interval.
 
 | Key        | Meaning                                                                                         |
@@ -753,6 +754,41 @@ a command that closes its stdin without reading it is judged by its exit status 
 The service's `PATH` is minimal and it copies no secrets from the environment, so a service config names a command
 by its absolute path and reads Pushover's secrets from files; `service install` refuses relative `command`,
 `token_file` and `user_file` paths as it does the others.
+
+## Retention
+
+Done messages (answered, dismissed, forwarded or marked done) are purged once they are old enough:
+
+```toml
+purge_after = "30d"      # top-level keys: before the first table
+purge_interval = "7d"
+```
+
+`purge_after` (default 30 days) is how long a done message is kept after its `updated` time, the time of its last
+change, read from the `by_status` index, so a purge loads no message. `purge_interval` (default 7 days) is the least
+time between two purges. Both are durations as `notify_after` takes them, where a day is 24 hours and a week 7 days
+(`30d`, `12w`, `720h`); months and years, whose length varies, are refused. `purge_after = "0s"` purges every done
+message at each purge. Messages in any other status are kept however old they are, and a message reopened before a
+purge is kept, since a newer change moved its `updated` time.
+
+The time of the last purge is kept in `meta`, so a server that restarts more often than `purge_interval` still purges.
+The server checks at start, then sleeps until the next purge is due, but at least a minute and at most an hour before
+it reads the wall clock again, so a machine that slept past a purge's time purges within the hour of waking and a
+`purge_interval` under a minute purges once a minute. A database that has never been purged is purged when the
+server starts.
+
+A purge is one write transaction. It removes each purged message, its `by_status` entry and its events. It keeps the
+idempotency keys that name it, so a retry of its publish answers 410 rather than publishing it again; the feed item
+ids, so a feed that replays a purged item still has it dropped; and the deliveries still queued for it, which carry their own
+body and record their attempts without it. Before it removes events it records the last event's sequence number in
+`meta`, and the server counts on from it, so a sequence number is never used twice even when the last event belonged
+to a purged message; the event stream and the notifier read that number with the events, from one snapshot, and
+go on from it past the removed ones. A pending message the notifier tracks may be finished and purged before it reads
+the change that finished it. Only a purge removes events, so when the notifier finds a gap in the sequence numbers
+it reads, it forgets every tracked message that is gone; one that goes between a read and a notification is found
+gone when the listed messages are read, and forgotten too. No event
+announces a purge: a client that holds a purged message sees it gone when it next lists
+or shows it. The database file doesn't shrink; redb reuses the freed pages.
 
 ## Service
 
@@ -884,6 +920,7 @@ Each step is one PR to `main`, with tests and docs for what it adds.
 | 8 | Service install, release workflow (binaries, cargo-binstall), end-to-end test with a fake bot | 6, 7 |
 | 9 | Notifications: `[[notify]]` commands and Pushover when a message becomes pending | 8 |
 | 10 | Aggregated notifications: after `notify_after`, at most one of any method per `notify_interval`, with a count and the newest 3 | 9 |
+| 11 | Retention: purge done messages older than `purge_after`, every `purge_interval` | 1 |
 
 After step 1, steps 2, 3 and 5 can run in parallel; 4 follows 3 and 7 follows 2.
 

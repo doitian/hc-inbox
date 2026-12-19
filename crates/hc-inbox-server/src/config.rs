@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use hc_inbox_proto::endpoint;
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Span, SpanRelativeTo};
 use serde::Deserialize;
 
 pub use crate::forward::{ForwardConfig, MatchConfig};
@@ -46,6 +46,12 @@ pub struct Config {
     /// The least time between two notifications of one method. Defaults to `5m`.
     #[serde(deserialize_with = "duration")]
     pub notify_interval: Option<SignedDuration>,
+    /// How long a done message is kept after its last update, such as `30d` (the default) or `12w`.
+    #[serde(deserialize_with = "duration")]
+    pub purge_after: Option<SignedDuration>,
+    /// The least time between two purges of done messages. Defaults to `7d`.
+    #[serde(deserialize_with = "duration")]
+    pub purge_interval: Option<SignedDuration>,
     /// The hc program that delivers to `hc` addresses. Defaults to `$HC_INBOX_HC`, else `hc` on the `PATH`.
     pub hc: Option<PathBuf>,
     /// The hc-bot program that delivers to `bot` addresses. Defaults to `hc-bot` on the `PATH`.
@@ -133,6 +139,15 @@ impl Config {
         crate::notify::Timing {
             after: self.notify_after.unwrap_or(default.after),
             interval: self.notify_interval.unwrap_or(default.interval),
+        }
+    }
+
+    /// `purge_after` and `purge_interval`, with their defaults.
+    pub fn retention(&self) -> crate::purge::Retention {
+        let default = crate::purge::Retention::default();
+        crate::purge::Retention {
+            after: self.purge_after.unwrap_or(default.after),
+            interval: self.purge_interval.unwrap_or(default.interval),
         }
     }
 
@@ -313,13 +328,15 @@ impl FeedConfig {
     }
 }
 
-/// A duration such as `15m`, `90s` or `PT1H`, not negative.
+/// A duration such as `15m`, `90s`, `30d`, `1w` or `PT1H`, not negative. A day is 24 hours and a week 7 days; months
+/// and years, whose length varies, are refused.
 fn duration<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<SignedDuration>, D::Error> {
     let text = String::deserialize(deserializer)?;
-    let duration: SignedDuration = text
-        .parse()
+    let duration = text
+        .parse::<Span>()
+        .and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours()))
         .map_err(|err| serde::de::Error::custom(format!("{text:?} is not a duration: {err}")))?;
     if duration.is_negative() {
         return Err(serde::de::Error::custom(format!("{text:?} is negative")));
@@ -379,6 +396,28 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen, Some("127.0.0.1:7317".parse().unwrap()));
         assert_eq!(config.socket_path().unwrap(), PathBuf::from("/tmp/hc.sock"));
+    }
+
+    #[test]
+    fn retention_takes_days_and_weeks_and_defaults_to_30_days_weekly() {
+        let defaults = Config::default().retention();
+        assert_eq!(defaults.after, SignedDuration::from_hours(30 * 24));
+        assert_eq!(defaults.interval, SignedDuration::from_hours(7 * 24));
+
+        let config: Config = toml::from_str(
+            r#"
+            purge_after = "90d"
+            purge_interval = "1w"
+            "#,
+        )
+        .unwrap();
+        let retention = config.retention();
+        assert_eq!(retention.after, SignedDuration::from_hours(90 * 24));
+        assert_eq!(retention.interval, SignedDuration::from_hours(7 * 24));
+
+        for refused in [r#"purge_after = "1mo""#, r#"purge_after = "-1d""#] {
+            assert!(toml::from_str::<Config>(refused).is_err(), "{refused}");
+        }
     }
 
     fn feeds(text: &str) -> Result<Config> {
