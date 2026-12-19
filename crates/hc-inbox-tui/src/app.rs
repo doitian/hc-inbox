@@ -51,6 +51,10 @@ pub struct Answering {
     pub questions: Vec<Question>,
     /// Whether each question has an answer at [`Answering::version`].
     pub answered: Vec<bool>,
+    /// Whether each question was left blank in this form; a skipped question stays open on the server.
+    pub skipped: Vec<bool>,
+    /// The answers saved on the server, in their order, sent with a blank finish so its sender hears them.
+    pub saved_answers: Vec<Answer>,
     pub entries: Vec<Entry>,
     pub current: usize,
     pub focus: Focus,
@@ -89,11 +93,15 @@ impl Answering {
             .iter()
             .map(|question| Entry::new(question, answer_to(question)))
             .collect();
+        let skipped = vec![false; questions.len()];
+        let saved_answers = message.answers.clone();
         let mut answering = Self {
             id: message.id.clone(),
             version: message.version,
             questions,
             answered,
+            skipped,
+            saved_answers,
             entries,
             current: 0,
             focus: Focus::Choices,
@@ -135,12 +143,21 @@ impl Answering {
         }
     }
 
-    /// The first question without an answer from the current one on, wrapping around.
+    /// Whether the current question is the last one open, so answering or skipping it finishes the message.
+    pub(crate) fn finishes_here(&self) -> bool {
+        self.answered
+            .iter()
+            .zip(&self.skipped)
+            .enumerate()
+            .all(|(index, (answered, skipped))| *answered || *skipped || index == self.current)
+    }
+
+    /// The first question without an answer or skip from the current one on, wrapping around.
     fn next_unanswered(&self) -> Option<usize> {
         let len = self.questions.len();
         (0..len)
             .map(|offset| (self.current + offset) % len)
-            .find(|&index| !self.answered[index])
+            .find(|&index| !self.answered[index] && !self.skipped[index])
     }
 
     /// The answer the current entry makes, or `None` while it needs free text first.
@@ -183,6 +200,7 @@ impl Answering {
     fn saved(&mut self, message: &Message) -> bool {
         self.sending = None;
         self.version = message.version;
+        self.saved_answers = message.answers.clone();
         for (answered, question) in self.answered.iter_mut().zip(&self.questions) {
             *answered = message.answers.iter().any(|a| a.question == question.id);
         }
@@ -1124,18 +1142,45 @@ impl App {
     }
 
     /// Sends the current question's answer, finishing the message when it is the last one open.
-    /// "Other…" without its text yet goes to the text instead.
+    /// "Other…" without its text yet goes to the text instead; a blank free-text question is skipped,
+    /// finishing the message when none is left open.
     fn submit_answer(&mut self, mut form: Answering) -> Option<Effect> {
         let Some(answer) = form.answer() else {
-            form.focus = Focus::Other;
+            if !form.question().choices.is_empty() {
+                form.focus = Focus::Other;
+                self.mode = Mode::Answer(form);
+                return None;
+            }
+            form.skipped[form.current] = true;
+            if let Some(index) = form.next_unanswered() {
+                form.go_to(index);
+                self.mode = Mode::Answer(form);
+                return None;
+            }
+            let label = if form.answered.iter().any(|answered| *answered) {
+                "Answered; marked done"
+            } else {
+                "Marked done"
+            };
+            let ticket = self.next_token;
+            self.next_token += 1;
+            let job = Job {
+                id: form.id.clone(),
+                label: label.into(),
+                request: Request::Answer(AnswerRequest {
+                    if_version: Some(form.version),
+                    answers: form.saved_answers.clone(),
+                    done: true,
+                    dismiss: false,
+                }),
+                ticket: Some(ticket),
+            };
+            form.sending = Some(ticket);
             self.mode = Mode::Answer(form);
-            return None;
+            return Some(Effect::Job(job));
         };
-        let done = form
-            .answered
-            .iter()
-            .enumerate()
-            .all(|(index, answered)| *answered || index == form.current);
+        form.skipped[form.current] = false;
+        let done = form.finishes_here();
         let label = if done {
             "Answered; marked done"
         } else {

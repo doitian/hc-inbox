@@ -11,9 +11,23 @@ fn hint(form: &Answering, width: u16) -> Line<'static> {
         return Line::from("sending…  esc close").yellow();
     }
     let question = form.question();
+    let blank_free_text = question.choices.is_empty() && form.entry().other.trim().is_empty();
     let on_other = !question.choices.is_empty() && form.entry().cursor == form.other_index();
     let needs_text = on_other && form.entry().other.trim().is_empty();
-    let mut keys = vec![("enter", if needs_text { "edit" } else { "send" })];
+    let mut keys = vec![(
+        "enter",
+        if blank_free_text {
+            if form.finishes_here() {
+                "finish"
+            } else {
+                "skip"
+            }
+        } else if needs_text {
+            "edit"
+        } else {
+            "send"
+        },
+    )];
     if !question.choices.is_empty() {
         if form.focus == Focus::Choices {
             if on_other {
