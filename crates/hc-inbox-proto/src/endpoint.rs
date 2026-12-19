@@ -156,13 +156,14 @@ pub fn home() -> Result<PathBuf, EndpointError> {
 /// What a named pipe's path starts with.
 pub const PIPE_PREFIX: &str = r"\\.\pipe\";
 
-/// Whether `path` names a named pipe, `\\.\pipe\<name>`, the only local socket Windows has.
+/// Whether `path` names a named pipe, `\\.\pipe\<name>` with no `\` or `/` in the name, the only local
+/// socket Windows has.
 pub fn is_pipe_path(path: &Path) -> bool {
     path.to_str().is_some_and(|path| {
         path.get(..PIPE_PREFIX.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PIPE_PREFIX))
             && path.len() > PIPE_PREFIX.len()
-            && !path[PIPE_PREFIX.len()..].contains('\\')
+            && !path[PIPE_PREFIX.len()..].contains(['\\', '/'])
     })
 }
 
@@ -195,6 +196,7 @@ mod tests {
         assert!(is_pipe_path(Path::new(r"\\.\PIPE\hc-inbox")));
         assert!(!is_pipe_path(Path::new(r"\\.\pipe\")));
         assert!(!is_pipe_path(Path::new(r"\\.\pipe\a\b")));
+        assert!(!is_pipe_path(Path::new(r"\\.\pipe\a/b")));
         assert!(!is_pipe_path(Path::new(r"C:\Users\me\server.sock")));
         assert!(!is_pipe_path(Path::new(
             "/run/user/1000/hc-inbox/server.sock"

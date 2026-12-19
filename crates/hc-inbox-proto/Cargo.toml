@@ -29,8 +29,10 @@ http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["net", "rt"] }
+tokio = { workspace = true, optional = true, features = ["net", "rt", "time"] }
 
 [target.'cfg(windows)'.dependencies]
-tokio = { workspace = true, optional = true, features = ["time"] }
 windows-sys = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
