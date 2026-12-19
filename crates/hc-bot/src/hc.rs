@@ -70,6 +70,8 @@ pub struct Listed {
 #[derive(Debug, Deserialize)]
 pub struct Terminal {
     #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
     pub created_ms: Option<u64>,
@@ -144,6 +146,11 @@ impl Terminal {
 
     pub fn in_bots_space(&self) -> bool {
         self.labels.get(SPACE_KEY).map(String::as_str) == Some(BOTS_SPACE)
+    }
+
+    /// The program is gone: the terminal finished, or only a shell is left in it.
+    pub fn ended(&self) -> bool {
+        self.state.as_deref().is_some_and(|state| state != "live") || self.is_bare_shell()
     }
 
     /// Only a shell is left: the bot's program ended and the terminal was revived as a shell.
@@ -324,6 +331,19 @@ mod tests {
         let reported = terminal(r#"{"created_ms":100000,"reported":true}"#);
         assert_eq!(reported.booting(60, 101_000), None);
         assert_eq!(terminal("{}").booting(60, 101_000), None);
+    }
+
+    #[test]
+    fn a_finished_terminal_or_a_bare_shell_has_ended() {
+        assert!(terminal(r#"{"state":"finished","exit_code":1}"#).ended());
+        assert!(
+            terminal(
+                r#"{"state":"live","pid":7,"foreground":{"name":"zsh","pid":7,"argv":["zsh"]}}"#
+            )
+            .ended()
+        );
+        assert!(!terminal(r#"{"state":"live","pid":7,"status":{"state":"idle"}}"#).ended());
+        assert!(!terminal("{}").ended());
     }
 
     #[test]

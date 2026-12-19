@@ -5,7 +5,7 @@ mod template;
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -27,6 +27,8 @@ const BLOCKED_CHECK_SECS: u64 = 10;
     about = "Create hc-inbox bots and send them messages, starting them in herdr-core (hc)",
     after_help = "Bots live in ~/.config/hc-inbox/bots/<name>/: SOUL.md, sent as the bot's first prompt, and bot.toml.\n\
                   A folder there that lacks either file is not a bot.\n\
+                  A bot started again resumes its session: Claude Code's by default, another agent's when bot.toml\n\
+                  says how in [session]. reset starts it in a new session, which also takes in changes to SOUL.md.\n\
                   A bot runs in an hc terminal labeled hc-bot=<name>, shown in Herdr's hc-bots space in a tab named after\n\
                   its folder. Set HC_INBOX_HC when hc is not on PATH, and HC_INBOX_HERDR_APP when herdr-app is neither\n\
                   on PATH nor next to hc."
@@ -81,10 +83,12 @@ enum Cmd {
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
-    /// Start a bot unless it is running.
+    /// Start a bot unless it is running, resuming its session.
     Start { name: String },
-    /// Stop a bot.
+    /// Stop a bot. It resumes its session when it starts again.
     Stop { name: String },
+    /// Stop a bot and start it again in a new session.
+    Reset { name: String },
 }
 
 fn main() {
@@ -159,6 +163,17 @@ fn run(args: Args) -> Result<()> {
                 },
             )
         }
+        Cmd::Reset { name } => {
+            let (bot, _lock) = bot::open_locked(&name)?;
+            let stopped = stop(&hc, &bot)?;
+            bot.forget_session()?;
+            let (address, _) = deliver(&hc, &bot, None)?;
+            report(
+                json,
+                json!({ "stopped": stopped, "address": address, "session": bot.session_id()? }),
+                || format!("started {} in {address} in a new session", bot.name),
+            )
+        }
         Cmd::Stop { name } => {
             let (bot, _lock) = bot::open_locked(&name)?;
             let stopped = stop(&hc, &bot)?;
@@ -230,7 +245,15 @@ fn new(
             Ok((key.to_owned(), value.to_owned()))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    bot.create(&Config { command, cwd, env }, &soul)?;
+    bot.create(
+        &Config {
+            command,
+            cwd,
+            env,
+            session: None,
+        },
+        &soul,
+    )?;
     report(json, json!({ "name": bot.name, "dir": bot.dir }), || {
         format!(
             "created {}; edit {} to say what it does",
@@ -277,6 +300,7 @@ fn show(hc: &Hc, name: &str, json: bool) -> Result<()> {
     let cwd = bot.cwd(&config)?;
     let soul = bot.soul()?;
     let terminal = hc.find(&bot.name)?.into_iter().next();
+    let session = bot.session_id()?;
     if json {
         println!(
             "{}",
@@ -287,6 +311,7 @@ fn show(hc: &Hc, name: &str, json: bool) -> Result<()> {
                 "cwd": cwd,
                 "env": config.env,
                 "soul": soul,
+                "session": session,
                 "terminal": terminal.as_ref().map(listed_json),
             })
         );
@@ -301,6 +326,9 @@ fn show(hc: &Hc, name: &str, json: bool) -> Result<()> {
     }
     let state = terminal.as_ref().map_or("stopped".into(), describe);
     println!("terminal {state}");
+    if let Some(session) = &session {
+        println!("session  {session}");
+    }
     println!("\n{}", soul.trim_end());
     Ok(())
 }
@@ -341,6 +369,42 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     }
 
     let cwd = bot.cwd(&config)?;
+    let session = config.session();
+    if let (Some(session), Some(id)) = (&session, bot.session_id()?) {
+        let mut argv = launch_argv(&config, session.resume_args(&id));
+        argv.extend(typed.map(str::to_owned));
+        let address = launch(hc, bot, &cwd, argv)?;
+        if !ended_after_start(hc, bot, &address) {
+            return Ok((address, true));
+        }
+        eprintln!(
+            "hc-bot: warning: {} in {address} ended instead of resuming session {id}; starting it in a new session",
+            bot.name
+        );
+        bot.forget_session()?;
+        // A shell left in its terminal loses the bot's label before the new start takes it.
+        running(hc, bot)?;
+    }
+
+    let id = session.as_ref().map(|_| bot::new_session_id());
+    let session_args = session
+        .zip(id.as_deref())
+        .map_or_else(Vec::new, |(session, id)| session.start_args(id));
+    let mut argv = launch_argv(&config, session_args);
+    let prompt = bot::first_prompt(&bot.soul()?, typed);
+    if !prompt.is_empty() {
+        argv.push(prompt);
+    }
+    let address = launch(hc, bot, &cwd, argv)?;
+    if let Some(id) = id {
+        bot.save_session_id(&id)?;
+    }
+    ended_after_start(hc, bot, &address);
+    Ok((address, true))
+}
+
+/// The bot's command with its environment and `args` after it.
+fn launch_argv(config: &Config, args: Vec<String>) -> Vec<String> {
     let mut argv = Vec::new();
     if !config.env.is_empty() {
         // hc starts programs with its own environment, not the caller's.
@@ -353,20 +417,21 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
         );
     }
     argv.extend(config.command.iter().cloned());
-    let prompt = bot::first_prompt(&bot.soul()?, typed);
-    if !prompt.is_empty() {
-        argv.push(prompt);
-    }
+    argv.extend(args);
+    argv
+}
+
+/// Starts the bot in a new tab and names the tab. The address of its terminal.
+fn launch(hc: &Hc, bot: &Bot, cwd: &Path, argv: Vec<String>) -> Result<String> {
     let tab = hc::tab_id(&bot.name, now_ms());
     let started = hc.start(&Launch {
         bot: &bot.name,
-        cwd: &cwd,
+        cwd,
         argv,
         tab: tab.clone(),
     })?;
-    warn_if_blocked(hc, bot, &started.address);
     HerdrApp::from_env().name_tab(&tab, &tab_name(bot));
-    Ok((started.address, true))
+    Ok(started.address)
 }
 
 fn tab_name(bot: &Bot) -> String {
@@ -376,9 +441,11 @@ fn tab_name(bot: &Bot) -> String {
     )
 }
 
-/// The prompt is an argument of the program, so it arrives with it. What can still go wrong is the agent stopping at a
-/// prompt of its own, such as whether to trust the folder, which nobody may be watching.
-fn warn_if_blocked(hc: &Hc, bot: &Bot, address: &str) {
+/// Whether the bot's program ended soon after it started, such as an agent that could not find the session it was
+/// told to resume. The prompt is an argument of the program, so it arrives with it. What can still go wrong is the
+/// agent stopping at a prompt of its own, such as whether to trust the folder, which nobody may be watching: that is
+/// a warning.
+fn ended_after_start(hc: &Hc, bot: &Bot, address: &str) -> bool {
     hc.wait(address, BLOCKED_CHECK_SECS);
     match hc.get(address) {
         Ok(terminal) => {
@@ -388,11 +455,15 @@ fn warn_if_blocked(hc: &Hc, bot: &Bot, address: &str) {
                     bot.name
                 );
             }
+            terminal.ended()
         }
-        Err(err) => eprintln!(
-            "hc-bot: warning: cannot check {} in {address}: {err:#}",
-            bot.name
-        ),
+        Err(err) => {
+            eprintln!(
+                "hc-bot: warning: cannot check {} in {address}: {err:#}",
+                bot.name
+            );
+            false
+        }
     }
 }
 
