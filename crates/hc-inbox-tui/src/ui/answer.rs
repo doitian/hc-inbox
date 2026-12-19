@@ -127,14 +127,17 @@ fn choices(form: &Answering, width: usize, rows: usize) -> Vec<Line<'static>> {
     lines.drain(shown).collect()
 }
 
-fn border(form: &Answering, width: u16) -> Block<'static> {
+fn border(form: &Answering, width: u16, compact: bool) -> Block<'static> {
     let several = form.questions.len() > 1;
-    let title = if several {
+    let title = if compact {
+        format!(" {} ", clean(&form.question().prompt))
+    } else if several {
         format!(" Answer {}/{} ", form.current + 1, form.questions.len())
     } else {
         " Answer ".to_string()
     };
-    let space = usize::from(width).saturating_sub(title.len());
+    let title = Line::from(title);
+    let space = usize::from(width).saturating_sub(title.width());
     let mut block = panel(title)
         .title_bottom(hint(form, width))
         .border_style(Style::new().cyan());
@@ -167,15 +170,17 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
     let q = form.question();
     // Keep the editor and the current choice on screen before spending rows on headings.
     let available = usize::from(screen.height.saturating_sub(4)).max(1);
+    // The prompt must survive a switch to the note even with only three body rows.
+    let compact = available < 4;
     let has_choices = !q.choices.is_empty();
     let note = form.focus == Focus::Note;
-    let show_note = has_choices && (note || available >= 4);
+    let show_note = has_choices && (note || !compact);
     let show_choices = has_choices && (!note || available >= 3);
     let mut free = available - usize::from(show_choices) - usize::from(show_note || !has_choices);
     let mut body = Vec::new();
     let note_heading = show_note && free > 0;
     free -= usize::from(note_heading);
-    if free > 0 {
+    if !compact {
         let mut prompt = wrapped(&clean(&q.prompt), columns, Style::new().bold());
         let limit = free.div_ceil(2);
         if prompt.len() > limit {
@@ -189,7 +194,7 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
     }
     let heading = free > 0;
     free -= usize::from(heading);
-    if let Some(context) = &q.context {
+    if !compact && let Some(context) = &q.context {
         let spare = free.saturating_sub(q.choices.len()).min(2);
         let context = context
             .lines()
@@ -239,6 +244,6 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
     }
     let area = popup(screen, body.len() as u16 + 2);
     frame.render_widget(Clear, area);
-    let block = border(form, width).padding(Padding::horizontal(inset));
+    let block = border(form, width, compact).padding(Padding::horizontal(inset));
     frame.render_widget(Paragraph::new(body).block(block), area);
 }

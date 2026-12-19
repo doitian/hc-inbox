@@ -645,6 +645,23 @@ fn multi_choice_marks_are_distinct_from_the_cursor_and_note() {
 }
 
 #[test]
+fn compact_answers_keep_the_prompt_when_tabbing_to_the_note() {
+    let mut app = app_with(vec![rollback()]);
+    for keys in ["\n", "\tsoon", "\t"] {
+        press(&mut app, keys);
+        for height in [5, 6, 7, 8] {
+            let shown = screen_sized(&app, 36, height);
+            assert!(shown.contains("Roll back?"), "{shown}");
+            if keys == "\tsoon" {
+                assert!(shown.contains("soon▏"), "{shown}");
+            } else {
+                assert!(shown.contains("› ● Wait"), "{shown}");
+            }
+        }
+    }
+}
+
+#[test]
 fn narrow_answers_keep_the_choice_and_the_end_of_the_editor_in_view() {
     let mut message = rollback();
     message.questions[0]
