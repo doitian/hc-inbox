@@ -27,6 +27,7 @@ hmac.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["http1", "server", "server-graceful", "service"] }
 jiff.workspace = true
+minijinja.workspace = true
 redb.workspace = true
 regex.workspace = true
 reqwest.workspace = true

@@ -4,7 +4,9 @@ use hc_inbox_proto::{Payload, PublishRequest, json};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use super::template::{BODY, TITLE, URL};
 use super::{Feed, Item};
+use crate::config::TitleLines;
 
 /// The message for `item`, and its id from the feed's `id` pointer. The payload keeps the
 /// item's exact JSON text; text that isn't JSON becomes a JSON string.
@@ -15,10 +17,18 @@ pub(super) fn publish_request(feed: &Feed, item: &Item) -> (PublishRequest, Opti
         .as_deref()
         .and_then(|pointer| pointer_text(&item.text, pointer))
         .filter(|id| !id.is_empty());
+    let source = feed.source();
     let request = PublishRequest {
-        title: title(feed, &value),
-        body: pick(feed.body.as_deref(), &value),
-        source: Some(feed.source()),
+        title: title(feed, &item.text, &value),
+        body: feed
+            .templates
+            .render(BODY, &value, &source)
+            .unwrap_or_else(|| pick(feed.body.as_deref(), &value)),
+        url: feed
+            .templates
+            .render(URL, &value, &source)
+            .and_then(|url| web_link(&url)),
+        source: Some(source),
         payload: Some(payload),
         labels: item.labels.clone(),
         ..Default::default()
@@ -82,15 +92,46 @@ pub(super) fn pointer_text(text: &str, pointer: &str) -> Option<String> {
     }
 }
 
-/// The title the `title` pointer picks, else the whole item; the source when that is blank,
-/// since a message needs a title.
-fn title(feed: &Feed, item: &Value) -> String {
-    let title = pick(feed.title.as_deref(), item);
-    if title.trim().is_empty() {
+/// The title the template renders, else the value the `title` pointer picks, else the whole
+/// item on one line, cut to its lines as `title_lines` says; the source when that is blank,
+/// since a message needs a title. A pointer is read from the item's text, so numbers keep
+/// every digit.
+fn title(feed: &Feed, text: &str, item: &Value) -> String {
+    let title = feed
+        .templates
+        .render(TITLE, item, &feed.source())
+        .or_else(|| {
+            feed.title
+                .as_deref()
+                .and_then(|pointer| pointer_text(text, pointer))
+        })
+        .or_else(|| pointer_text(text, ""))
+        .unwrap_or_default();
+    let title = one_line(&title, feed.title_lines);
+    if title.is_empty() {
         feed.source()
     } else {
         title
     }
+}
+
+fn one_line(text: &str, keep: TitleLines) -> String {
+    let mut lines = text
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    match keep {
+        TitleLines::First => lines.next().unwrap_or_default().to_string(),
+        TitleLines::Join => lines.collect::<Vec<_>>().join(" "),
+    }
+}
+
+/// `text` trimmed, when it is an `http` or `https` URL: an item is untrusted, and the link
+/// is meant to be opened.
+fn web_link(text: &str) -> Option<String> {
+    let text = text.trim();
+    let url = url::Url::parse(text).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| text.to_string())
 }
 
 /// The value at `pointer`, else the whole item: a string as it is, anything else
@@ -141,20 +182,34 @@ mod tests {
     }
 
     #[test]
-    fn title_and_body_default_to_the_whole_item_pretty_printed() {
+    fn title_defaults_to_the_item_on_one_line_and_body_pretty_printed() {
         let feed = feed("title = \"/missing\"");
-        let (request, id) = request(&feed, r#"{"a":[1,2]}"#);
-        let pretty = "{\n  \"a\": [\n    1,\n    2\n  ]\n}";
-        assert_eq!(request.title, pretty);
-        assert_eq!(request.body, pretty);
+        let (request, id) = request(&feed, r#"{"a": [1, 18446744073709551617]}"#);
+        assert_eq!(request.title, r#"{"a":[1,18446744073709551617]}"#);
+        assert_eq!(request.body.lines().next(), Some("{"));
+        assert_eq!(request.url, None);
         assert_eq!(id, None);
+    }
+
+    #[test]
+    fn a_title_keeps_its_first_line_unless_told_to_join_them() {
+        let text = r#"{"t":"\n  Deploy failed  \r\n\nat step 3\rretrying"}"#;
+        assert_eq!(
+            request(&feed("title = \"/t\""), text).0.title,
+            "Deploy failed"
+        );
+        let join = feed("title = \"/t\"\ntitle_lines = \"join\"");
+        assert_eq!(
+            request(&join, text).0.title,
+            "Deploy failed at step 3 retrying"
+        );
     }
 
     #[test]
     fn text_that_isnt_json_becomes_a_string() {
         let feed = feed("");
         let (request, _) = request(&feed, "deploy failed\nat step 3");
-        assert_eq!(request.title, "deploy failed\nat step 3");
+        assert_eq!(request.title, "deploy failed");
         assert_eq!(request.body, "deploy failed\nat step 3");
         assert_eq!(
             request.payload.unwrap().get(),
@@ -167,6 +222,92 @@ mod tests {
         let feed = feed("title = \"/t\"");
         assert_eq!(request(&feed, r#"{"t":" "}"#).0.title, "feed:hooks");
         assert_eq!(request(&feed, "\"\"").0.title, "feed:hooks");
+    }
+
+    const SLACK: &str = r#"{
+        "type": "slack.message",
+        "event_id": "Ev0EXAMPLE1",
+        "team": "T0EXAMPLE",
+        "channel": "C0EXAMPLE1",
+        "channel_type": "channel",
+        "user": "U0EXAMPLE1",
+        "text": "Scaling is complete. Everything is ready.\n\n*Workers*:\n• api: 10/30 (was 3/6)\n• Nodes: 8 → 13 :white_check_mark:\n\nMonitoring starts at 13:15. *Sent using* <@U0EXAMPLE2>",
+        "ts": "1797652982.445259",
+        "thread_ts": "1797560619.436389",
+        "reason": "thread",
+        "via_gateway": false,
+        "app_id": "A0EXAMPLE1"
+    }"#;
+
+    const SLACK_URL: &str = "url_template = \"{% if channel and ts %}https://example.slack.com/archives/{{ channel }}/p{{ ts | replace('.', '') }}{% if thread_ts %}?thread_ts={{ thread_ts }}&cid={{ channel }}{% endif %}{% endif %}\"";
+
+    #[test]
+    fn templates_render_a_slack_message_link() {
+        let feed = feed(&format!("title = \"/text\"\nbody = \"/text\"\n{SLACK_URL}"));
+        let (slack, _) = request(&feed, SLACK);
+        assert_eq!(slack.title, "Scaling is complete. Everything is ready.");
+        assert!(slack.body.starts_with("Scaling is complete."));
+        assert!(slack.body.ends_with("<@U0EXAMPLE2>"));
+        assert_eq!(
+            slack.url.as_deref(),
+            Some(
+                "https://example.slack.com/archives/C0EXAMPLE1/p1797652982445259?thread_ts=1797560619.436389&cid=C0EXAMPLE1"
+            )
+        );
+
+        let top_level = r#"{"channel":"C1","ts":"1.2","text":"hi"}"#;
+        assert_eq!(
+            request(&feed, top_level).0.url.as_deref(),
+            Some("https://example.slack.com/archives/C1/p12")
+        );
+        assert_eq!(request(&feed, "{}").0.url, None);
+        assert_eq!(request(&feed, r#"{"channel":"C1"}"#).0.url, None);
+    }
+
+    #[test]
+    fn templates_render_the_title_and_body() {
+        let feed = feed(
+            "title_template = \"[{{ repo.name }}] {{ item.title | upper }}\"\n\
+             body_template = \"{% for c in commits %}- {{ c }}\\n{% endfor %}{{ missing.deeper }}\"",
+        );
+        let (request, _) = request(
+            &feed,
+            r#"{"repo":{"name":"inbox"},"title":"fix\nlogin","commits":["a","b"]}"#,
+        );
+        assert_eq!(request.title, "[inbox] FIX");
+        assert_eq!(request.body, "- a\n- b\n");
+    }
+
+    #[test]
+    fn a_failing_template_falls_back_and_a_bad_one_is_refused() {
+        let feed = feed(
+            "title_template = \"{{ n + 'x' }}\"\nbody_template = \"{{ n + 'x' }}\"\nurl_template = \"{{ n + 'x' }}\"",
+        );
+        let (request, _) = request(&feed, r#"{"n":1}"#);
+        assert_eq!(request.title, r#"{"n":1}"#);
+        assert_eq!(request.body, "{\n  \"n\": 1\n}");
+        assert_eq!(request.url, None);
+
+        let config: FeedConfig = toml::from_str(
+            "name = \"hooks\"\nurl = \"http://127.0.0.1:1\"\ntransport = \"raw\"\nurl_template = \"{{ x\"",
+        )
+        .unwrap();
+        assert!(Feed::new(&config).is_err());
+    }
+
+    #[test]
+    fn a_url_must_be_http() {
+        let feed = feed("url_template = \"{{ link }}\"");
+        let url = |link: &str| request(&feed, &format!(r#"{{"link":"{link}"}}"#)).0.url;
+        assert_eq!(
+            url(" https://x.example/a "),
+            Some("https://x.example/a".into())
+        );
+        assert_eq!(url("http://x.example"), Some("http://x.example".into()));
+        assert_eq!(url("javascript:alert(1)"), None);
+        assert_eq!(url("file:///etc/passwd"), None);
+        assert_eq!(url("not a url"), None);
+        assert_eq!(url(""), None);
     }
 
     #[test]

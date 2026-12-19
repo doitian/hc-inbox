@@ -3,6 +3,7 @@
 
 mod http;
 mod item;
+mod template;
 mod websocket;
 
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use url::Url;
 
-use crate::config::{FeedConfig, Split, Transport};
+use crate::config::{FeedConfig, Split, TitleLines, Transport};
 use crate::store::{Store, StoreError};
 
 /// Lines and SSE events longer than this are refused.
@@ -55,7 +56,9 @@ pub(crate) struct Feed {
     kind: Kind,
     token: Option<String>,
     title: Option<String>,
+    title_lines: TitleLines,
     body: Option<String>,
+    templates: template::Templates,
     id: Option<String>,
 }
 
@@ -105,7 +108,9 @@ impl Feed {
             kind,
             token: config.token(|name| std::env::var(name).ok())?,
             title: config.title.clone(),
+            title_lines: config.title_lines.unwrap_or_default(),
             body: config.body.clone(),
+            templates: template::Templates::new(config)?,
             id: config.id.clone(),
         })
     }
