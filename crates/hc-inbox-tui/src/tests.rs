@@ -930,7 +930,7 @@ fn compact_answers_keep_the_prompt_when_tabbing_to_the_note() {
 }
 
 #[test]
-fn wrapping_and_truncation_keep_joined_emoji_intact() {
+fn wrapping_keeps_joined_emoji_intact_and_the_full_prompt() {
     let mut message = rollback();
     let question = &mut message.questions[0];
     question.choices[0] = "012345678901👩‍💻".into();
@@ -946,7 +946,382 @@ fn wrapping_and_truncation_keep_joined_emoji_intact() {
     assert!(shown.contains("│▏"), "{shown}");
 
     let shown = screen_sized(&app, 22, 8);
-    assert!(shown.contains("│0123456789012345…"), "{shown}");
+    assert!(shown.contains("0123456789012345👩‍💻"), "{shown}");
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.trim_matches(['│', ' ']) == "?"),
+        "{shown}"
+    );
+    assert!(!shown.contains('…'), "{shown}");
+}
+
+#[test]
+fn long_prompts_wrap_fully_and_scroll_with_page_keys() {
+    let prompt: String = (1..=10)
+        .map(|n| format!("[{n:02}]{}", "x".repeat(22)))
+        .collect();
+    let mut message = rollback();
+    message.questions[0].prompt = prompt;
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n");
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("[01]"), "{shown}");
+    assert!(shown.contains("↕"), "{shown}");
+    assert!(!shown.contains("[06]"), "{shown}");
+    assert!(!shown.contains('…'), "{shown}");
+
+    app.handle_key(key(KeyCode::PageDown));
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("[06]"), "{shown}");
+    assert!(shown.contains("[10]"), "{shown}");
+    assert!(!shown.contains("[01]"), "{shown}");
+    assert!(!shown.contains('…'), "{shown}");
+
+    app.handle_key(key(KeyCode::PageUp));
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("[01]"), "{shown}");
+
+    press(&mut app, "\t");
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("[01]"), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+
+    app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL));
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("[06]"), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+    app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL));
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("[10]"), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+}
+
+#[test]
+fn long_prompts_on_free_text_questions_scroll_with_ctrl_page_keys() {
+    let prompt: String = (1..=10)
+        .map(|n| format!("[{n:02}]{}", "x".repeat(22)))
+        .collect();
+    let message = message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "version": 4,
+            "questions": [{ "id": "q1", "prompt": prompt }]
+        }),
+    );
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n");
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("[01]"), "{shown}");
+    assert!(shown.contains("↕"), "{shown}");
+    assert!(!shown.contains("[06]"), "{shown}");
+    assert!(!shown.contains('…'), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+
+    app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL));
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("[10]"), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+
+    press(&mut app, &"answer ".repeat(20));
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains('▏'), "{shown}");
+    app.handle_key(key(KeyCode::PageUp));
+    let above = screen_sized(&app, 36, 8);
+    assert!(!above.contains('▏'), "{above}");
+    assert_ne!(above, shown);
+    app.handle_key(key(KeyCode::PageDown));
+    assert!(screen_sized(&app, 36, 8).contains('▏'));
+}
+
+#[test]
+fn long_other_text_scrolls_while_editing_a_choice_question() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\njj ");
+    let other: String = (1..=24)
+        .map(|n| format!("other{n:02} "))
+        .collect::<String>();
+    press(&mut app, &other);
+    let shown = screen_sized(&app, 36, 10);
+    assert!(shown.contains("other24"), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+
+    app.handle_key(key(KeyCode::PageUp));
+    let above = screen_sized(&app, 36, 10);
+    assert!(!above.contains('▏'), "{above}");
+    assert_ne!(above, shown);
+
+    press(&mut app, "x");
+    let shown = screen_sized(&app, 36, 10);
+    assert!(shown.contains("other24"), "{shown}");
+    assert!(shown.contains("x▏"), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+}
+
+#[test]
+fn answers_render_in_tiny_terminals() {
+    let mut choices = app_with(vec![rollback()]);
+    press(&mut choices, "\n");
+    let message = message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({ "questions": [{ "id": "q1", "prompt": "Why?" }] }),
+    );
+    let mut free = app_with(vec![message]);
+    press(&mut free, "\n");
+    for height in [3, 4, 5] {
+        for width in [12, 20, 36] {
+            let _ = screen_sized(&choices, width, height);
+            let _ = screen_sized(&free, width, height);
+        }
+        press(&mut choices, "\t");
+        let _ = screen_sized(&choices, 20, height);
+        press(&mut choices, "\t");
+    }
+}
+
+#[test]
+fn tiny_forms_show_the_prompt_in_the_title() {
+    let message = message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "version": 4,
+            "questions": [{ "id": "q1", "prompt": "Why?" }]
+        }),
+    );
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n");
+    let shown = screen_sized(&app, 36, 3);
+    assert!(shown.contains("Why?"), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+}
+
+#[test]
+fn paging_the_title_prompt_keeps_boundary_characters() {
+    let message = message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "version": 4,
+            "questions": [{ "id": "q1", "prompt": format!("{}ZEND", "x".repeat(25)) }]
+        }),
+    );
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n");
+    let shown = screen_sized(&app, 36, 3);
+    assert!(shown.contains("↕"), "{shown}");
+    assert!(!shown.contains("ZEND"), "{shown}");
+
+    app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL));
+    let shown = screen_sized(&app, 36, 3);
+    assert!(shown.contains("ZEND"), "{shown}");
+}
+
+#[test]
+fn a_hidden_note_is_marked_in_the_title() {
+    let prompt: String = (1..=5)
+        .map(|n| format!("[{n:02}]{}", "x".repeat(22)))
+        .collect();
+    let mut message = rollback();
+    message.questions[0].prompt = prompt;
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n\tsoon\t");
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("· note"), "{shown}");
+    assert!(shown.contains("[01]"), "{shown}");
+    assert!(shown.contains("› ● Wait"), "{shown}");
+}
+
+#[test]
+fn narrow_titles_keep_note_and_scroll_markers() {
+    let mut message = rollback();
+    message.questions[0].prompt = "long ".repeat(30);
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n\tsoon\t");
+    for width in [20, 12] {
+        let shown = screen_sized(&app, width, 4);
+        assert!(shown.contains("· note"), "{width}: {shown}");
+        assert!(shown.contains('↕'), "{width}: {shown}");
+    }
+}
+
+#[test]
+fn a_whitespace_only_note_is_not_marked() {
+    let prompt: String = (1..=5)
+        .map(|n| format!("[{n:02}]{}", "x".repeat(22)))
+        .collect();
+    let mut message = rollback();
+    message.questions[0].prompt = prompt;
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n\t   \t");
+    let shown = screen_sized(&app, 36, 8);
+    assert!(!shown.contains("· note"), "{shown}");
+}
+
+#[test]
+fn paging_a_single_row_editor_reaches_every_line() {
+    let prompt: String = (1..=5)
+        .map(|n| format!("p{n:02}]{}", "x".repeat(22)))
+        .collect();
+    let message = message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "version": 4,
+            "questions": [{ "id": "q1", "prompt": prompt }]
+        }),
+    );
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n");
+    let typed: String = (1..=10)
+        .map(|n| format!("[{n:02}]{}", "x".repeat(22)))
+        .collect();
+    press(&mut app, &typed);
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("↕"), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+
+    for n in (1..=10).rev() {
+        app.handle_key(key(KeyCode::PageUp));
+        let shown = screen_sized(&app, 36, 8);
+        assert!(shown.contains(&format!("[{n:02}]")), "{n}: {shown}");
+        assert!(!shown.contains('▏'), "{n}: {shown}");
+    }
+    for n in 2..=10 {
+        app.handle_key(key(KeyCode::PageDown));
+        let shown = screen_sized(&app, 36, 8);
+        assert!(shown.contains(&format!("[{n:02}]")), "{n}: {shown}");
+    }
+    app.handle_key(key(KeyCode::PageDown));
+    assert!(screen_sized(&app, 36, 8).contains('▏'));
+}
+
+#[test]
+fn long_prompts_keep_wrapped_current_choices_visible() {
+    let prompt: String = (1..=9)
+        .map(|n| format!("[{n:02}]{}", "x".repeat(22)))
+        .collect();
+    let message = message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "version": 4,
+            "questions": [{
+                "id": "q1",
+                "prompt": prompt,
+                "choices": ["0123456789012345678901-one", "0123456789012345678901-two"]
+            }]
+        }),
+    );
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n");
+    let shown = screen_sized(&app, 36, 12);
+    assert!(shown.contains("↕"), "{shown}");
+    assert!(shown.contains("-one"), "{shown}");
+    assert!(!shown.contains("-two"), "{shown}");
+
+    press(&mut app, "j");
+    let shown = screen_sized(&app, 36, 12);
+    assert!(shown.contains("-two"), "{shown}");
+    assert!(!shown.contains("-one"), "{shown}");
+}
+
+#[test]
+fn short_other_does_not_scroll_away_when_paging() {
+    let message = message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "version": 4,
+            "questions": [{
+                "id": "q1",
+                "prompt": "Pick?",
+                "choices": ["1", "2", "3", "4", "5", "6", "7", "8"]
+            }]
+        }),
+    );
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n");
+    press(&mut app, &format!("{} ", "j".repeat(8)));
+    let shown = screen_sized(&app, 36, 8);
+    assert!(shown.contains("Other: ▏"), "{shown}");
+    assert!(!shown.contains('↕'), "{shown}");
+
+    app.handle_key(key(KeyCode::PageUp));
+    let after = screen_sized(&app, 36, 8);
+    assert_eq!(shown, after);
+}
+
+#[test]
+fn enter_from_a_scrolled_note_shows_other() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\njj \t");
+    press(&mut app, &"a note line ".repeat(12));
+    app.handle_key(key(KeyCode::PageUp));
+    assert!(form(&app).editor_scroll.get() > 0);
+    let shown = screen_sized(&app, 36, 10);
+    assert!(shown.contains("↕"), "{shown}");
+    assert!(!shown.contains('▏'), "{shown}");
+
+    press(&mut app, "\n");
+    assert_eq!(form(&app).editor_scroll.get(), 0);
+    let shown = screen_sized(&app, 36, 10);
+    assert!(shown.contains("Other: ▏"), "{shown}");
+}
+
+#[test]
+fn a_saved_note_does_not_hide_the_prompt_at_four_rows() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n\tsoon");
+    let shown = screen_sized(&app, 36, 4);
+    assert!(shown.contains("Roll back?"), "{shown}");
+    assert!(shown.contains("soon▏"), "{shown}");
+
+    press(&mut app, "\t");
+    let shown = screen_sized(&app, 36, 4);
+    assert!(shown.contains("Roll back?"), "{shown}");
+    assert!(shown.contains("› ● Wait"), "{shown}");
+}
+
+#[test]
+fn choices_show_the_prompt_paging_hint() {
+    let mut message = rollback();
+    message.questions[0].prompt = "long ".repeat(300);
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n");
+    let shown = screen_sized(&app, 100, 12);
+    assert!(shown.contains("↕"), "{shown}");
+    assert!(shown.contains("pgup/pgdn scroll"), "{shown}");
+}
+
+#[test]
+fn long_notes_wrap_and_scroll_with_page_keys() {
+    let mut message = rollback();
+    message.questions[0].prompt = "Roll back?".into();
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n\t");
+    let words = "one two three four five six seven eight nine ten ".repeat(4);
+    press(&mut app, &words);
+    let shown = screen_sized(&app, 36, 10);
+    assert!(shown.contains("ten"), "{shown}");
+    assert_eq!(shown.matches("▏").count(), 1, "{shown}");
+
+    app.handle_key(key(KeyCode::PageUp));
+    let above = screen_sized(&app, 36, 10);
+    assert!(!above.contains('▏'), "{above}");
+    assert_ne!(above, shown);
+
+    app.handle_key(key(KeyCode::PageDown));
+    let shown = screen_sized(&app, 36, 10);
+    assert!(shown.contains('▏'), "{shown}");
+
+    app.handle_key(key(KeyCode::PageUp));
+    press(&mut app, "!");
+    let shown = screen_sized(&app, 36, 10);
+    assert!(shown.contains('!'), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
 }
 
 #[test]

@@ -566,7 +566,12 @@ that `hc-bot list --json` names as a bot's is that bot, shown by its folder's na
 answered, and starts each from its answer when it has one. `←`/`→` move between the questions, and do nothing at either end. On a question with
 choices, `j`/`k` move, `space` picks under `multi`, and the entry after the choices, "Other…", takes free text, sent
 in place of the choice, or besides the picks under `multi`; `tab`
-moves to the note on the answer and back, where every key types and the arrows still move among the choices. `enter`
+moves to the note on the answer and back, where every key types and the arrows still move among the choices. The
+prompt wraps in full rather than being cut off, and so do the note and the free text. A `↕` in the form's title marks
+content past the visible rows; when only the editor fits, the title shows the prompt, and `· note` marks a note that
+will still be sent while its field is hidden for lack of rows. `PageUp`/`PageDown` scroll the prompt while on the
+choices and the focused note or other text entry otherwise; `ctrl-PageUp`/`ctrl-PageDown` scroll the prompt from any
+field. Typing returns to the end of what is typed. `enter`
 sends the answer, the note included when not blank, against the version the form last saw, and finishes the message
 when no other question is left open. On a free-text question left blank, `enter` leaves it unanswered and moves to
 the next open question, or finishes the message with the answers given so far when none is left; a skipped question
