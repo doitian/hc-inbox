@@ -909,6 +909,40 @@ impl App {
         effect
     }
 
+    /// Inserts pasted text in the focused text box, never as keys that could send or move.
+    pub fn handle_paste(&mut self, text: &str) {
+        let text = paste_text(text);
+        if text.is_empty() {
+            return;
+        }
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Answer(mut form) => {
+                if form.sending.is_none() {
+                    let focus = form.focus;
+                    let entry = &mut form.entries[form.current];
+                    match focus {
+                        Focus::Note => entry.note.push_str(&text),
+                        Focus::Other => entry.other.push_str(&text),
+                        Focus::Choices => {}
+                    }
+                }
+                self.mode = Mode::Answer(form);
+            }
+            Mode::Forward(mut forward) => {
+                forward.query.push_str(&text);
+                forward.cursor = 0;
+                self.mode = Mode::Forward(forward);
+            }
+            Mode::Chat(mut chat) => {
+                chat.text.push_str(&text);
+                chat.cursor = 0;
+                self.mode = Mode::Chat(chat);
+            }
+            mode => self.mode = mode,
+        }
+        self.drop_payload_view_unless_selected();
+    }
+
     fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Effect::Quit);
@@ -1411,6 +1445,26 @@ fn movement(key: KeyEvent, letters: bool) -> Option<isize> {
         KeyCode::Char('k') if control || letters => Some(-1),
         _ => None,
     }
+}
+
+/// Pasted text as one line: line breaks and tabs become spaces, other control characters go.
+fn paste_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' | '\x0b' | '\x0c' | '\u{85}' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn delete_word(text: &mut String) {

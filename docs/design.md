@@ -568,7 +568,10 @@ choices, `j`/`k` move, `space` picks under `multi`, and the entry after the choi
 in place of the choice, or besides the picks under `multi`; `tab`
 moves to the note on the answer and back, where every key types and the arrows still move among the choices. `enter`
 sends the answer, the note included when not blank, against the version the form last saw, and finishes the message
-when no other question is left open. The form waits for the server to save it, then moves to the next question
+when no other question is left open. While the TUI runs it asks for the terminal's bracketed paste mode. Where the terminal or
+input backend delivers a paste as one event, a paste into a text box (the note, "Other…", the forward filter or the
+chat box) inserts the pasted text there, line breaks and tabs becoming spaces, rather than acting as its keys and
+sending it; pasting while choosing ignores the text. Without bracketed paste, a pasted newline still arrives as enter. The form waits for the server to save it, then moves to the next question
 without an answer, after the current one and wrapping around, and closes once none is left; a refused answer, or one
 that could not be queued, closes it with the error. Each answer's job carries a ticket that its result brings back,
 so a result for an answer sent before the form was closed and opened again neither moves nor closes it. Answering again replaces the earlier answer. `esc` leaves the note or the free text, else closes
