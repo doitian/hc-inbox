@@ -488,7 +488,8 @@ followed, else the first machine. A chat goes to its recipients' machine and is 
 
 ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
-the first open question, or on the first one when all are answered and the message is still pending; `r` opens the message's review request in plannotator-tui; `f` forwards to another
+the first open question, or on the first one when all are answered, of a message that is not done (a done message's
+answers went out in its reply); `r` opens the message's review request in plannotator-tui; `f` forwards to another
 hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses; `p` shows the message's raw payload,
 pretty-printed with every digit kept (compact instead when indenting would make it more than eight times longer, as
 deep nesting does), in place of its body, until pressed again or the selection moves to another message, however it
@@ -505,14 +506,15 @@ that `hc-bot list --json` names as a bot's is that bot, shown by its folder's na
 `bot:<name>`, so the server delivers through hc-bot; without a working hc-bot every terminal is a plain `hc` address.
 
 **Answer form.** It shows one question at a time, with a tab per question marked `✓` once
-answered, and starts each from its answer when it has one. `←`/`→` move between the questions. On a question with
+answered, and starts each from its answer when it has one. `←`/`→` move between the questions, and do nothing at either end. On a question with
 choices, `j`/`k` move, `space` picks under `multi`, and the entry after the choices, "Other…", takes free text, sent
 in place of the choice, or besides the picks under `multi`; `tab`
 moves to the note on the answer and back, where every key types and the arrows still move among the choices. `enter`
 sends the answer, the note included when not blank, against the version the form last saw, and finishes the message
 when no other question is left open. The form waits for the server to save it, then moves to the next question
-without an answer, after the current one and wrapping around, and closes once none is left; a refused answer closes
-it with the error. Answering again replaces the earlier answer. `esc` leaves the note or the free text, else closes
+without an answer, after the current one and wrapping around, and closes once none is left; a refused answer, or one
+that could not be queued, closes it with the error. Each answer's job carries a ticket that its result brings back,
+so a result for an answer sent before the form was closed and opened again neither moves nor closes it. Answering again replaces the earlier answer. `esc` leaves the note or the free text, else closes
 the form, also while it waits.
 
 **Chat box.** In the chat box, `@` at the start of a word opens a list of those agents, filtered by the rest of the word.

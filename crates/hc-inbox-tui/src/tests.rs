@@ -197,9 +197,14 @@ fn save(app: &mut App, mut message: Message, request: &AnswerRequest) -> Message
     if request.done {
         message.status = Status::Done;
     }
+    let ticket = match &app.mode {
+        Mode::Answer(form) => form.sending,
+        _ => None,
+    };
     app.update(Update::Saved {
         label: "Answered".into(),
         message: Box::new(message.clone()),
+        ticket,
     });
     message
 }
@@ -287,6 +292,7 @@ fn left_and_right_move_between_questions_and_keep_what_was_typed() {
     press(&mut app, "half");
     app.handle_key(key(KeyCode::Right));
     assert_eq!(form(&app).current, 1, "stops at the last");
+    assert_eq!(form(&app).entry().other, "half", "still typing");
     app.handle_key(key(KeyCode::Left));
     assert_eq!(form(&app).focus, Focus::Choices);
     app.handle_key(key(KeyCode::Right));
@@ -422,16 +428,17 @@ fn an_answer_is_sent_against_the_version_its_prompt_opened_on() {
     app.update(Update::Saved {
         label: "Answered".into(),
         message: Box::new(answered_elsewhere),
+        ticket: None,
     });
     assert!(
         form(&app).sending.is_some(),
-        "a save without the answer sent is not this one's"
+        "a save of another job is not this one's"
     );
     app.update(Update::Rejected {
-        id: "m1".into(),
         label: "Answered".into(),
         error: "409".into(),
         current: None,
+        ticket: form(&app).sending,
     });
     assert_eq!(app.mode, Mode::Normal);
     assert!(app.notice.as_ref().unwrap().error);
@@ -445,6 +452,55 @@ fn an_answer_is_sent_against_the_version_its_prompt_opened_on() {
         panic!("forward patches");
     };
     assert_eq!(patch.if_version, 4);
+}
+
+#[test]
+fn a_result_for_an_earlier_form_leaves_a_reopened_one_alone() {
+    let mut app = app_with(vec![rollback()]);
+    let first = job(press(&mut app, "\n\n"));
+    press(&mut app, "\x1b");
+    let second = answer_request(press(&mut app, "\n\n"));
+    let sending = form(&app).sending;
+    assert_ne!(first.ticket, sending);
+    app.update(first.clone().unsent("409".into()));
+    assert_eq!(
+        form(&app).sending,
+        sending,
+        "the earlier refusal is not this one's"
+    );
+    let Request::Answer(request) = &first.request else {
+        panic!("expected an answer");
+    };
+    let mut saved = rollback();
+    saved.record_answers(&request.answers).unwrap();
+    saved.version += 1;
+    app.update(Update::Saved {
+        label: "Answered".into(),
+        message: Box::new(saved),
+        ticket: first.ticket,
+    });
+    assert_eq!(
+        form(&app).current,
+        0,
+        "the earlier save does not advance it"
+    );
+    assert_eq!(form(&app).sending, sending);
+    save(&mut app, rollback(), &second);
+    assert_eq!(form(&app).current, 1);
+}
+
+#[test]
+fn an_answer_that_could_not_be_queued_closes_the_form_with_the_error() {
+    let mut app = app_with(vec![rollback()]);
+    let answer = job(press(&mut app, "\n\n"));
+    app.update(answer.unsent("the request thread stopped".into()));
+    assert_eq!(app.mode, Mode::Normal);
+    let notice = app.notice.as_ref().unwrap();
+    assert!(notice.error);
+    assert!(
+        notice.text.contains("the request thread stopped"),
+        "{notice:?}"
+    );
 }
 
 #[test]
@@ -530,6 +586,32 @@ fn the_answer_form_shows_the_questions_choices_and_note() {
         shown.contains("enter send  tab choices  ←/→ question"),
         "{shown}"
     );
+}
+
+#[test]
+fn an_arrow_at_either_end_keeps_the_note_focused() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n\t");
+    app.handle_key(key(KeyCode::Left));
+    assert_eq!(form(&app).focus, Focus::Note);
+    press(&mut app, "j k");
+    assert_eq!(form(&app).entry().note, "j k");
+}
+
+#[test]
+fn a_done_message_does_not_open_the_answer_form() {
+    let mut done = rollback();
+    done.status = Status::Done;
+    done.answers = vec![Answer {
+        question: "q1".into(),
+        selected: vec!["Wait".into()],
+        other: None,
+        note: None,
+    }];
+    let mut app = app_with(vec![done]);
+    press(&mut app, "a\n");
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.notice.as_ref().unwrap().text.contains("done"));
 }
 
 #[test]
@@ -905,10 +987,10 @@ fn a_conflict_shows_the_current_message() {
     current.version = 5;
     current.title = "changed".into();
     app.update(Update::Rejected {
-        id: "m1".into(),
         label: "Dismissed".into(),
         error: "409".into(),
         current: Some(Box::new(current)),
+        ticket: None,
     });
     assert_eq!(app.selected().unwrap().title, "changed");
     assert!(

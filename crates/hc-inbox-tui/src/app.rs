@@ -54,8 +54,8 @@ pub struct Answering {
     pub entries: Vec<Entry>,
     pub current: usize,
     pub focus: Focus,
-    /// The answer sent and not yet saved or refused; keys wait for it.
-    pub sending: Option<Answer>,
+    /// The [`Job::ticket`] of the answer sent and not yet saved or refused; keys wait for it.
+    pub sending: Option<u64>,
 }
 
 /// What is picked and typed for one question. The entry after the last choice is free text.
@@ -122,6 +122,17 @@ impl Answering {
         } else {
             Focus::Choices
         };
+    }
+
+    /// Moves to the question `delta` away; at either end it stays where it is, focus included.
+    fn step(&mut self, delta: isize) {
+        let index = self
+            .current
+            .saturating_add_signed(delta)
+            .min(self.questions.len() - 1);
+        if index != self.current {
+            self.go_to(index);
+        }
     }
 
     /// The first question without an answer from the current one on, wrapping around.
@@ -696,20 +707,25 @@ impl App {
                     update: Box::new(update),
                 });
             }
-            Update::Saved { label, message } => {
+            Update::Saved {
+                label,
+                message,
+                ticket,
+            } => {
                 self.pin_selection();
-                self.answer_saved(&message);
+                self.answer_saved(&message, ticket);
                 self.upsert(*message);
                 self.say(label);
             }
             Update::Rejected {
-                id,
                 label,
                 error,
                 current,
+                ticket,
             } => {
                 self.pin_selection();
-                if matches!(&self.mode, Mode::Answer(form) if form.id == id && form.sending.is_some())
+                if ticket.is_some()
+                    && matches!(&self.mode, Mode::Answer(form) if form.sending == ticket)
                 {
                     self.mode = Mode::Normal;
                 }
@@ -872,6 +888,7 @@ impl App {
             Outcome::Nothing => return None,
         };
         Some(Effect::Job(Job {
+            ticket: None,
             id: id.to_string(),
             label,
             request,
@@ -948,6 +965,7 @@ impl App {
             KeyCode::Char('d') => {
                 let message = self.open_selected("mark done")?;
                 return Some(Effect::Job(Job {
+                    ticket: None,
                     id: message.id.clone(),
                     label: "Marked done".into(),
                     request: Request::Answer(AnswerRequest {
@@ -960,6 +978,7 @@ impl App {
             KeyCode::Char('x') => {
                 let message = self.open_selected("dismiss")?;
                 return Some(Effect::Job(Job {
+                    ticket: None,
                     id: message.id.clone(),
                     label: "Dismissed".into(),
                     request: Request::Patch(PatchRequest {
@@ -992,8 +1011,8 @@ impl App {
             self.warn("No question to answer: d marks it done, r reviews it");
             return None;
         }
-        if message.status == Status::Done && current_question(&message).is_none() {
-            self.warn("Every question is answered and the message is done");
+        if message.status == Status::Done {
+            self.warn("The message is done: its answers went out with it");
             return None;
         }
         self.mode = Mode::Answer(Answering::open(&message));
@@ -1011,8 +1030,8 @@ impl App {
         let has_choices = !form.question().choices.is_empty();
         let focus = form.focus;
         match key.code {
-            KeyCode::Left => form.go_to(form.current.saturating_sub(1)),
-            KeyCode::Right => form.go_to(form.current + 1),
+            KeyCode::Left => form.step(-1),
+            KeyCode::Right => form.step(1),
             KeyCode::Esc if focus == Focus::Choices || !has_choices => return None,
             KeyCode::Esc => form.focus = Focus::Choices,
             KeyCode::Tab if has_choices => {
@@ -1083,31 +1102,29 @@ impl App {
         } else {
             "Answered"
         };
+        let ticket = self.next_token;
+        self.next_token += 1;
         let job = Job {
             id: form.id.clone(),
             label: label.into(),
             request: Request::Answer(AnswerRequest {
                 if_version: Some(form.version),
-                answers: vec![answer.clone()],
+                answers: vec![answer],
                 done,
             }),
+            ticket: Some(ticket),
         };
-        form.sending = Some(answer);
+        form.sending = Some(ticket);
         self.mode = Mode::Answer(form);
         Some(Effect::Job(job))
     }
 
     /// Moves the answer form on once the server has saved the answer it sent.
-    fn answer_saved(&mut self, message: &Message) {
+    fn answer_saved(&mut self, message: &Message, ticket: Option<u64>) {
         let Mode::Answer(form) = &mut self.mode else {
             return;
         };
-        let ours = form.id == message.id
-            && form
-                .sending
-                .as_ref()
-                .is_some_and(|sent| message.answers.contains(sent));
-        if ours && !form.saved(message) {
+        if ticket.is_some() && form.sending == ticket && !form.saved(message) {
             self.mode = Mode::Normal;
         }
     }
@@ -1128,6 +1145,7 @@ impl App {
                     return None;
                 };
                 return Some(Effect::Job(Job {
+                    ticket: None,
                     id: forward.id.clone(),
                     label: format!("Forwarded to {target}"),
                     request: Request::Patch(PatchRequest {
@@ -1277,6 +1295,7 @@ impl App {
         self.say(format!("Sending to {}…", mentions(&outgoing.recipients)));
         self.sending.insert(token, outgoing);
         Effect::Job(Job {
+            ticket: None,
             id: String::new(),
             label: String::new(),
             request,
