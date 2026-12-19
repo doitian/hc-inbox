@@ -372,11 +372,12 @@ fn without_raw_html(markdown: &str) -> Option<String> {
     None
 }
 
-/// A link to `url` that shows it, with the characters that would end the link escaped.
+/// A link to `url` that shows it. The destination escapes the characters that would end the
+/// link, and `&`, so an entity such as `&amp;` in the URL is kept as written.
 fn link(url: &str) -> String {
     let mut destination = String::with_capacity(url.len());
     for c in url.chars() {
-        if matches!(c, '\\' | '<' | '>') {
+        if matches!(c, '\\' | '<' | '>' | '&') {
             destination.push('\\');
         }
         destination.push(c);
@@ -693,7 +694,7 @@ mod tests {
             "id": "msg_x", "version": 2, "status": "done", "resolution": "answered",
             "source": "cli", "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
             "subscribers": [{ "kind": "user" }], "labels": ["ops"],
-            "url": "https://ci.example/1?a=<b>",
+            "url": "https://ci.example/1?a=<b>&x",
             "title": "Deploy *failed*", "body": "It **broke**.\n",
             "questions": [{ "id": "q1", "prompt": "Roll back?", "context": "See `log`.",
                             "choices": ["Roll back", "Wait"], "recommended": "Roll back" }],
@@ -714,7 +715,7 @@ mod tests {
             "# Deploy \\*failed\\*\n\n- **ID:** `msg_x`\n- **Version:** 2\n",
             "- **Status:** done (answered)\n",
             "- **From:** hc:t12 (fix-login)\n",
-            "- **URL:** [https://ci.example/1?a=\\<b\\>](<https://ci.example/1?a=\\<b\\>>)\n",
+            "- **URL:** [https://ci.example/1?a=\\<b\\>\\&x](<https://ci.example/1?a=\\<b\\>\\&x>)\n",
             "- **Labels:** `ops`\n",
             "## Body\n\n> It **broke**.\n",
             "### q1: Roll back?\n\n> See `log`.\n\n- [ ] Roll back _(recommended)_\n- [x] Wait\n",
@@ -863,6 +864,30 @@ mod tests {
         let mut html = String::new();
         pulldown_cmark::html::push_html(&mut html, Parser::new_ext(&text, Options::ENABLE_TABLES));
         (text, html)
+    }
+
+    #[test]
+    fn a_link_goes_to_the_url_it_shows() {
+        use pulldown_cmark::{Event, Tag};
+        for url in [
+            "https://example.org/search?query=AT&amp;T",
+            "https://x.y/a&#47;b?c=1&d=2",
+            r"https://x.y/<a>\b c",
+            "https://x.y/[a](b)*_`",
+        ] {
+            let mut destinations = Vec::new();
+            let mut label = String::new();
+            let markdown = link(url);
+            for event in Parser::new(&markdown) {
+                match event {
+                    Event::Start(Tag::Link { dest_url, .. }) => destinations.push(dest_url),
+                    Event::Text(text) => label.push_str(&text),
+                    _ => {}
+                }
+            }
+            assert_eq!(destinations, [url.into()], "{markdown}");
+            assert_eq!(label, url, "{markdown}");
+        }
     }
 
     #[test]
