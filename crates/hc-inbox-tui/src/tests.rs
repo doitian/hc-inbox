@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::app::{App, Connection, Effect, Mode, mention};
 use crate::review::{Decision, ReviewEvent, Verdict};
-use crate::worker::{Agent, Job, Published, Request, SendFailed, Update};
+use crate::worker::{Agent, Job, Request, SendFailed, Update};
 
 fn message(id: &str, updated: &str, extra: serde_json::Value) -> Message {
     let mut value = json!({
@@ -737,7 +737,7 @@ struct Sent {
     token: u64,
     message: hc_inbox_proto::PublishRequest,
     to: Vec<hc_inbox_proto::Address>,
-    published: Option<Published>,
+    published: Option<String>,
 }
 
 fn sent(effect: Option<Effect>) -> Sent {
@@ -914,14 +914,57 @@ fn a_terminal_address_and_its_agent_are_one_recipient() {
 }
 
 #[test]
+fn a_send_before_hc_lists_the_agents_waits_to_name_its_recipients() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\n\x1b");
+    assert!(matches!(press(&mut app, "c"), Some(Effect::LoadAgents)));
+    press(&mut app, "@hc:t3\n");
+    assert_eq!(
+        chat(&app).recipients.len(),
+        2,
+        "unknown yet: t3 is the bot's terminal"
+    );
+    assert!(press(&mut app, "hello\n").is_none(), "held");
+    assert_eq!(chat(&app).text, "");
+    assert!(press(&mut app, "again\n").is_none());
+    assert!(app.notice.as_ref().unwrap().error, "one is held at a time");
+    assert_eq!(chat(&app).text, "again", "the draft is kept");
+
+    press(&mut app, "\x1b");
+    let held = sent(app.update(Update::Agents(Ok(chat_agents()))));
+    assert_eq!(held.message.body, "hello");
+    assert_eq!(
+        held.to,
+        ["bot:triage".parse().unwrap()],
+        "the bot hears it once"
+    );
+
+    let mut app = open_chat();
+    press(&mut app, "\x1b");
+    press(&mut app, "c");
+    press(&mut app, "@hc:t3\nhello\n");
+    let held = sent(app.update(Update::Agents(Err("no hc".into()))));
+    assert_eq!(
+        held.to,
+        ["hc:t3".parse().unwrap()],
+        "without a list it goes as typed"
+    );
+
+    let mut app = open_chat();
+    press(&mut app, "\x1b");
+    press(&mut app, "c@bot:triage\n");
+    assert!(
+        press(&mut app, "no terminal to name\n").is_some(),
+        "only hc addresses wait"
+    );
+}
+
+#[test]
 fn a_failed_send_is_kept_and_ctrl_r_sends_it_again() {
     let mut app = open_chat();
     let first = sent(press(&mut app, "@tri\nfirst try\n"));
     assert_eq!(chat(&app).text, "");
-    let published = Published {
-        id: "m9".into(),
-        version: 1,
-    };
+    let published = "m9".to_string();
     app.update(Update::Sent {
         token: first.token,
         result: Err(SendFailed {
@@ -949,7 +992,7 @@ fn a_failed_send_is_kept_and_ctrl_r_sends_it_again() {
         }),
     });
     assert_eq!(
-        app.unsent[0].published.as_ref().map(|p| p.id.as_str()),
+        app.unsent[0].published.as_deref(),
         Some("m9"),
         "what a try published is never forgotten"
     );

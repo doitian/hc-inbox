@@ -394,7 +394,9 @@ It leaves out terminals that report no status, such as a plain shell, which woul
 bot is offered all the same. `enter` or `tab` takes the highlighted one out of the text and adds it to the recipients.
 `@bot:<name>` or `@hc:<terminal>` adds that address, such as a bot that is not running. A recipient is kept once: an
 `hc` address naming a listed terminal, by address or name, becomes that agent's own address, also for recipients added
-before the list arrived, so a bot's terminal and the bot are one recipient and it hears each message once.
+before the list arrived, so a bot's terminal and the bot are one recipient and it hears each message once. A message
+sent while hc is still listing, to an `hc` address the list may name otherwise, is held and sent once the list arrives,
+to the recipients as it names them (as typed if hc fails); one is held at a time.
 
 `enter` otherwise sends the text to every recipient as one message, the text as its body and its first line, cut to 72
 characters, as its title. The TUI publishes it from `user`, source `tui`, status `done` and the user as its only
@@ -402,8 +404,9 @@ subscriber, so it waits on nobody in the inbox and no forward rule takes it, the
 `PATCH` (`add_subscriber` each, `set_resolution` `forwarded`), which delivers it to each. A bot acts on a message the
 user forwarded to it, so it takes a chat message as its own. The text clears and the recipients stay for the next
 message. A send that fails is kept, with the id of the message when the publish went through, and the box shows it as
-unsent: `ctrl-r` sends the oldest again (only the forward, once published), leaving the draft alone, and `ctrl-x` drops
-it. `backspace` in an empty box drops the last recipient. `esc` closes the box; it opens again with the same recipients.
+unsent: `ctrl-r` sends the oldest again, leaving the draft alone, and `ctrl-x` drops it. Once published, a try reads the
+message and forwards it, at the version it read, only to the recipients it hasn't been forwarded to; a message already
+forwarded to all of them, by a try whose answer was lost, counts as sent and nothing is delivered again. `backspace` in an empty box drops the last recipient. `esc` closes the box; it opens again with the same recipients.
 Long text wraps by display width, and when the box is full it shows the end of the text, where the cursor is, above
 rows kept for the list. A reply from a recipient goes, as any reply does, to the other recipients and is kept in the
 message's history.

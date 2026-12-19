@@ -38,23 +38,16 @@ pub enum Request {
         token: u64,
         message: Box<PublishRequest>,
         to: Vec<Address>,
-        /// The message an earlier try published but didn't forward: only the forward is left.
-        published: Option<Published>,
+        /// The id of the message an earlier try published: only the forward may be left.
+        published: Option<String>,
     },
-}
-
-/// A message as it was published, by id and version.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Published {
-    pub id: String,
-    pub version: u64,
 }
 
 /// Why a [`Request::Send`] failed, and what it published before it did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendFailed {
     pub error: String,
-    pub published: Option<Published>,
+    pub published: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,37 +197,49 @@ fn send(
     client: &Client,
     message: &PublishRequest,
     to: &[Address],
-    published: Option<Published>,
+    published: Option<String>,
 ) -> Result<Message, SendFailed> {
-    let published = match published {
-        Some(published) => published,
-        None => {
-            let message = client.publish(message).map_err(|err| SendFailed {
-                error: err.to_string(),
-                published: None,
-            })?;
-            Published {
-                id: message.id,
-                version: message.version,
-            }
-        }
+    let current = match published {
+        Some(id) => client.get(&id).map_err(failed(Some(id)))?,
+        None => client.publish(message).map_err(failed(None))?,
     };
-    let ops = to
+    let id = current.id.clone();
+    forward(client, current, to).map_err(failed(Some(id)))
+}
+
+fn failed(published: Option<String>) -> impl FnOnce(hc_inbox_proto::client::Error) -> SendFailed {
+    move |err| SendFailed {
+        error: err.to_string(),
+        published,
+    }
+}
+
+/// Forwards `current` to those of `to` it hasn't been forwarded to yet, against the version
+/// read, so a try after one whose forward went through but whose answer was lost sends
+/// nothing again.
+fn forward(
+    client: &Client,
+    current: Message,
+    to: &[Address],
+) -> hc_inbox_proto::client::Result<Message> {
+    let forwarded = current.resolution == Some(Resolution::Forwarded);
+    let missing: Vec<Op> = to
         .iter()
+        .filter(|address| !(forwarded && current.has_subscriber(address)))
         .cloned()
         .map(Op::AddSubscriber)
-        .chain([Op::SetResolution(Resolution::Forwarded)])
         .collect();
+    if forwarded && missing.is_empty() {
+        return Ok(current);
+    }
     let request = PatchRequest {
-        if_version: published.version,
-        ops,
+        if_version: current.version,
+        ops: missing
+            .into_iter()
+            .chain([Op::SetResolution(Resolution::Forwarded)])
+            .collect(),
     };
-    client
-        .patch(&published.id, &request)
-        .map_err(|err| SendFailed {
-            error: err.to_string(),
-            published: Some(published),
-        })
+    client.patch(&current.id, &request)
 }
 
 fn conflict(current: Message) -> hc_inbox_proto::client::Error {

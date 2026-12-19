@@ -12,7 +12,7 @@ use hc_inbox_proto::{
 use hc_inbox_server::{Config, Server};
 use hc_inbox_tui::app::{App, Effect};
 use hc_inbox_tui::review::{self, ReviewEvent, Verdict};
-use hc_inbox_tui::worker::{self, Job, Published, Request, Update};
+use hc_inbox_tui::worker::{self, Job, Request, Update};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::oneshot;
 
@@ -254,55 +254,137 @@ async fn the_chat_box_sends_one_message_to_every_recipient() {
     assert!(bot.contains("send triage -"), "{bot}");
 }
 
+/// An app with the chat box open, `t7` picked, and the job of sending `text` to it.
+fn chat_to_t7(text: &str) -> (App, Job) {
+    let mut app = App::new(false);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.update(Update::Agents(Ok(serde_json::from_value(
+        serde_json::json!([{ "address": "t7", "status": "idle" }]),
+    )
+    .unwrap())));
+    let mut effect = None;
+    for c in format!("@t7\n{text}\n").chars() {
+        let code = if c == '\n' {
+            KeyCode::Enter
+        } else {
+            KeyCode::Char(c)
+        };
+        effect = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    let Some(Effect::Job(job)) = effect else {
+        panic!("enter sends the text");
+    };
+    (app, job)
+}
+
+fn token(job: &Job) -> u64 {
+    match &job.request {
+        Request::Send { token, .. } => *token,
+        other => panic!("expected a send, got {other:?}"),
+    }
+}
+
+/// Tells `app` its send failed after publishing `id`, then takes the job `ctrl-r` makes of it.
+fn fail_and_retry(app: &mut App, job: &Job, id: &str) -> Job {
+    app.update(Update::Sent {
+        token: token(job),
+        result: Err(worker::SendFailed {
+            error: "the connection dropped".into(),
+            published: Some(id.to_string()),
+        }),
+    });
+    assert_eq!(app.unsent.len(), 1);
+    match app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)) {
+        Some(Effect::Job(retry)) => retry,
+        other => panic!("ctrl-r sends it again, got {other:?}"),
+    }
+}
+
+async fn run(
+    jobs: &mpsc::Sender<Job>,
+    updates: &Arc<std::sync::Mutex<Receiver<Update>>>,
+    job: Job,
+) -> Update {
+    jobs.send(job).unwrap();
+    next(updates).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_send_that_published_only_forwards_when_tried_again() {
+async fn a_retry_after_a_forward_whose_answer_was_lost_sends_nothing_again() {
     let server = TestServer::start().await;
     let (jobs, queued) = mpsc::channel();
     let (send, receive) = mpsc::channel();
     let endpoint = server.endpoint();
     std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
     let updates = shared(receive);
-    let first = server
-        .publish(PublishRequest {
-            status: Some(Status::Done),
-            subscribers: vec![Address::user()],
-            ..pending("ship it")
-        })
-        .await;
-    let send = |version| Job {
-        id: String::new(),
-        label: String::new(),
-        request: Request::Send {
-            token: version,
-            message: Box::new(pending("never published")),
-            to: vec![Address::new(AddressKind::Hc, "t7")],
-            published: Some(Published {
-                id: first.id.clone(),
-                version,
-            }),
-        },
-    };
 
-    jobs.send(send(first.version + 1)).unwrap();
+    let (mut app, job) = chat_to_t7("ship it");
     let Update::Sent {
-        result: Err(failed),
+        result: Ok(forwarded),
         ..
-    } = next(&updates).await
+    } = run(&jobs, &updates, job.clone()).await
     else {
-        panic!("a forward against the wrong version fails");
+        panic!("the send goes through");
     };
-    assert_eq!(failed.published.unwrap().id, first.id, "the id is kept");
-
-    jobs.send(send(first.version)).unwrap();
+    let retry = fail_and_retry(&mut app, &job, &forwarded.id);
+    let update = run(&jobs, &updates, retry).await;
     let Update::Sent {
         result: Ok(message),
         ..
-    } = next(&updates).await
+    } = &update
     else {
-        panic!("the forward goes through");
+        panic!("the retry finds it forwarded: {update:?}");
     };
-    assert_eq!(message.id, first.id);
+    assert_eq!(message.version, forwarded.version, "nothing changed");
+    let stored = server.client().get(&forwarded.id).await.unwrap();
+    assert_eq!(
+        stored.history.len(),
+        forwarded.history.len(),
+        "no second forward"
+    );
+    app.update(update);
+    assert!(app.unsent.is_empty());
+    assert!(!app.notice.as_ref().unwrap().error);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_after_a_publish_forwards_what_was_published() {
+    let server = TestServer::start().await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let (mut app, job) = chat_to_t7("ship it");
+    let Request::Send { message, .. } = &job.request else {
+        unreachable!();
+    };
+    let published = server.publish((**message).clone()).await;
+    let changed = server
+        .client()
+        .patch(
+            &published.id,
+            &hc_inbox_proto::PatchRequest {
+                if_version: published.version,
+                ops: vec![hc_inbox_proto::Op::AddLabel("seen".into())],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(changed.version > published.version);
+
+    let retry = fail_and_retry(&mut app, &job, &published.id);
+    let Update::Sent {
+        result: Ok(message),
+        ..
+    } = run(&jobs, &updates, retry).await
+    else {
+        panic!("the retry forwards it at its current version");
+    };
+    assert_eq!(message.id, published.id);
     assert_eq!(message.resolution, Some(Resolution::Forwarded));
+    assert!(message.has_subscriber(&Address::new(AddressKind::Hc, "t7")));
     let all = server
         .client()
         .list(&hc_inbox_proto::ListQuery::default())

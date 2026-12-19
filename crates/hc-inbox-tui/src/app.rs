@@ -12,7 +12,7 @@ use hc_inbox_proto::{
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::review::{self, Outcome, ReviewEvent};
-use crate::worker::{Agent, Job, Published, Request, SendFailed, Update};
+use crate::worker::{Agent, Job, Request, SendFailed, Update};
 
 #[derive(Debug)]
 pub enum Effect {
@@ -163,26 +163,11 @@ impl Chat {
             .collect()
     }
 
-    /// `address` as the agent list names it: an hc terminal, by address or name, of a listed
-    /// agent becomes that agent's target, so a bot's terminal is the bot.
-    fn canonical(&self, address: Address) -> Address {
-        let Some(Ok(agents)) = &self.agents else {
-            return address;
-        };
-        if address.kind != AddressKind::Hc {
-            return address;
-        }
-        let terminal = address.address.as_deref();
-        agents
-            .iter()
-            .find(|agent| {
-                Some(agent.address.as_str()) == terminal || agent.name.as_deref() == terminal
-            })
-            .map_or(address, Agent::target)
-    }
-
     fn add(&mut self, address: Address) {
-        let address = self.canonical(address);
+        let address = match &self.agents {
+            Some(Ok(agents)) => canonical(agents, address),
+            _ => address,
+        };
         if !self.recipients.iter().any(|r| r.same_target(&address)) {
             self.recipients.push(address);
         }
@@ -190,11 +175,17 @@ impl Chat {
 
     /// Takes in the agent list, naming the recipients added before it as it does.
     fn listed(&mut self, agents: Result<Vec<Agent>, String>) {
+        if let Ok(agents) = &agents {
+            self.recipients = canonical_all(agents, std::mem::take(&mut self.recipients));
+        }
         self.agents = Some(agents);
         self.cursor = 0;
-        for address in std::mem::take(&mut self.recipients) {
-            self.add(address);
-        }
+    }
+
+    /// Whether a recipient is an hc terminal that may be a listed agent's, such as a bot's,
+    /// while hc is still listing them.
+    fn unresolved(&self, recipients: &[Address]) -> bool {
+        self.agents.is_none() && recipients.iter().any(|r| r.kind == AddressKind::Hc)
     }
 
     /// The highlighted candidate, else the `@` word read as an address (`@bot:triage`,
@@ -219,6 +210,31 @@ impl Chat {
         self.cursor = 0;
         true
     }
+}
+
+/// `address` as the agent list names it: an hc terminal, by address or name, of a listed agent
+/// becomes that agent's target, so a bot's terminal is the bot.
+fn canonical(agents: &[Agent], address: Address) -> Address {
+    if address.kind != AddressKind::Hc {
+        return address;
+    }
+    let terminal = address.address.as_deref();
+    agents
+        .iter()
+        .find(|agent| Some(agent.address.as_str()) == terminal || agent.name.as_deref() == terminal)
+        .map_or(address, Agent::target)
+}
+
+/// Each of `recipients` as the agent list names it, once.
+fn canonical_all(agents: &[Agent], recipients: Vec<Address>) -> Vec<Address> {
+    let mut all: Vec<Address> = Vec::new();
+    for address in recipients {
+        let address = canonical(agents, address);
+        if !all.iter().any(|r| r.same_target(&address)) {
+            all.push(address);
+        }
+    }
+    all
 }
 
 fn mention_start(text: &str) -> usize {
@@ -261,7 +277,7 @@ pub struct Outgoing {
     pub text: String,
     pub recipients: Vec<Address>,
     /// What an earlier try published, so trying again only forwards it.
-    pub published: Option<Published>,
+    pub published: Option<String>,
 }
 
 /// The text as a message from the user, published done with the user as its only subscriber,
@@ -307,6 +323,9 @@ pub struct App {
     chat_recipients: Vec<Address>,
     /// Chat messages the server hasn't confirmed yet, by token.
     sending: HashMap<u64, Outgoing>,
+    /// A chat message to an hc terminal that may be an agent's under another address, such as a
+    /// bot's, held until hc has listed the agents.
+    held: Option<Outgoing>,
     /// Chat messages that failed, oldest first, for `ctrl-r` in the chat box to send again.
     pub unsent: Vec<Outgoing>,
 }
@@ -326,6 +345,7 @@ impl App {
             detail_scroll: 0,
             chat_recipients: Vec::new(),
             sending: HashMap::new(),
+            held: None,
             unsent: Vec::new(),
         }
     }
@@ -456,17 +476,28 @@ impl App {
                 }
             }
             Update::Review(event) => return self.review_event(event),
-            Update::Agents(agents) => match &mut self.mode {
-                Mode::Forward(forward) => {
-                    forward.agents = Some(agents);
-                    forward.cursor = 0;
+            Update::Agents(agents) => {
+                let held = self.held.take().map(|mut outgoing| {
+                    if let Ok(agents) = &agents {
+                        outgoing.recipients = canonical_all(agents, outgoing.recipients);
+                    }
+                    outgoing
+                });
+                match &mut self.mode {
+                    Mode::Forward(forward) => {
+                        forward.agents = Some(agents);
+                        forward.cursor = 0;
+                    }
+                    Mode::Chat(chat) => {
+                        chat.listed(agents);
+                        self.chat_recipients = chat.recipients.clone();
+                    }
+                    _ => {}
                 }
-                Mode::Chat(chat) => {
-                    chat.listed(agents);
-                    self.chat_recipients = chat.recipients.clone();
+                if let Some(outgoing) = held {
+                    return Some(self.send(outgoing));
                 }
-                _ => {}
-            },
+            }
             Update::Sent { token, result } => self.sent(token, result),
         }
         None
@@ -902,9 +933,9 @@ impl App {
             KeyCode::Char('r') if control => {
                 if self.unsent.is_empty() {
                     self.say("Nothing unsent");
-                } else {
+                } else if self.may_submit(&chat, &self.unsent[0].recipients.clone()) {
                     let outgoing = self.unsent.remove(0);
-                    effect = Some(self.send(outgoing));
+                    effect = self.submit(&chat, outgoing);
                 }
             }
             KeyCode::Char('x') if control => {
@@ -945,12 +976,41 @@ impl App {
             self.warn("No recipient: type @ to add one");
             return None;
         }
+        if !self.may_submit(chat, &chat.recipients) {
+            return None;
+        }
         let outgoing = Outgoing {
             text: std::mem::take(&mut chat.text),
             recipients: chat.recipients.clone(),
             published: None,
         };
         chat.cursor = 0;
+        self.submit(chat, outgoing)
+    }
+
+    /// Whether a message to `recipients` can go now or be held; one is held at a time.
+    fn may_submit(&mut self, chat: &Chat, recipients: &[Address]) -> bool {
+        if self.held.is_some() && chat.unresolved(recipients) {
+            self.warn("Still waiting for hc to list the agents; try again in a moment");
+            return false;
+        }
+        true
+    }
+
+    /// Sends `outgoing` with its recipients as the agent list names them, or holds it until hc
+    /// has listed them, so an agent never hears it twice under two addresses.
+    fn submit(&mut self, chat: &Chat, mut outgoing: Outgoing) -> Option<Effect> {
+        if chat.unresolved(&outgoing.recipients) {
+            self.say(format!(
+                "Sending to {} once hc lists the agents…",
+                mentions(&outgoing.recipients)
+            ));
+            self.held = Some(outgoing);
+            return None;
+        }
+        if let Some(Ok(agents)) = &chat.agents {
+            outgoing.recipients = canonical_all(agents, outgoing.recipients);
+        }
         Some(self.send(outgoing))
     }
 
