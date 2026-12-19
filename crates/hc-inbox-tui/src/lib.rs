@@ -15,7 +15,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use hc_inbox_proto::Endpoint;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+};
+use ratatui::crossterm::execute;
 
 use crate::app::{App, Effect};
 use crate::worker::{Job, Update};
@@ -63,9 +66,30 @@ pub fn run(options: Options) -> Result<()> {
         });
     }
     let mut terminal = ratatui::init();
+    let paste = BracketedPaste::enable();
     let result = event_loop(&mut terminal, &options, &received, &updates, &jobs);
+    drop(paste);
     ratatui::restore();
     result
+}
+
+/// Keeps the terminal reporting a paste as one event rather than as the keys it contains, so its
+/// newlines cannot send an answer, chat or forward.
+struct BracketedPaste;
+
+impl BracketedPaste {
+    fn enable() -> Self {
+        // Best effort: legacy Windows consoles lack bracketed paste, and refusing to start
+        // there would be worse than the paste hazard.
+        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+        Self
+    }
+}
+
+impl Drop for BracketedPaste {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    }
 }
 
 fn event_loop(
@@ -102,6 +126,10 @@ fn event_loop(
                 {
                     return Ok(());
                 }
+            }
+            Event::Paste(text) => {
+                redraw = true;
+                app.handle_paste(&text);
             }
             Event::Resize(..) => redraw = true,
             _ => {}

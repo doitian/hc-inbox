@@ -293,6 +293,85 @@ fn tab_moves_between_the_choices_and_the_note_which_takes_any_key() {
 }
 
 #[test]
+fn pasting_into_a_text_box_inserts_the_text_instead_of_its_keys() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n\t");
+    app.handle_paste(
+        "first line\r\nsecond line\rthird\tfourth\u{2028}fifth\u{2029}sixth\u{85}seventh\x07",
+    );
+    assert_eq!(
+        form(&app).entry().note,
+        "first line second line third fourth fifth sixth seventh"
+    );
+    assert!(matches!(app.mode, Mode::Answer(_)));
+    let request = answer_request(press(&mut app, "\n"));
+    assert_eq!(
+        request.answers[0].note.as_deref(),
+        Some("first line second line third fourth fifth sixth seventh")
+    );
+    app.handle_paste("late");
+    assert_eq!(
+        form(&app).entry().note,
+        "first line second line third fourth fifth sixth seventh",
+        "pasting waits for the server to save the answer"
+    );
+
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n");
+    app.handle_paste("ignored while choosing");
+    assert_eq!(form(&app).entry().other, "");
+    assert_eq!(form(&app).entry().note, "");
+    press(&mut app, "j ");
+    app.handle_paste("other\nanswer");
+    assert_eq!(form(&app).entry().other, "other answer");
+    assert_eq!(form(&app).focus, Focus::Other);
+
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n");
+    press(&mut app, "j ");
+    app.handle_paste("\n");
+    assert_eq!(form(&app).entry().other, " ");
+    assert!(
+        press(&mut app, "\n").is_none(),
+        "blank other text cannot send"
+    );
+    assert_eq!(form(&app).focus, Focus::Other);
+
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n");
+    app.handle_key(key(KeyCode::Right));
+    app.handle_paste("free\ntext");
+    assert_eq!(form(&app).entry().other, "free text");
+}
+
+#[test]
+fn pasting_into_the_chat_box_or_forward_filter_does_not_send() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\n");
+    app.handle_paste("line one\nline two");
+    assert_eq!(chat(&app).text, "line one line two");
+    assert_eq!(chat(&app).recipients, ["bot:triage".parse().unwrap()]);
+
+    let mut app = app_with(vec![rollback()]);
+    assert!(matches!(press(&mut app, "f"), Some(Effect::LoadAgents)));
+    app.update(Update::Agents(Ok(chat_agents())));
+    app.handle_paste("fix\r\nlogin");
+    let Mode::Forward(forward) = &app.mode else {
+        panic!("still forwarding");
+    };
+    assert_eq!(forward.query, "fix login");
+
+    let mut app = app_with(vec![rollback()]);
+    app.handle_paste("qx\nd");
+    assert_eq!(
+        app.mode,
+        Mode::Normal,
+        "pasting in the list acts on no keys"
+    );
+    assert_eq!(app.selected().unwrap().status, Status::Pending);
+}
+
+#[test]
 fn left_and_right_move_between_questions_and_keep_what_was_typed() {
     let mut app = app_with(vec![rollback()]);
     press(&mut app, "\n");
