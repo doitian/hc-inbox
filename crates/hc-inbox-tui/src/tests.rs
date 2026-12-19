@@ -611,7 +611,10 @@ fn a_done_message_does_not_open_the_answer_form() {
     let mut app = app_with(vec![done]);
     press(&mut app, "a\n");
     assert_eq!(app.mode, Mode::Normal);
-    assert!(app.notice.as_ref().unwrap().text.contains("done"));
+    assert_eq!(
+        app.notice.as_ref().unwrap().text,
+        "Cannot answer: the message is already done"
+    );
 }
 
 #[test]

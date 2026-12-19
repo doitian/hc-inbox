@@ -1012,7 +1012,7 @@ impl App {
             return None;
         }
         if message.status == Status::Done {
-            self.warn("The message is done: its answers went out with it");
+            self.warn("Cannot answer: the message is already done");
             return None;
         }
         self.mode = Mode::Answer(Answering::open(&message));
