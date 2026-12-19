@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "hc-bot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "hc-inbox-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "hc-inbox-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "hc-inbox-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "hc-inbox-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
