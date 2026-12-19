@@ -24,6 +24,11 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 pub enum Request {
     Answer(AnswerRequest),
     Patch(PatchRequest),
+    /// The user dismisses version `if_version`: an answer with `dismiss`, so whoever waits on the message is told.
+    /// A server from before `dismiss` gets the `PATCH` that dismissed until then, which tells nobody.
+    Dismiss {
+        if_version: u64,
+    },
     /// A reply to version `if_version`, then, when `finish` is set, the message finished with
     /// no further answers. Replies take no version, so the message is read first: a newer
     /// version is a conflict, and so is a change between the reply and the finish.
@@ -207,6 +212,27 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
     match &job.request {
         Request::Answer(answer) => client.answer(&job.id, answer),
         Request::Patch(patch) => client.patch(&job.id, patch),
+        Request::Dismiss { if_version } => {
+            let dismissal = AnswerRequest {
+                if_version: Some(*if_version),
+                answers: Vec::new(),
+                done: false,
+                dismiss: true,
+            };
+            match client.answer(&job.id, &dismissal) {
+                Err(err) if predates_dismiss(&err) => client.patch(
+                    &job.id,
+                    &PatchRequest {
+                        if_version: *if_version,
+                        ops: vec![
+                            Op::SetStatus(Status::Done),
+                            Op::SetResolution(Resolution::Dismissed),
+                        ],
+                    },
+                ),
+                result => result,
+            }
+        }
         Request::Reply {
             reply,
             if_version,
@@ -229,11 +255,21 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
                     if_version: Some(replied.version),
                     answers: Vec::new(),
                     done: true,
+                    dismiss: false,
                 },
             )
         }
         Request::Send { .. } => unreachable!("serve_jobs sends these"),
     }
+}
+
+/// Whether `err` is how a server from before `dismiss` refuses a dismissal: it drops the key it doesn't know, and
+/// what is left neither answers nor finishes. No other refusal, conflict or lost connection counts.
+fn predates_dismiss(err: &hc_inbox_proto::client::Error) -> bool {
+    matches!(
+        err,
+        hc_inbox_proto::client::Error::Api { status: 422, error, .. } if error == "no answers"
+    )
 }
 
 fn send(

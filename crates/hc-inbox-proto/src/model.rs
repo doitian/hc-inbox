@@ -265,6 +265,16 @@ pub enum ReviewRequest {
 }
 
 impl ReviewRequest {
+    /// The terminal plannotator-tui sends the review's feedback to itself, if the request names one.
+    pub fn terminal(&self) -> Option<&str> {
+        match self {
+            ReviewRequest::File { terminal, .. } | ReviewRequest::Diff { terminal, .. } => {
+                terminal.as_deref()
+            }
+            ReviewRequest::Last { terminal, .. } => Some(terminal),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
             ReviewRequest::File { path, .. } if path.is_empty() => {
@@ -310,13 +320,17 @@ impl ReviewRequest {
     }
 }
 
-/// A reply in a message's thread, built for every subscriber except the user.
+/// A reply in a message's thread, built for the message's sender and its subscribers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reply {
     pub in_reply_to: String,
     pub from: Address,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_sender: Option<Address>,
+    /// How the reply finished the message: `answered` or `dismissed`. Absent from a reply that leaves it open. A
+    /// dismissal carries no `answers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<Resolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<Answer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,6 +363,9 @@ pub enum HistoryEvent {
     Answered {
         answers: Vec<Answer>,
         done: bool,
+        /// Whether it finished the message as `dismissed` rather than `answered`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dismissed: bool,
     },
     Replied {
         reply: Reply,
@@ -438,6 +455,12 @@ impl Message {
         self.subscribers
             .iter()
             .any(|subscriber| subscriber.same_target(address))
+    }
+
+    /// Whether the sender is told that the user finished the message even by a reply that carries nothing else. It
+    /// is when it asked the user for something: a question or a review.
+    pub fn sender_awaits(&self) -> bool {
+        !self.questions.is_empty() || self.review.is_some()
     }
 
     /// The message without its history, as lists and events carry it.
@@ -612,6 +635,30 @@ mod tests {
         let back: Message =
             serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
         assert_eq!(back, message);
+    }
+
+    #[test]
+    fn entries_and_replies_stored_before_dismissals_still_read() {
+        let stored = serde_json::json!({
+            "at": "2026-01-02T03:04:05Z", "version": 2, "event": "answered", "answers": [], "done": true
+        });
+        let entry: HistoryEntry = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            entry.event,
+            HistoryEvent::Answered {
+                answers: vec![],
+                done: true,
+                dismissed: false
+            }
+        );
+        assert_eq!(serde_json::to_value(&entry).unwrap(), stored);
+
+        let stored = serde_json::json!({
+            "in_reply_to": "msg_x", "from": { "kind": "user" }, "reply_to": "hc-inbox-cli reply msg_x --text …"
+        });
+        let reply: Reply = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(reply.resolution, None);
+        assert_eq!(serde_json::to_value(&reply).unwrap(), stored);
     }
 
     #[test]

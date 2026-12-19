@@ -14,8 +14,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use hc_inbox_proto::terminal::INBOX_PREFIX;
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, Client, Endpoint, HistoryEvent, Message, PublishRequest,
-    Reply, ReplyRequest, Status,
+    Address, AddressKind, Answer, AnswerRequest, Client, Endpoint, HistoryEvent, Message,
+    PublishRequest, Question, Reply, ReplyRequest, Resolution, ReviewRequest, Status,
 };
 use hc_inbox_server::{Config, DeliveryTiming, Server, signature};
 use tokio::net::TcpListener;
@@ -193,6 +193,35 @@ where
     }
 }
 
+fn roll_back() -> Question {
+    Question {
+        id: String::new(),
+        prompt: "Roll back?".into(),
+        context: None,
+        choices: vec!["Roll back".into(), "Wait".into()],
+        recommended: None,
+        multi: false,
+    }
+}
+
+fn answer(question: &str, choice: &str) -> Answer {
+    Answer {
+        question: question.into(),
+        selected: vec![choice.into()],
+        other: None,
+        note: None,
+    }
+}
+
+/// The reply a call of the fake `hc` was asked to type into `terminal`.
+fn typed_reply(call: &Call, terminal: &str) -> Reply {
+    assert_eq!(call.args[..4], ["send", "--json", "--", terminal]);
+    let line = call.args[4]
+        .strip_prefix(INBOX_PREFIX)
+        .expect("the inbox prefix");
+    serde_json::from_str(line).unwrap()
+}
+
 const TRIAGE_RULE: &str = r#"
 [[forward]]
 name = "triage-webhooks"
@@ -234,6 +263,7 @@ async fn a_forwarded_message_and_the_replies_reach_the_bot_and_the_sender() {
                 if_version: message.version,
                 ops: vec![
                     hc_inbox_proto::Op::AddSubscriber(Address::user()),
+                    hc_inbox_proto::Op::AddQuestion(roll_back()),
                     hc_inbox_proto::Op::SetStatus(Status::Pending),
                 ],
             },
@@ -245,6 +275,7 @@ async fn a_forwarded_message_and_the_replies_reach_the_bot_and_the_sender() {
         .answer(
             &message.id,
             &AnswerRequest {
+                answers: vec![answer("q1", "Wait")],
                 done: true,
                 ..Default::default()
             },
@@ -259,9 +290,12 @@ async fn a_forwarded_message_and_the_replies_reach_the_bot_and_the_sender() {
         reply.original_sender,
         Some(Address::new(AddressKind::Hc, "t12"))
     );
-    assert!(
-        inbox.calls("hc").is_empty(),
-        "a user's reply skips the sender"
+    assert_eq!(reply.resolution, Some(Resolution::Answered));
+    let calls = inbox.wait_for_calls("hc", 1).await;
+    assert_eq!(
+        typed_reply(&calls[0], "t12"),
+        reply,
+        "the sender hears the user's answer as the bot does"
     );
 
     client
@@ -275,17 +309,165 @@ async fn a_forwarded_message_and_the_replies_reach_the_bot_and_the_sender() {
         )
         .await
         .unwrap();
-    let calls = inbox.wait_for_calls("hc", 1).await;
-    assert_eq!(calls[0].args[..4], ["send", "--json", "--", "t12"]);
-    let line = calls[0].args[4]
-        .strip_prefix(INBOX_PREFIX)
-        .expect("the inbox prefix");
-    let reply: Reply = serde_json::from_str(line).unwrap();
+    let calls = inbox.wait_for_calls("hc", 2).await;
+    let reply = typed_reply(&calls[1], "t12");
     assert_eq!(reply.text.as_deref(), Some("Rolled back"));
+    assert_eq!(reply.resolution, None);
     assert_eq!(
         inbox.calls("hc-bot").len(),
         2,
         "the bot hears nothing of its own reply"
+    );
+
+    inbox.stop().await;
+}
+
+/// An agent asks the user alone, as `hc-inbox-cli publish --to user --status pending --question …` does, and ends its
+/// turn without watching the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_answer_and_a_dismissal_are_typed_to_the_agent_that_asked() {
+    let inbox = Inbox::start("").await;
+    let client = inbox.client();
+    let ask = |title: &str| PublishRequest {
+        title: title.into(),
+        source: Some("cli".into()),
+        sender: Some(Address::new(AddressKind::Hc, "t1t0")),
+        subscribers: vec![Address::user()],
+        status: Some(Status::Pending),
+        questions: vec![roll_back(), roll_back()],
+        ..Default::default()
+    };
+    let message = client.publish(&ask("Confirm the design")).await.unwrap();
+    assert_eq!(message.status, Status::Pending);
+
+    let one = |question: &str, done| AnswerRequest {
+        answers: vec![answer(question, "Wait")],
+        done,
+        ..Default::default()
+    };
+    client.answer(&message.id, &one("q1", false)).await.unwrap();
+    client.answer(&message.id, &one("q2", true)).await.unwrap();
+    let calls = inbox.wait_for_calls("hc", 1).await;
+    let reply = typed_reply(&calls[0], "t1t0");
+    assert_eq!(reply.in_reply_to, message.id);
+    assert_eq!(reply.from, Address::user());
+    assert_eq!(reply.resolution, Some(Resolution::Answered));
+    assert_eq!(
+        reply.answers,
+        [answer("q1", "Wait"), answer("q2", "Wait")],
+        "every answer, in one reply, once the message is finished"
+    );
+    assert_eq!(
+        inbox.delivered(&message.id, 1).await,
+        [("hc:t1t0".into(), true, true, 1, false)]
+    );
+
+    let dismissed = client.publish(&ask("Never mind")).await.unwrap();
+    client
+        .answer(&dismissed.id, &one("q1", false))
+        .await
+        .unwrap();
+    let dismissed = client
+        .answer(
+            &dismissed.id,
+            &AnswerRequest {
+                dismiss: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dismissed.status, Status::Done);
+    assert_eq!(dismissed.resolution, Some(Resolution::Dismissed));
+    let calls = inbox.wait_for_calls("hc", 2).await;
+    let reply = typed_reply(&calls[1], "t1t0");
+    assert_eq!(reply.in_reply_to, dismissed.id);
+    assert_eq!(reply.resolution, Some(Resolution::Dismissed));
+    assert_eq!(dismissed.answers, [answer("q1", "Wait")]);
+    assert!(
+        reply.answers.is_empty(),
+        "an answer given before dismissing stays on the message and out of the reply"
+    );
+
+    inbox.stop().await;
+}
+
+/// A TUI from before this change, such as one left running across an upgrade, finishes a message with an answer
+/// that answers nothing as soon as a diff or last review opens, before the user has reviewed anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_tuis_close_as_a_review_opens_types_nothing_to_the_agent() {
+    let inbox = Inbox::start("").await;
+    let client = inbox.client();
+    let review = client
+        .publish(&PublishRequest {
+            title: "Review my change".into(),
+            source: Some("cli".into()),
+            sender: Some(Address::new(AddressKind::Hc, "t12")),
+            subscribers: vec![Address::user()],
+            status: Some(Status::Pending),
+            review: Some(ReviewRequest::Diff {
+                repo: None,
+                base: None,
+                commit: None,
+                pr: None,
+                staged: false,
+                unstaged: false,
+                uncommitted: true,
+                terminal: Some("t12".into()),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let legacy = AnswerRequest {
+        if_version: Some(review.version),
+        done: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&legacy).unwrap(),
+        r#"{"if_version":1,"answers":[],"done":true}"#,
+        "what the released TUI sends"
+    );
+    let closed = client.answer(&review.id, &legacy).await.unwrap();
+    assert_eq!(closed.resolution, Some(Resolution::Answered));
+
+    let dismissed = client
+        .publish(&PublishRequest {
+            title: "Review this too".into(),
+            sender: review.sender.clone(),
+            subscribers: vec![Address::user()],
+            status: Some(Status::Pending),
+            review: review.review.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    client
+        .answer(
+            &dismissed.id,
+            &AnswerRequest {
+                dismiss: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let calls = inbox.wait_for_calls("hc", 1).await;
+    let reply = typed_reply(&calls[0], "t12");
+    assert_eq!(
+        reply.in_reply_to, dismissed.id,
+        "deliveries to one terminal keep their order, so the close sent none"
+    );
+    assert_eq!(reply.resolution, Some(Resolution::Dismissed));
+    let closed = client.get(&review.id).await.unwrap();
+    assert!(
+        !closed
+            .history
+            .iter()
+            .any(|entry| entry.event.name() == "delivered"),
+        "{:?}",
+        closed.history
     );
 
     inbox.stop().await;

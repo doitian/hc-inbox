@@ -252,12 +252,6 @@ async fn patch_checks_the_version_and_applies_all_or_nothing() {
 async fn diff_and_last_reviews_without_a_terminal_are_rejected() {
     let server = TestServer::start().await;
     let message = server.unix().publish(&titled("review")).await.unwrap();
-    let send = |method: &str, path: &str, body: String| {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-    };
     for review in [
         r#"{"kind":"diff","repo":"/work/app","base":"main"}"#,
         r#"{"kind":"last"}"#,
@@ -356,6 +350,7 @@ async fn answers_and_replies() {
                     note: None,
                 }],
                 done: false,
+                dismiss: false,
             },
         )
         .await
@@ -374,6 +369,7 @@ async fn answers_and_replies() {
                     note: Some("after 5pm".into()),
                 }],
                 done: true,
+                dismiss: false,
             },
         )
         .await
@@ -398,6 +394,29 @@ async fn answers_and_replies() {
         .await
         .unwrap_err();
     assert_eq!(empty.status(), Some(422));
+
+    let open = client.publish(&titled("Never mind")).await.unwrap();
+    let nothing = send(
+        "POST",
+        &format!("/v1/messages/{}/answers", open.id),
+        "{}".to_string(),
+    );
+    let response = raw_unix(&server.socket, &nothing).await;
+    assert!(response.starts_with("HTTP/1.1 422"), "{response}");
+    let dismiss = send(
+        "POST",
+        &format!("/v1/messages/{}/answers", open.id),
+        r#"{"dismiss":true}"#.to_string(),
+    );
+    let response = raw_unix(&server.socket, &dismiss).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let dismissed = client.get(&open.id).await.unwrap();
+    assert_eq!(dismissed.status, Status::Done);
+    assert_eq!(dismissed.resolution, Some(Resolution::Dismissed));
+    assert_eq!(
+        serde_json::to_value(dismissed.history.last().unwrap()).unwrap()["dismissed"],
+        true
+    );
 
     server.stop().await;
 }
@@ -738,6 +757,14 @@ async fn blocking_client_works_over_both_listeners() {
     .await
     .unwrap();
     server.stop().await;
+}
+
+/// A request with a JSON body, for [`raw_unix`].
+fn send(method: &str, path: &str, body: String) -> String {
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 async fn raw_unix(socket: &PathBuf, request: &str) -> String {

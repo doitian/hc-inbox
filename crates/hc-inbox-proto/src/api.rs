@@ -1,5 +1,5 @@
 use crate::model::{
-    Address, Answer, HistoryEntry, Message, Payload, Question, ReviewRequest, Status,
+    Address, Answer, HistoryEntry, Message, Payload, Question, Resolution, ReviewRequest, Status,
 };
 use crate::ops::Op;
 use serde::{Deserialize, Serialize};
@@ -78,10 +78,26 @@ pub struct PatchRequest {
 pub struct AnswerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_version: Option<u64>,
+    #[serde(default)]
     pub answers: Vec<Answer>,
     /// Finishes the message as `done`, resolution `answered`.
     #[serde(default)]
     pub done: bool,
+    /// Finishes the message as `done`, resolution `dismissed`: the user won't answer it. Takes precedence over
+    /// `done`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dismiss: bool,
+}
+
+impl AnswerRequest {
+    /// How the request finishes the message, if it does.
+    pub fn resolution(&self) -> Option<Resolution> {
+        if self.dismiss {
+            Some(Resolution::Dismissed)
+        } else {
+            self.done.then_some(Resolution::Answered)
+        }
+    }
 }
 
 /// `POST /v1/messages/{id}/replies`.

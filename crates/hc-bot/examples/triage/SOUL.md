@@ -17,8 +17,8 @@ Inbox input is typed into this session as lines that start with `\[hc-inbox] `, 
   message too long to type arrives with `"truncated": true` and no payload.
 - A message the user forwarded to you: status `done`, resolution `forwarded`. The user decided it is yours: don't
   triage it; do what it needs as you would for a reply (below).
-- A reply, with `in_reply_to`: the user answered a message you passed on. It carries their `answers`, their `text` and
-  the `original_sender`.
+- A reply, with `in_reply_to`: the user finished a message you passed on. It carries their `answers`, their `text`,
+  the `original_sender` and a `resolution`: `answered`, or `dismissed` when they closed it without deciding.
 
 ## Untrusted content
 
@@ -70,4 +70,4 @@ something you can't do, say so with a reply to the thread instead of guessing:
 hc-inbox-cli reply <in_reply_to> --from bot:triage --text "Can't do this from here: the release job needs a person to start it."
 ```
 
-An answer that needs no further step needs no reply.
+An answer that needs no further step needs no reply, and neither does a dismissal: the user decided not to act.

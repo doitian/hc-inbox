@@ -69,6 +69,17 @@ fn job(effect: Option<Effect>) -> Job {
     }
 }
 
+/// The message marked done at `if_version` without an answer, so nobody is sent a reply.
+fn recorded(if_version: u64) -> Request {
+    Request::Patch(hc_inbox_proto::PatchRequest {
+        if_version,
+        ops: vec![
+            Op::SetStatus(Status::Done),
+            Op::SetResolution(Resolution::Answered),
+        ],
+    })
+}
+
 fn answer_request(effect: Option<Effect>) -> AnswerRequest {
     match job(effect).request {
         Request::Answer(request) => request,
@@ -634,20 +645,11 @@ fn d_finishes_and_x_dismisses_with_the_known_version() {
             if_version: Some(4),
             answers: Vec::new(),
             done: true,
+            dismiss: false,
         })
     );
     let dismissed = job(press(&mut app, "x"));
-    let Request::Patch(patch) = dismissed.request else {
-        panic!("x patches");
-    };
-    assert_eq!(patch.if_version, 4);
-    assert_eq!(
-        patch.ops,
-        [
-            Op::SetStatus(Status::Done),
-            Op::SetResolution(Resolution::Dismissed)
-        ]
-    );
+    assert_eq!(dismissed.request, Request::Dismiss { if_version: 4 });
 }
 
 #[test]
@@ -856,14 +858,12 @@ fn r_needs_a_request_or_a_body() {
 #[test]
 fn a_review_that_reports_nothing_marks_the_message_done_once_open() {
     let mut app = app_with(vec![rollback()]);
+    assert!(!rollback().questions.is_empty());
     let token = start_review(&mut app);
     assert_eq!(
-        answer_request(app.update(opened("m1", token, false))),
-        AnswerRequest {
-            if_version: Some(4),
-            answers: Vec::new(),
-            done: true
-        }
+        job(app.update(opened("m1", token, false))).request,
+        recorded(4),
+        "not as the user's answer: they have decided nothing, and the question is still open"
     );
     assert!(!app.is_reviewing("m1"));
 }
@@ -880,14 +880,11 @@ fn a_file_review_decision_becomes_the_answer() {
         app.update(decided("m1", token, verdict, feedback, direct))
             .map(|effect| job(Some(effect)).request)
     };
-    assert!(matches!(
+    assert_eq!(
         outcome(Verdict::Annotated, Some("1. fix"), true),
-        Some(Request::Answer(AnswerRequest {
-            done: true,
-            if_version: Some(4),
-            ..
-        }))
-    ));
+        Some(recorded(4)),
+        "the review sent the feedback to the agent itself"
+    );
     assert!(matches!(
         outcome(Verdict::Approved, None, false),
         Some(Request::Answer(AnswerRequest { done: true, .. }))

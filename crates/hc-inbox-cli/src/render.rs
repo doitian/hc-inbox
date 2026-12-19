@@ -262,8 +262,16 @@ fn history_detail(entry: &HistoryEntry) -> String {
             Some(rule) => format!("to {to} by rule {rule}"),
             None => format!("to {to}"),
         },
-        HistoryEvent::Answered { answers, done } => {
-            let done = if *done { " (done)" } else { "" };
+        HistoryEvent::Answered {
+            answers,
+            done,
+            dismissed,
+        } => {
+            let done = match (done, dismissed) {
+                (_, true) => " (dismissed)",
+                (true, false) => " (done)",
+                (false, false) => "",
+            };
             format!("{}{done}", json(answers))
         }
         HistoryEvent::Replied { reply } => {
