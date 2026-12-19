@@ -662,6 +662,26 @@ fn compact_answers_keep_the_prompt_when_tabbing_to_the_note() {
 }
 
 #[test]
+fn wrapping_and_truncation_keep_joined_emoji_intact() {
+    let mut message = rollback();
+    let question = &mut message.questions[0];
+    question.choices[0] = "012345678901👩‍💻".into();
+    question.prompt = "0123456789012345👩‍💻?".into();
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\nk");
+    let shown = screen_sized(&app, 22, 18);
+    assert!(shown.contains("› ● 012345678901👩‍💻"), "{shown}");
+
+    press(&mut app, "\tabcdefghijklmnop👩‍💻");
+    let shown = screen_sized(&app, 22, 18);
+    assert!(shown.contains("│abcdefghijklmnop👩‍💻"), "{shown}");
+    assert!(shown.contains("│▏"), "{shown}");
+
+    let shown = screen_sized(&app, 22, 8);
+    assert!(shown.contains("│0123456789012345…"), "{shown}");
+}
+
+#[test]
 fn narrow_answers_keep_the_choice_and_the_end_of_the_editor_in_view() {
     let mut message = rollback();
     message.questions[0]

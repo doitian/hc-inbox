@@ -1,11 +1,11 @@
 use hc_inbox_proto::{Address, Message, ReviewRequest, Status, json};
 use jiff::tz::TimeZone;
 use ratatui::Frame;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use unicode_width::UnicodeWidthChar;
 
 use crate::app::{App, Connection, Mode, Outgoing, current_question, mention, title as chat_title};
 use crate::pretty;
@@ -486,13 +486,13 @@ fn wrapped(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut line = String::new();
     let mut used = 0;
-    for c in text.chars() {
-        let columns = c.width().unwrap_or(0);
-        if used + columns > width {
+    for grapheme in Span::raw(text).styled_graphemes(style) {
+        let columns = usize::from(grapheme.symbol.cell_width());
+        if used > 0 && used + columns > width {
             lines.push(Line::styled(std::mem::take(&mut line), style));
             used = 0;
         }
-        line.push(c);
+        line.push_str(grapheme.symbol);
         used += columns;
     }
     lines.push(Line::styled(line, style));

@@ -185,9 +185,13 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
         let limit = free.div_ceil(2);
         if prompt.len() > limit {
             prompt.truncate(limit);
-            let last = &mut prompt[limit - 1].spans[0].content;
-            last.to_mut().pop();
-            last.to_mut().push('…');
+            let last = &mut prompt[limit - 1].spans[0];
+            let end = last
+                .styled_graphemes(Style::new())
+                .last()
+                .map_or(0, |g| last.content.len() - g.symbol.len());
+            last.content.to_mut().truncate(end);
+            last.content.to_mut().push('…');
         }
         free -= prompt.len();
         body.extend(prompt);
