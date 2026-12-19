@@ -784,7 +784,9 @@ body and record their attempts without it. Before it removes events it records t
 `meta`, and the server counts on from it, so a sequence number is never used twice even when the last event belonged
 to a purged message; the event stream and the notifier read that number with the events, from one snapshot, and
 go on from it past the removed ones. A pending message the notifier tracks may be finished and purged before it reads
-the change that finished it; the notifier finds it gone when it reads the messages to list, and forgets it. No event
+the change that finished it. Only a purge removes events, so when the notifier finds a gap in the sequence numbers
+it reads, it forgets every tracked message that is gone; one that goes between a read and a notification is found
+gone when the listed messages are read, and forgotten too. No event
 announces a purge: a client that holds a purged message sees it gone when it next lists
 or shows it. The database file doesn't shrink; redb reuses the freed pages.
 

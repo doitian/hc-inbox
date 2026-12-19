@@ -568,13 +568,44 @@ impl Tracker {
             sent.told.remove(id);
         }
         for id in &done.gone {
-            if self.pending.remove(id).is_some() {
-                for sent in &mut self.sent {
-                    sent.told.remove(id);
-                }
+            self.forget(id);
+        }
+    }
+
+    fn forget(&mut self, id: &str) {
+        if self.pending.remove(id).is_some() {
+            for sent in &mut self.sent {
+                sent.told.remove(id);
             }
         }
     }
+}
+
+/// Reads at most a batch of the events after `seq` into the tracker and returns whether it caught up. Only a purge
+/// removes events, so a gap in their sequence numbers means some of the tracked messages may have been finished and
+/// purged with the events that told so: the tracker then forgets every tracked message that is gone.
+fn follow(store: &Store, seq: &mut u64, tracker: &mut Tracker) -> crate::store::Result<bool> {
+    let (batch, newest) = store.events_since(*seq, EVENT_BATCH)?;
+    let caught_up = batch.len() < EVENT_BATCH;
+    let mut gap = false;
+    for event in batch {
+        gap |= event.seq != *seq + 1;
+        *seq = event.seq;
+        tracker.apply(&event.message, event.change.at);
+    }
+    if caught_up && newest > *seq {
+        gap = true;
+        *seq = newest;
+    }
+    if gap {
+        let ids: Vec<String> = tracker.pending.keys().cloned().collect();
+        for (id, message) in ids.iter().zip(store.get_many(&ids)?) {
+            if message.is_none() {
+                tracker.forget(id);
+            }
+        }
+    }
+    Ok(caught_up)
 }
 
 /// `duration` after `clock`, or a century after it when that is past what an instant can hold.
@@ -628,15 +659,14 @@ pub(crate) async fn run(
                 break 'run;
             }
             let reader = store.clone();
-            let after = seq;
-            let read = tokio::task::spawn_blocking(move || reader.events_since(after, EVENT_BATCH));
-            let (batch, newest) = tokio::select! {
+            let read = tokio::task::spawn_blocking(move || {
+                let caught_up = follow(&reader, &mut seq, &mut tracker);
+                (seq, tracker, caught_up)
+            });
+            let caught_up;
+            (seq, tracker, caught_up) = tokio::select! {
                 read = read => match read {
-                    Ok(Ok(read)) => read,
-                    Ok(Err(err)) => {
-                        tracing::error!("notifications stopped: read events: {err}");
-                        break 'run;
-                    }
+                    Ok(read) => read,
                     Err(err) => {
                         tracing::error!("notifications stopped: event task failed: {err}");
                         break 'run;
@@ -644,14 +674,13 @@ pub(crate) async fn run(
                 },
                 _ = stopped.wait_for(|stop| *stop) => break 'run,
             };
-            let caught_up = batch.len() < EVENT_BATCH;
-            for event in batch {
-                seq = event.seq;
-                tracker.apply(&event.message, event.change.at);
-            }
-            if caught_up {
-                seq = seq.max(newest);
-                break;
+            match caught_up {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!("notifications stopped: read events: {err}");
+                    break 'run;
+                }
             }
         }
         if *stopped.borrow() {
@@ -1221,10 +1250,7 @@ mod tests {
 
     #[cfg(unix)]
     fn catch_up(store: &Store, seq: &mut u64, tracker: &mut Tracker) {
-        for event in store.events_after(*seq, EVENT_BATCH).unwrap() {
-            *seq = event.seq;
-            tracker.apply(&event.message, event.change.at);
-        }
+        while !follow(store, seq, tracker).unwrap() {}
     }
 
     #[cfg(unix)]
@@ -1347,6 +1373,38 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("out")).unwrap(),
             "1 kept"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_told_message_purged_before_the_tracker_saw_it_finish_leaves_the_count() {
+        let (dir, store, notifier) = urgent_method();
+        let told = urgent(&store, "told");
+        let Start {
+            mut seq,
+            mut tracker,
+        } = start(std::slice::from_ref(&notifier), at_once(), &store).unwrap();
+        let first = plan(&mut tracker);
+        let done = send(0, notifier.clone(), store.clone(), first).await;
+        assert!(done.attempted.is_some());
+        tracker.finish(done);
+
+        let waiting = urgent(&store, "waiting");
+        catch_up(&store, &mut seq, &mut tracker);
+        patch(
+            &store,
+            &told.id,
+            vec![hc_inbox_proto::Op::SetStatus(Status::Done)],
+        );
+        store.purge(Timestamp::MAX).unwrap();
+        catch_up(&store, &mut seq, &mut tracker);
+        let second = plan(&mut tracker);
+        assert_eq!((second.count, &second.told), (1, &vec![waiting.id.clone()]));
+        send(0, notifier, store, second).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out")).unwrap(),
+            "1 waiting"
         );
     }
 
