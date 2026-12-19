@@ -674,19 +674,34 @@ esac
         ssh = ssh.display(),
         log = log.display(),
     );
+    // Like sshd, it runs the line in a process group of its own, whose leader's pid goes to
+    // `remote.pid`, so it ends with the caller only if it notices stdin close.
     let ssh_script = format!(
         r#"#!/bin/sh
 echo "ssh $*" >> '{log}'
 for line; do :; done
-input=
-[ -p /dev/stdin ] && input='-i '
+case "$line" in *HC_INBOX_ENDS_WITH_STDIN=1*) input= ;; *) input='-i ' ;; esac
 eval "set -- $line"
-program=$1
-shift
-echo "$input$(basename "$program") $*" >> '{log}'
-{env} exec "$program" "$@"
+skip=0
+for word; do
+  case "$word" in env | *=*) skip=$((skip + 1)) ;; *) break ;; esac
+done
+i=0
+shown=
+for word; do
+  i=$((i + 1))
+  [ $i -le $skip ] && continue
+  if [ -z "$shown" ]; then shown=$(basename "$word"); else shown="$shown $word"; fi
+done
+echo "$input$shown" >> '{log}'
+set -m
+PATH='{cli_dir}':/usr/bin:/bin HC_TERMINAL_ID= "$@" <&0 &
+echo $! > '{pid}'
+wait $!
 "#,
         log = log.display(),
+        cli_dir = cli_dir.display(),
+        pid = dir.join("remote.pid").display(),
     );
     for (file, script) in [(&path, hc), (&ssh, ssh_script)] {
         std::fs::write(file, script).unwrap();
@@ -1002,27 +1017,6 @@ async fn another_machines_api_answers_through_hc_exec() {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_machines_output_streams_while_it_runs() {
     let machines = TwoMachines::start().await;
-    let mut child = machines
-        .command(&["--on", "d7l", "watch"])
-        .stdout(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let first = tokio::task::spawn_blocking(move || {
-        BufReader::new(stdout).lines().next().unwrap().unwrap()
-    });
-    // The watch there reads the last sequence number before it follows; wait for it to start.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !machines.calls().contains("hc-inbox-cli watch") {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{}",
-            machines.calls()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let message = machines
         .remote
         .client()
@@ -1032,6 +1026,16 @@ async fn another_machines_output_streams_while_it_runs() {
         })
         .await
         .unwrap();
+    let mut child = machines
+        .command(&["--on", "d7l", "watch", "--after", "0"])
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let first = tokio::task::spawn_blocking(move || {
+        BufReader::new(stdout).lines().next().unwrap().unwrap()
+    });
     let line = timeout(Duration::from_secs(10), first)
         .await
         .expect("the first event arrives while the watch runs")
@@ -1042,10 +1046,28 @@ async fn another_machines_output_streams_while_it_runs() {
         child.try_wait().unwrap().is_none(),
         "the watch there is still running"
     );
-    // As ctrl-c would, end the ssh and the watch it runs along with this one.
+
+    // As ctrl-c would: the ssh and this one end, and the watch there notices.
+    let remote = std::fs::read_to_string(machines.dir.path().join("remote.pid")).unwrap();
     Command::new("kill")
         .args(["-KILL", "--", &format!("-{}", child.id())])
         .status()
         .unwrap();
     child.wait().unwrap();
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", remote.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while alive() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the watch there outlived the one here"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

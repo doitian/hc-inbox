@@ -11,11 +11,24 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use hc_inbox_proto::endpoint;
 use hc_inbox_proto::machine::{self, LOCAL, Machine, Target};
 use hc_inbox_proto::remote::{self, PROGRAM};
 
 /// The ssh to run, when it is not `ssh` on `PATH`.
 pub const SSH_ENV: &str = "HC_INBOX_SSH";
+
+/// Set on a command run there that doesn't read stdin: it ends when stdin does, which is when
+/// the ssh from here goes away, so it doesn't outlive the command here.
+pub const ENDS_WITH_STDIN_ENV: &str = "HC_INBOX_ENDS_WITH_STDIN";
+
+/// What the command there needs from hc's environment there, which a shell from ssh may lack.
+const CARRIED: [&str; 4] = [
+    "XDG_RUNTIME_DIR",
+    endpoint::SOCKET_ENV,
+    endpoint::URL_ENV,
+    endpoint::TOKEN_ENV,
+];
 
 /// The one machine `--on` names: `None` for this one.
 pub fn target(on: &str) -> Result<Option<Machine>> {
@@ -68,9 +81,11 @@ fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-/// The shell line that runs `program` with `args` there.
-fn line(program: &str, args: &[OsString]) -> Result<String> {
-    let mut words = vec![quote(program)];
+/// The shell line that runs `program` with `env` set and `args` there.
+fn line(program: &str, env: &[String], args: &[OsString]) -> Result<String> {
+    let mut words = vec![quote("env")];
+    words.extend(env.iter().map(|var| quote(var)));
+    words.push(quote(program));
     for arg in args {
         let arg = arg
             .to_str()
@@ -112,18 +127,25 @@ fn command(machine: &Machine, line: &str) -> Result<Command> {
     Ok(command)
 }
 
-/// The `hc-inbox-cli` that `machine`'s hc finds.
-fn program(machine: &str) -> Result<String> {
+/// The `hc-inbox-cli` that `machine`'s hc finds and the [`CARRIED`] variables hc has there,
+/// as `NAME=VALUE`.
+fn program(machine: &str) -> Result<(String, Vec<String>)> {
     let hc = machine::hc_program();
+    let script = format!(
+        "command -v {PROGRAM} && {{ env | grep -E '^({})='; true; }}",
+        CARRIED.join("|")
+    );
     let output = Command::new(&hc)
-        .args(["exec", "--on", machine, "--", "sh", "-c"])
-        .arg(format!("command -v {PROGRAM}"))
+        .args(["exec", "--on", machine, "--", "sh", "-c", &script])
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("cannot run {}", hc.display()))?;
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !path.is_empty() && output.status.success() {
-        return Ok(path);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    if let Some(path) = lines.next().filter(|path| !path.is_empty())
+        && output.status.success()
+    {
+        return Ok((path.to_string(), lines.map(str::to_string).collect()));
     }
     let stderr = remote::hc_error(&String::from_utf8_lossy(&output.stderr));
     if stderr.is_empty() {
@@ -134,16 +156,22 @@ fn program(machine: &str) -> Result<String> {
 
 /// Runs `args` on `machine` and exits as it does, passing stdin on when `stdin` is set.
 pub fn run(machine: &Machine, args: &[OsString], stdin: bool) -> Result<ExitCode> {
-    let line = line(&program(&machine.name)?, args)?;
-    let mut command = command(machine, &line)?;
-    let status = command
+    let (program, mut env) = program(&machine.name)?;
+    if !stdin {
+        env.push(format!("{ENDS_WITH_STDIN_ENV}=1"));
+    }
+    let line = line(&program, &env, args)?;
+    let mut child = command(machine, &line)?
         .stdin(if stdin {
             Stdio::inherit()
         } else {
-            Stdio::null()
+            Stdio::piped()
         })
-        .status()
+        .spawn()
         .with_context(|| format!("cannot reach {}", machine.name))?;
+    // Held open, never written, until it ends.
+    let _held = child.stdin.take();
+    let status = child.wait()?;
     let code = status.code().unwrap_or(1);
     if code == 255 && !machine.via {
         eprintln!("hc-inbox-cli: ssh to {} ended with 255", machine.name);
@@ -190,23 +218,21 @@ mod tests {
     fn the_line_keeps_every_argument_whole() {
         let line = line(
             "/bin/hc-inbox-cli",
+            &["A=b c".into()],
             &args(&["publish", "--title", "it's $HOME `x`"]),
         )
         .unwrap();
         assert_eq!(
             line,
-            r"'/bin/hc-inbox-cli' 'publish' '--title' 'it'\''s $HOME `x`'"
+            r"'env' 'A=b c' '/bin/hc-inbox-cli' 'publish' '--title' 'it'\''s $HOME `x`'"
         );
         let output = Command::new("sh")
-            .args([
-                "-c",
-                &format!("printf '%s\\n' {}", &line[line.find(' ').unwrap()..]),
-            ])
+            .args(["-c", &format!("printf '%s\\n' {line}")])
             .output()
             .unwrap();
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
-            "publish\n--title\nit's $HOME `x`\n"
+            "env\nA=b c\n/bin/hc-inbox-cli\npublish\n--title\nit's $HOME `x`\n"
         );
     }
 

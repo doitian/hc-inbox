@@ -355,6 +355,12 @@ fn main() -> ExitCode {
             }
         }
     }
+    if std::env::var_os(forward::ENDS_WITH_STDIN_ENV).is_some_and(|set| !set.is_empty()) {
+        std::thread::spawn(|| {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            std::process::exit(1);
+        });
+    }
     let mut out = Output::new(io::stdout().lock());
     match run(cli, &matches, &mut out) {
         Ok(()) => ExitCode::SUCCESS,
