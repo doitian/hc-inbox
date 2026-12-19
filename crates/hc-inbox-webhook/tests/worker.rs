@@ -6,7 +6,7 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -492,6 +492,16 @@ async fn subscribing_needs_the_token_and_a_websocket() {
     assert_eq!(response.status().as_u16(), 401);
 }
 
+/// `s.sock` in `dir`, or on Windows a pipe named after it.
+fn socket_in(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        PathBuf::from(format!(r"\\.\pipe\hc-inbox-test-{name}"))
+    } else {
+        dir.join("s.sock")
+    }
+}
+
 struct Inbox {
     socket: PathBuf,
     stop: oneshot::Sender<()>,
@@ -509,7 +519,7 @@ impl Inbox {
         ))
         .unwrap();
         let config = Config {
-            socket: Some(dir.path().join("s.sock")),
+            socket: Some(socket_in(dir.path())),
             db: Some(dir.path().join("inbox.redb")),
             feeds: vec![feed],
             ..Default::default()
@@ -531,7 +541,7 @@ impl Inbox {
     }
 
     async fn messages(&self) -> Vec<Message> {
-        let mut messages = Client::new(Endpoint::Unix(self.socket.clone()))
+        let mut messages = Client::new(Endpoint::Local(self.socket.clone()))
             .list(&ListQuery {
                 source: Some("feed:hooks".into()),
                 limit: Some(1000),

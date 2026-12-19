@@ -1,5 +1,6 @@
-//! The hc-inbox server: owns the message database, serves the API on a Unix socket and,
-//! optionally, on TCP with a bearer token, and subscribes to the configured feeds.
+//! The hc-inbox server: owns the message database, serves the API on a local socket (a Unix
+//! socket, or a named pipe on Windows) and, optionally, on TCP with a bearer token, and
+//! subscribes to the configured feeds.
 
 pub mod config;
 mod deliver;
@@ -7,25 +8,34 @@ mod feed;
 pub mod forward;
 mod http;
 pub mod notify;
+#[cfg(windows)]
+mod pipe;
 pub mod store;
 
+#[cfg(unix)]
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
+#[cfg(unix)]
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+#[cfg(unix)]
+use anyhow::bail;
+use anyhow::{Context as _, Result, anyhow};
 use axum::Router;
 use axum::serve::Listener;
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -37,12 +47,18 @@ pub use store::Store;
 /// How long shutdown waits for open connections before closing them.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+#[cfg(unix)]
+type LocalListener = UnixListener;
+#[cfg(windows)]
+type LocalListener = pipe::PipeListener;
+
 /// A server with its database open, its socket path locked and its listeners bound.
 pub struct Server {
     store: Arc<Store>,
     socket_path: PathBuf,
+    #[cfg(unix)]
     socket_lock: File,
-    unix: UnixListener,
+    local: LocalListener,
     tcp: Option<(TcpListener, Arc<str>)>,
     shutdown_grace: Duration,
     feeds: Vec<feed::Feed>,
@@ -88,7 +104,10 @@ impl Server {
         };
 
         let socket_path = config.socket_path()?;
-        let (unix, socket_lock) = bind_unix(&socket_path).await?;
+        #[cfg(unix)]
+        let (local, socket_lock) = bind_unix(&socket_path).await?;
+        #[cfg(windows)]
+        let local = pipe::PipeListener::bind(&socket_path)?;
 
         let tcp = match (config.listen, token) {
             (Some(addr), Some(token)) => {
@@ -103,8 +122,9 @@ impl Server {
         Ok(Self {
             store,
             socket_path,
+            #[cfg(unix)]
             socket_lock,
-            unix,
+            local,
             tcp,
             shutdown_grace: SHUTDOWN_GRACE,
             feeds,
@@ -140,7 +160,8 @@ impl Server {
 
     /// Serves, runs the feeds, delivers and notifies until `shutdown` completes. Then it stops accepting,
     /// ends the event streams, the feeds and the deliveries, gives open connections the shutdown grace to finish,
-    /// closes the rest, and removes the socket before releasing its lock.
+    /// closes the rest, and removes the socket before releasing its lock (a named pipe goes away
+    /// with its last handle).
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
         let (stop, stopped) = watch::channel(false);
         let mut feeds = match self.net {
@@ -187,7 +208,7 @@ impl Server {
                 .await;
             }
         };
-        tokio::join!(serve(self.unix, app.clone(), stopped.clone(), grace), tcp);
+        tokio::join!(serve(self.local, app.clone(), stopped.clone(), grace), tcp);
         while feeds.join_next().await.is_some() {}
         if let Err(err) = deliveries.await {
             tracing::error!("deliveries: {err}");
@@ -198,8 +219,11 @@ impl Server {
             tracing::error!("notifications: {err}");
         }
 
-        let _ = std::fs::remove_file(&self.socket_path);
-        drop(self.socket_lock);
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.socket_path);
+            drop(self.socket_lock);
+        }
         Ok(())
     }
 }
@@ -250,6 +274,7 @@ async fn stopping(mut stopped: watch::Receiver<bool>) {
 /// whatever database it uses. With the lock held, a socket file that refuses connections is
 /// stale and is replaced. The new socket is bound in a fresh private folder, made 0600 and
 /// only then moved into place, so it is never reachable with wider permissions.
+#[cfg(unix)]
 async fn bind_unix(path: &Path) -> Result<(UnixListener, File)> {
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -321,12 +346,48 @@ async fn bind_unix(path: &Path) -> Result<(UnixListener, File)> {
     Ok((listener, lock))
 }
 
-/// Creates the missing folders of `dir` as 0700; existing ones keep their mode.
+/// The event a server on Windows waits on to shut down, which `service stop` sets: Windows has
+/// no signal to ask a process in another console to stop.
+#[cfg(windows)]
+pub fn stop_event_name(pid: u32) -> String {
+    format!(r"Local\hc-inbox-server-stop-{pid}")
+}
+
+/// Completes once another process of this user sets this server's [`stop_event_name`] event.
+#[cfg(windows)]
+pub fn stop_requested() -> Result<impl Future<Output = ()> + Send + 'static> {
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+    let name: Vec<u16> = stop_event_name(std::process::id())
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: the name is NUL-terminated; the event stays open for the process's lifetime.
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error()).context("create the stop event");
+    }
+    let event = event as usize;
+    let (set, stopped) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        // SAFETY: the event is never closed, so the handle stays valid.
+        unsafe { WaitForSingleObject(event as _, INFINITE) };
+        let _ = set.send(());
+    });
+    Ok(async move {
+        let _ = stopped.await;
+    })
+}
+
+/// Creates the missing folders of `dir` as 0700; existing ones keep their mode. On Windows they
+/// inherit the parent's access list, which in the user's profile is private to the user.
 pub fn create_private_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
             .create(dir)
             .with_context(|| format!("create {}", dir.display()))?;
     }

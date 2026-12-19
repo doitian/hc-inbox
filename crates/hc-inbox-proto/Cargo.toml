@@ -15,6 +15,7 @@ client = [
     "dep:hyper-util",
     "dep:serde_urlencoded",
     "dep:tokio",
+    "dep:windows-sys",
 ]
 
 [dependencies]
@@ -29,3 +30,7 @@ hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["net", "rt"] }
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, optional = true, features = ["time"] }
+windows-sys = { workspace = true, optional = true }

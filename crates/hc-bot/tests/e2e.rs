@@ -2,6 +2,9 @@
 //! the bot asks the user a question, the user answers in the terminal inbox and the reply reaches the bot; another
 //! message the user forwards from the terminal inbox reaches an hc terminal. `hc` is a fake that plays the terminals
 //! and records what it is asked; the test plays the bot.
+//!
+//! The fakes are shell scripts, so these run on Unix only.
+#![cfg(unix)]
 
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
@@ -232,7 +235,7 @@ impl Inbox {
     }
 
     fn endpoint(&self) -> Endpoint {
-        Endpoint::Unix(self.socket.clone())
+        Endpoint::Local(self.socket.clone())
     }
 
     fn client(&self) -> Client {

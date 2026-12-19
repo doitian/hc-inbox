@@ -1,4 +1,7 @@
 //! Notifications, against a fake command that logs what it is given and a mock Pushover API.
+//!
+//! The fake is a shell script, so these run on Unix only; what they cover doesn't depend on the platform.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -80,7 +83,7 @@ impl Inbox {
     }
 
     fn client(&self) -> Client {
-        Client::new(Endpoint::Unix(self.socket.clone()))
+        Client::new(Endpoint::Local(self.socket.clone()))
     }
 
     fn calls(&self) -> Vec<(Vec<String>, String)> {

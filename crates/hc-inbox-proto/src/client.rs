@@ -1,4 +1,4 @@
-//! A client for the server's API over its Unix socket, TCP or another machine's
+//! A client for the server's API over its local socket, TCP or another machine's
 //! `hc-inbox-cli api` (see [`crate::remote`]). [`Client`] is async (tokio); [`blocking::Client`]
 //! runs it on its own single-threaded runtime.
 
@@ -15,7 +15,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
 
 use crate::api::{
     AnswerRequest, ErrorBody, Event, Health, ListQuery, ListResponse, PatchRequest, PublishRequest,
@@ -198,7 +198,7 @@ impl Client {
     ) -> Result<Request<Full<Bytes>>> {
         let host = match &self.endpoint {
             Endpoint::Tcp { authority, .. } => authority.as_str(),
-            Endpoint::Unix(_) | Endpoint::Machine { .. } => "localhost",
+            Endpoint::Local(_) | Endpoint::Machine { .. } => "localhost",
         };
         let mut builder = Request::builder()
             .method(method)
@@ -227,8 +227,8 @@ impl Client {
             source,
         };
         let mut sender = match &self.endpoint {
-            Endpoint::Unix(path) => {
-                let stream = UnixStream::connect(path).await.map_err(connect_error)?;
+            Endpoint::Local(path) => {
+                let stream = crate::local::connect(path).await.map_err(connect_error)?;
                 handshake(stream).await?
             }
             Endpoint::Tcp { authority, .. } => {

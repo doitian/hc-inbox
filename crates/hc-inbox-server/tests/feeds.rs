@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +23,16 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 const FEED_TOKEN: &str = "feed-token";
+
+/// `s.sock` in `dir`, or on Windows a pipe named after it.
+fn socket_in(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        PathBuf::from(format!(r"\\.\pipe\hc-inbox-test-{name}"))
+    } else {
+        dir.join("s.sock")
+    }
+}
 
 struct Inbox {
     dir: tempfile::TempDir,
@@ -47,7 +57,7 @@ impl Inbox {
         );
         let feed: FeedConfig = toml::from_str(&feed).unwrap();
         let config = Config {
-            socket: Some(dir.path().join("s.sock")),
+            socket: Some(socket_in(dir.path())),
             db: Some(dir.path().join("inbox.redb")),
             feeds: vec![feed],
             hc: Some("/usr/bin/false".into()),
@@ -76,7 +86,7 @@ impl Inbox {
     }
 
     async fn messages(&self, feed: &str) -> Vec<Message> {
-        let client = Client::new(Endpoint::Unix(self.socket.clone()));
+        let client = Client::new(Endpoint::Local(self.socket.clone()));
         let mut messages = client
             .list(&ListQuery {
                 source: Some(format!("feed:{feed}")),

@@ -1,5 +1,4 @@
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hc_inbox_proto::client::{EventStream, blocking};
@@ -49,7 +48,7 @@ impl TestServer {
     }
 
     fn unix(&self) -> Client {
-        Client::new(Endpoint::Unix(self.socket.clone()))
+        Client::new(Endpoint::Local(self.socket.clone()))
     }
 
     fn tcp(&self, token: Option<&str>) -> Client {
@@ -74,7 +73,7 @@ fn config(dir: &tempfile::TempDir) -> Config {
     let token_file = dir.path().join("token");
     std::fs::write(&token_file, TOKEN).unwrap();
     Config {
-        socket: Some(dir.path().join("s.sock")),
+        socket: Some(socket_in(dir.path())),
         db: Some(dir.path().join("inbox.redb")),
         listen: Some("127.0.0.1:0".parse().unwrap()),
         token_env: None,
@@ -82,6 +81,16 @@ fn config(dir: &tempfile::TempDir) -> Config {
         hc: Some(NO_PROGRAM.into()),
         hc_bot: Some(NO_PROGRAM.into()),
         ..Default::default()
+    }
+}
+
+/// `s.sock` in `dir`, or on Windows a pipe named after it.
+fn socket_in(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        PathBuf::from(format!(r"\\.\pipe\hc-inbox-test-{name}"))
+    } else {
+        dir.join("s.sock")
     }
 }
 
@@ -261,7 +270,7 @@ async fn diff_and_last_reviews_without_a_terminal_are_rejected() {
             "/v1/messages",
             format!(r#"{{"title":"review","review":{review}}}"#),
         );
-        let response = raw_unix(&server.socket, &publish).await;
+        let response = raw_local(&server.socket, &publish).await;
         assert!(response.starts_with("HTTP/1.1 422"), "{review}: {response}");
         assert!(
             response.contains("needs a terminal"),
@@ -273,7 +282,7 @@ async fn diff_and_last_reviews_without_a_terminal_are_rejected() {
             &format!("/v1/messages/{}", message.id),
             format!(r#"{{"if_version":1,"ops":[{{"set_review":{review}}}]}}"#),
         );
-        let response = raw_unix(&server.socket, &patch).await;
+        let response = raw_local(&server.socket, &patch).await;
         assert!(response.starts_with("HTTP/1.1 422"), "{review}: {response}");
         assert!(
             response.contains("needs a terminal"),
@@ -304,7 +313,7 @@ async fn malformed_bodies_are_bad_requests() {
     let server = TestServer::start().await;
     let message = server.unix().publish(&titled("hello")).await.unwrap();
 
-    let response = raw_unix(
+    let response = raw_local(
         &server.socket,
         &format!(
             "PATCH /v1/messages/{} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{{\"ops\":[]}}",
@@ -401,14 +410,14 @@ async fn answers_and_replies() {
         &format!("/v1/messages/{}/answers", open.id),
         "{}".to_string(),
     );
-    let response = raw_unix(&server.socket, &nothing).await;
+    let response = raw_local(&server.socket, &nothing).await;
     assert!(response.starts_with("HTTP/1.1 422"), "{response}");
     let dismiss = send(
         "POST",
         &format!("/v1/messages/{}/answers", open.id),
         r#"{"dismiss":true}"#.to_string(),
     );
-    let response = raw_unix(&server.socket, &dismiss).await;
+    let response = raw_local(&server.socket, &dismiss).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let dismissed = client.get(&open.id).await.unwrap();
     assert_eq!(dismissed.status, Status::Done);
@@ -458,7 +467,7 @@ async fn event_stream_replays_follows_and_resumes() {
     assert_eq!(event.seq, 3);
     assert_eq!(event.message.id, second.id);
 
-    let response = raw_unix_head(
+    let response = raw_local_head(
         &server.socket,
         "GET /v1/events?after=0 HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 2\r\n\r\n",
         "\"seq\":3",
@@ -530,7 +539,7 @@ async fn tcp_without_a_token_does_not_start() {
 async fn payload_numbers_are_kept_exactly() {
     let server = TestServer::start().await;
     let body = r#"{"title":"big","payload":{"n":18446744073709551617}}"#;
-    let response = raw_unix(
+    let response = raw_local(
         &server.socket,
         &format!(
             "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -547,7 +556,7 @@ async fn payload_numbers_are_kept_exactly() {
     let id = server.unix().list(&ListQuery::default()).await.unwrap()[0]
         .id
         .clone();
-    let response = raw_unix(
+    let response = raw_local(
         &server.socket,
         &format!("GET /v1/messages/{id} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
     )
@@ -566,7 +575,7 @@ async fn multiline_payloads_replay_over_the_event_stream() {
         let body = format!(
             "{{\"title\":\"{title}\",\"payload\":{{{ending}\"n\":{ending}18446744073709551617{ending}}}}}"
         );
-        let response = raw_unix(
+        let response = raw_local(
             &server.socket,
             &format!(
                 "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -592,7 +601,7 @@ async fn multiline_payloads_replay_over_the_event_stream() {
 
     let socket = server.socket.clone();
     tokio::task::spawn_blocking(move || {
-        let client = blocking::Client::new(Endpoint::Unix(socket)).unwrap();
+        let client = blocking::Client::new(Endpoint::Local(socket)).unwrap();
         let titles: Vec<String> = client
             .events(Some(0))
             .unwrap()
@@ -608,7 +617,7 @@ async fn multiline_payloads_replay_over_the_event_stream() {
     .await
     .unwrap();
 
-    let raw = raw_unix_head(
+    let raw = raw_local_head(
         &server.socket,
         "GET /v1/events?after=0 HTTP/1.1\r\nHost: x\r\n\r\n",
         "\"title\":\"cr\"",
@@ -632,7 +641,12 @@ async fn a_second_server_on_the_same_socket_with_another_database_fails() {
         ..config(&other)
     };
     let err = Server::bind(&config).await.err().unwrap();
-    assert!(err.to_string().contains("another server owns"), "{err:#}");
+    let expected = if cfg!(windows) {
+        "another server is listening"
+    } else {
+        "another server owns"
+    };
+    assert!(err.to_string().contains(expected), "{err:#}");
 
     let id = server
         .unix()
@@ -660,7 +674,7 @@ async fn a_subscriber_that_stops_reading_does_not_block_shutdown() {
             .await
             .unwrap();
     }
-    let mut stalled = tokio::net::UnixStream::connect(&server.socket)
+    let mut stalled = hc_inbox_proto::local::connect(&server.socket)
         .await
         .unwrap();
     stalled
@@ -689,6 +703,7 @@ async fn a_subscriber_that_stops_reading_does_not_block_shutdown() {
     server.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_is_not_a_socket_is_left_alone() {
     let dir = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
@@ -699,8 +714,28 @@ async fn a_file_that_is_not_a_socket_is_left_alone() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_that_is_not_a_named_pipe_is_refused() {
+    let dir = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
+    let config = Config {
+        socket: Some(dir.path().join("s.sock")),
+        ..config(&dir)
+    };
+    let err = Server::bind(&config).await.err().unwrap();
+    assert!(err.to_string().contains("must be a named pipe"), "{err}");
+    let err = Client::new(Endpoint::Local(dir.path().join("s.sock")))
+        .health()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is not a named pipe"), "{err}");
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn socket_is_private_and_removed_on_stop() {
+    use std::os::unix::fs::PermissionsExt;
+
     let server = TestServer::start().await;
     let mode = std::fs::metadata(&server.socket)
         .unwrap()
@@ -722,12 +757,14 @@ async fn a_second_server_on_the_same_database_fails_and_state_survives_a_restart
         format!("{err:#}").contains("inbox.redb"),
         "fails on the database: {err:#}"
     );
-    assert!(
-        server.socket.exists(),
-        "the running server keeps its socket"
-    );
+    server
+        .unix()
+        .health()
+        .await
+        .expect("the running server keeps its socket");
 
     let dir = server.stop().await;
+    #[cfg(unix)]
     std::os::unix::net::UnixListener::bind(dir.path().join("s.sock")).unwrap();
     let server = TestServer::start_in(dir).await;
     let message = server.unix().get(&id).await.unwrap();
@@ -742,7 +779,7 @@ async fn blocking_client_works_over_both_listeners() {
     let socket = server.socket.clone();
     let tcp = server.tcp.clone();
     tokio::task::spawn_blocking(move || {
-        let unix = blocking::Client::new(Endpoint::Unix(socket)).unwrap();
+        let unix = blocking::Client::new(Endpoint::Local(socket)).unwrap();
         let message = unix.publish(&titled("blocking")).unwrap();
         let mut events = unix.events(Some(0)).unwrap();
         assert_eq!(events.next().unwrap().unwrap().message.id, message.id);
@@ -759,7 +796,7 @@ async fn blocking_client_works_over_both_listeners() {
     server.stop().await;
 }
 
-/// A request with a JSON body, for [`raw_unix`].
+/// A request with a JSON body, for [`raw_local`].
 fn send(method: &str, path: &str, body: String) -> String {
     format!(
         "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -767,8 +804,8 @@ fn send(method: &str, path: &str, body: String) -> String {
     )
 }
 
-async fn raw_unix(socket: &PathBuf, request: &str) -> String {
-    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+async fn raw_local(socket: &Path, request: &str) -> String {
+    let mut stream = hc_inbox_proto::local::connect(socket).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
     timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
@@ -779,8 +816,8 @@ async fn raw_unix(socket: &PathBuf, request: &str) -> String {
 }
 
 /// Reads a streaming response until it contains `until`.
-async fn raw_unix_head(socket: &PathBuf, request: &str, until: &str) -> String {
-    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+async fn raw_local_head(socket: &Path, request: &str, until: &str) -> String {
+    let mut stream = hc_inbox_proto::local::connect(socket).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
     let mut buf = [0u8; 4096];

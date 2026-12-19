@@ -675,6 +675,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_warning_from_a_program_that_delivered_is_kept() {
         let mut warns = Command::new("/bin/sh");
@@ -691,6 +692,7 @@ mod tests {
         assert_eq!(run(fails, None).await.unwrap_err().error, "nope");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_program_that_ignores_or_answers_before_reading_its_input_is_judged_by_its_exit() {
         let large = "x".repeat(1024 * 1024);

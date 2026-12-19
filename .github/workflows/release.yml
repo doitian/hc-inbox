@@ -66,10 +66,9 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             bins: hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
-          # The server and the clients use Unix sockets; only hc-bot builds for Windows.
           - os: windows-2025
             target: x86_64-pc-windows-msvc
-            bins: hc-bot
+            bins: hc-inbox-server hc-inbox-cli hc-inbox-tui hc-bot
     env:
       RELEASE_VERSION: ${{ needs.check.outputs.version }}
       BUILD_TARGET: ${{ matrix.target }}
@@ -124,9 +123,9 @@ jobs:
           RELEASE_VERSION: ${{ needs.check.outputs.version }}
         run: |
           assets=(dist/*)
-          # Four binaries for each of four Unix targets and hc-bot for Windows, each with a checksum.
-          if [ "${#assets[@]}" -ne 34 ]; then
-            echo "expected 17 archives and 17 checksums, got ${#assets[@]} files" >&2
+          # Four binaries for each of five targets, each with a checksum.
+          if [ "${#assets[@]}" -ne 40 ]; then
+            echo "expected 20 archives and 20 checksums, got ${#assets[@]} files" >&2
             exit 1
           fi
           args=(release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --notes-file RELEASE_NOTES.md)

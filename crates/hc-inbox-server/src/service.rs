@@ -1,8 +1,10 @@
-//! `hc-inbox-server service`: runs the server as a launchd agent on macOS or a systemd user unit
-//! on Linux.
+//! `hc-inbox-server service`: runs the server as a launchd agent on macOS, a systemd user unit
+//! on Linux or a Task Scheduler task on Windows.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -140,7 +142,10 @@ pub fn run(action: Action, config: Option<&Path>) -> Result<()> {
         Action::Start => start(config_path.as_deref()),
         Action::Stop => stop(config_path.as_deref()),
         Action::Status => status(config_path.as_deref()),
+        #[cfg(unix)]
         Action::Log { follow, lines } => Err(backend::log(follow, lines)),
+        #[cfg(windows)]
+        Action::Log { follow, lines } => backend::log(follow, lines),
     }
 }
 
@@ -222,10 +227,10 @@ fn write_service(path: &Path, text: &str) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)
         .with_context(|| format!("write in {}", dir.display()))?;
     std::io::Write::write_all(&mut file, text.as_bytes())
-        .and_then(|()| {
-            file.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o644))
-        })
+        .with_context(|| format!("write {}", file.path().display()))?;
+    #[cfg(unix)]
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o644))
         .with_context(|| format!("write {}", file.path().display()))?;
     file.persist(path)
         .with_context(|| format!("write {}", path.display()))?;
@@ -510,7 +515,7 @@ fn health(socket: &Path, timeout: Duration) -> Result<Health> {
         .enable_io()
         .enable_time()
         .build()?;
-    let client = Client::new(Endpoint::Unix(socket.to_path_buf()));
+    let client = Client::new(Endpoint::Local(socket.to_path_buf()));
     match runtime.block_on(async { tokio::time::timeout(timeout, client.health()).await }) {
         Ok(health) => Ok(health?),
         Err(_) => bail!("no answer within {}s", timeout.as_secs_f32()),
@@ -572,7 +577,12 @@ fn record_programs(file: &Path, config: &mut Config) -> Result<()> {
     if config.hc_bot.is_none() {
         let sibling = std::env::current_exe()
             .ok()
-            .and_then(|exe| Some(exe.parent()?.join("hc-bot")))
+            .and_then(|exe| {
+                Some(
+                    exe.parent()?
+                        .join(format!("hc-bot{}", std::env::consts::EXE_SUFFIX)),
+                )
+            })
             .filter(|path| is_executable(path));
         match find_program(Path::new("hc-bot"), path.as_ref()).or(sibling) {
             Some(hc_bot) => entries.push(("hc_bot", hc_bot)),
@@ -651,21 +661,45 @@ fn kept_env(
 }
 
 /// `program` as an absolute path: itself when it has a folder, else the first match on `path`.
+/// On Windows a name without an extension is looked for as `.exe`, `.com`, `.cmd` and `.bat`,
+/// as a program is run there.
 fn find_program(program: &Path, path: Option<&OsString>) -> Option<PathBuf> {
     if program.components().count() > 1 {
         return std::path::absolute(program)
             .ok()
-            .filter(|program| is_executable(program));
+            .and_then(|program| with_extensions(&program).find(|path| is_executable(path)));
     }
     std::env::split_paths(path?)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(program))
+        .flat_map(|dir| with_extensions(&dir.join(program)).collect::<Vec<_>>())
         .find(|candidate| is_executable(candidate))
 }
 
+/// The files that running `program` may start.
+fn with_extensions(program: &Path) -> impl Iterator<Item = PathBuf> {
+    let extensions: &[&str] = if cfg!(windows) && program.extension().is_none() {
+        &["exe", "com", "cmd", "bat"]
+    } else {
+        &[""]
+    };
+    extensions.iter().map(move |extension| {
+        if extension.is_empty() {
+            program.to_path_buf()
+        } else {
+            program.with_extension(extension)
+        }
+    })
+}
+
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Whether `a` and `b` are the same path, after following links when both exist.
@@ -678,6 +712,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Runs `command`, failing with its stderr.
+#[cfg(unix)]
 fn run_command(command: &mut Command) -> Result<()> {
     let program = command.get_program().to_string_lossy().into_owned();
     let output = command.output().with_context(|| format!("run {program}"))?;
@@ -696,12 +731,13 @@ fn run_command(command: &mut Command) -> Result<()> {
 }
 
 /// Replaces this process with `command`; returns only the error if it can't.
+#[cfg(unix)]
 fn exec(command: &mut Command) -> anyhow::Error {
     let program = command.get_program().to_string_lossy().into_owned();
     anyhow::Error::new(command.exec()).context(format!("run {program}"))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 mod launchd {
     use super::*;
 
@@ -849,7 +885,7 @@ mod launchd {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(all(unix, not(target_os = "macos")), all(unix, test)))]
 mod systemd {
     use super::*;
 
@@ -1140,7 +1176,7 @@ mod backend {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod backend {
     use super::systemd::{definition, overrides, unit, unit_dir};
     use super::*;
@@ -1279,7 +1315,555 @@ mod backend {
     }
 }
 
-#[cfg(test)]
+/// The Task Scheduler task that runs the server on Windows. Task Scheduler can neither hide a
+/// console window nor set variables or redirect output for a program it starts, so the task runs
+/// the server in a headless console host, and passes the variables and the log file to it as
+/// arguments.
+#[cfg(any(windows, test))]
+mod task {
+    use super::*;
+
+    const DESCRIPTION: &str = "hc-inbox server, https://github.com/doitian/hc-inbox";
+
+    /// The task's XML: the server starts at `user`'s logon, in their session, in `home`.
+    pub fn xml(
+        definition: &Definition,
+        log: &Path,
+        home: &Path,
+        user: &str,
+        conhost: &Path,
+    ) -> Result<String> {
+        let mut args = vec!["--headless".to_string()];
+        for arg in definition.args() {
+            args.push(path_text(arg)?);
+        }
+        args.extend(["--log-file".to_string(), path_text(log)?]);
+        for (name, value) in &definition.env {
+            args.extend(["--env".to_string(), format!("{name}={value}")]);
+        }
+        let arguments = args
+            .iter()
+            .map(|arg| quote(arg))
+            .collect::<Result<Vec<_>>>()?
+            .join(" ");
+        let arguments = escape(&arguments);
+        let user = escape(user);
+        let home = escape(&path_text(home)?);
+        let conhost = escape(&path_text(conhost)?);
+        Ok(format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{DESCRIPTION}</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{conhost}</Command>
+      <Arguments>{arguments}</Arguments>
+      <WorkingDirectory>{home}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#
+        ))
+    }
+
+    /// The definition in a task [`xml`] wrote.
+    pub fn definition(xml: &str) -> Option<Definition> {
+        let mut args = split(&element(xml, "Arguments")?)?.into_iter();
+        if args.next()? != "--headless" {
+            return None;
+        }
+        let exe = args.next()?;
+        let mut config = None;
+        let mut env = Vec::new();
+        while let Some(flag) = args.next() {
+            let value = args.next()?;
+            match flag.as_str() {
+                "--config" if config.is_none() => config = Some(value),
+                "--log-file" => {}
+                "--env" => {
+                    let (name, value) = value.split_once('=')?;
+                    env.push((name.to_owned(), value.to_owned()));
+                }
+                _ => return None,
+            }
+        }
+        Definition::from_parts(vec![exe, "--config".into(), config?], env)
+    }
+
+    /// The log file of a task [`xml`] wrote.
+    pub fn log(xml: &str) -> Option<PathBuf> {
+        let args = split(&element(xml, "Arguments")?)?;
+        let at = args.iter().position(|arg| arg == "--log-file")?;
+        args.get(at + 1).map(PathBuf::from)
+    }
+
+    /// Whether `xml` is a task this tool registered, in this version or an older one.
+    pub fn is_ours(xml: &str) -> bool {
+        definition(xml).is_some() || element(xml, "Description").as_deref() == Some(DESCRIPTION)
+    }
+
+    /// The unescaped text of the first `<tag>` element.
+    fn element(xml: &str, tag: &str) -> Option<String> {
+        let (_, rest) = xml.split_once(&format!("<{tag}>"))?;
+        let (text, _) = rest.split_once(&format!("</{tag}>"))?;
+        Some(unescape(text))
+    }
+
+    /// `arg` as one argument of a command line, as programs built with the Microsoft C runtime
+    /// and Rust's standard library read it.
+    pub fn quote(arg: &str) -> Result<String> {
+        if arg.contains(['\n', '\r', '\0']) {
+            bail!("{arg:?} has a line break, which a task's command line can't hold");
+        }
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            return Ok(arg.to_owned());
+        }
+        let mut out = String::from('"');
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                c => {
+                    out.push_str(&"\\".repeat(backslashes));
+                    out.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        out.push_str(&"\\".repeat(backslashes * 2));
+        out.push('"');
+        Ok(out)
+    }
+
+    /// The arguments of a command line, read as [`quote`] writes them.
+    pub fn split(line: &str) -> Option<Vec<String>> {
+        let mut chars = line.chars().peekable();
+        let mut args = Vec::new();
+        loop {
+            while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+            if chars.peek().is_none() {
+                return Some(args);
+            }
+            let mut arg = String::new();
+            let mut quoted = false;
+            while let Some(c) = chars.next_if(|c| quoted || (*c != ' ' && *c != '\t')) {
+                match c {
+                    '\\' => {
+                        let mut count = 1;
+                        while chars.next_if_eq(&'\\').is_some() {
+                            count += 1;
+                        }
+                        if chars.peek() == Some(&'"') {
+                            arg.push_str(&"\\".repeat(count / 2));
+                            if count % 2 == 1 {
+                                chars.next();
+                                arg.push('"');
+                            }
+                        } else {
+                            arg.push_str(&"\\".repeat(count));
+                        }
+                    }
+                    '"' if quoted && chars.next_if_eq(&'"').is_some() => arg.push('"'),
+                    '"' => quoted = !quoted,
+                    c => arg.push(c),
+                }
+            }
+            args.push(arg);
+        }
+    }
+
+    fn escape(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    fn unescape(text: &str) -> String {
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    }
+}
+
+#[cfg(windows)]
+mod backend {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Stdio;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        EVENT_MODIFY_STATE, OpenEventW, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, SetEvent, TerminateProcess, WaitForSingleObject,
+    };
+
+    use super::*;
+
+    pub fn parse(text: &str) -> Option<Definition> {
+        task::definition(text)
+    }
+
+    pub fn is_ours(text: &str) -> bool {
+        task::is_ours(text)
+    }
+
+    fn var(name: &str) -> Result<String> {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .with_context(|| format!("{name} is not set"))
+    }
+
+    /// Task names are shared by every user of the machine.
+    fn name() -> Result<String> {
+        Ok(format!("hc-inbox-server-{}", var("USERNAME")?))
+    }
+
+    pub fn render(definition: &Definition) -> Result<String> {
+        let user = match var("USERDOMAIN") {
+            Ok(domain) => format!("{domain}\\{}", var("USERNAME")?),
+            Err(_) => var("USERNAME")?,
+        };
+        let root = var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        task::xml(
+            definition,
+            &endpoint::state_dir()?.join("server.log"),
+            &endpoint::home()?,
+            &user,
+            &Path::new(&root).join(r"System32\conhost.exe"),
+        )
+    }
+
+    /// A copy of the registered task's XML: Task Scheduler keeps its own where a user can't read
+    /// it.
+    pub fn definition_path() -> Result<PathBuf> {
+        Ok(PathBuf::from(var("LOCALAPPDATA")?).join(r"hc-inbox\server-task.xml"))
+    }
+
+    /// Runs `script` in Windows PowerShell, with the task's name in `$env:HC_INBOX_TASK` and
+    /// `env` in the environment, so neither needs quoting, and returns what it printed.
+    fn powershell(script: &str, env: &[(&str, &str)]) -> Result<String> {
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; \
+             try {{ [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }} catch {{}}; \
+             {script}; exit 0"
+        );
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+            ])
+            .arg("-EncodedCommand")
+            .arg(base64(&utf16))
+            .env("HC_INBOX_TASK", name()?)
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .context("run powershell.exe")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let error = Some(stderr.trim())
+                .filter(|text| !text.is_empty())
+                .unwrap_or(stdout.trim());
+            bail!("Task Scheduler ({}): {error}", output.status);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, byte)| n | u32::from(*byte) << (16 - 8 * i));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    const IF_REGISTERED: &str = "$task = Get-ScheduledTask -TaskName $env:HC_INBOX_TASK -ErrorAction SilentlyContinue; if ($task)";
+
+    /// The XML Task Scheduler has under the task's name.
+    fn registered() -> Result<Option<String>> {
+        let xml = powershell(
+            &format!("{IF_REGISTERED} {{ Export-ScheduledTask -TaskName $env:HC_INBOX_TASK }}"),
+            &[],
+        )?;
+        Ok(Some(xml).filter(|xml| !xml.trim().is_empty()))
+    }
+
+    /// Fails when Task Scheduler has a task of this name that this tool didn't register.
+    pub fn check_owned() -> Result<()> {
+        match registered()? {
+            Some(xml) if !task::is_ours(&xml) => bail!(
+                "Task Scheduler has a task named {} that hc-inbox-server didn't register; remove it first",
+                name()?
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn check_install() -> Result<()> {
+        check_owned()
+    }
+
+    fn task_state() -> Result<String> {
+        let state = powershell(
+            &format!("{IF_REGISTERED} {{ [string]$task.State }} else {{ 'not registered' }}"),
+            &[],
+        )?;
+        Ok(state.trim().to_owned())
+    }
+
+    pub fn running() -> bool {
+        task_state().is_ok_and(|state| state == "Running")
+    }
+
+    pub fn state() -> String {
+        let state = task_state().unwrap_or_else(|err| format!("unknown: {err:#}"));
+        match name() {
+            Ok(name) => format!("task {name}: {state}"),
+            Err(_) => state,
+        }
+    }
+
+    pub fn install(service: &str) -> Result<PathBuf> {
+        hc_inbox_server::create_private_dir(&endpoint::state_dir()?)?;
+        let path = definition_path()?;
+        write_service(&path, service)?;
+        powershell(
+            "Register-ScheduledTask -TaskName $env:HC_INBOX_TASK -Xml $env:HC_INBOX_TASK_XML -Force | Out-Null; \
+             Start-ScheduledTask -TaskName $env:HC_INBOX_TASK",
+            &[("HC_INBOX_TASK_XML", service)],
+        )?;
+        Ok(path)
+    }
+
+    pub fn uninstall() -> Result<PathBuf> {
+        stop()?;
+        powershell(
+            &format!(
+                "{IF_REGISTERED} {{ Unregister-ScheduledTask -TaskName $env:HC_INBOX_TASK -Confirm:$false }}"
+            ),
+            &[],
+        )?;
+        let path = definition_path()?;
+        std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        Ok(path)
+    }
+
+    pub fn start() -> Result<()> {
+        powershell("Start-ScheduledTask -TaskName $env:HC_INBOX_TASK", &[]).map(drop)
+    }
+
+    /// Stops the server that serves the installed service's socket, then ends the task. Ending
+    /// the task only ends its console host, which leaves the server running.
+    pub fn stop() -> Result<()> {
+        if let Some(definition) = installed().ok().flatten()
+            && let Ok(socket) = definition.socket()
+            && let Some(pid) = server_pid(&socket)
+        {
+            stop_server(pid, &definition.exe)?;
+        }
+        powershell(
+            &format!(
+                "{IF_REGISTERED} {{ if ($task.State -eq 'Running') {{ Stop-ScheduledTask -TaskName $env:HC_INBOX_TASK }} }}"
+            ),
+            &[],
+        )
+        .map(drop)
+    }
+
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle is open and owned by this value.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// The process that serves the pipe at `socket`.
+    fn server_pid(socket: &Path) -> Option<u32> {
+        let pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(socket)
+            .ok()?;
+        let mut pid = 0;
+        // SAFETY: the pipe is open for the call's duration.
+        (unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0).then_some(pid)
+    }
+
+    /// Asks the server `pid` to shut down as Ctrl+C would, through the event it waits on, and
+    /// ends it if it is still running after [`STOP_TIMEOUT`]. Leaves alone a process that runs
+    /// another program than `exe`, such as a server started by hand.
+    fn stop_server(pid: u32, exe: &Path) -> Result<()> {
+        // SAFETY: OpenProcess returns a handle we own, or null.
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("open the server's process {pid}"));
+        }
+        let process = Handle(process);
+        let mut image = vec![0u16; 32 * 1024];
+        let mut len = image.len() as u32;
+        // SAFETY: the buffer holds `len` UTF-16 units.
+        if unsafe {
+            QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, image.as_mut_ptr(), &mut len)
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("find the program of process {pid}"));
+        }
+        let image = PathBuf::from(String::from_utf16_lossy(&image[..len as usize]));
+        if !same_file(&image, exe) {
+            return Ok(());
+        }
+
+        let event: Vec<u16> = hc_inbox_server::stop_event_name(pid)
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: the name is NUL-terminated; the handle comes back owned, or null.
+        let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event.as_ptr()) };
+        if !event.is_null() {
+            let event = Handle(event);
+            // SAFETY: the event is open with EVENT_MODIFY_STATE.
+            unsafe { SetEvent(event.0) };
+            let wait = STOP_TIMEOUT.as_millis() as u32;
+            // SAFETY: the process is open with SYNCHRONIZE.
+            if unsafe { WaitForSingleObject(process.0, wait) } == WAIT_OBJECT_0 {
+                return Ok(());
+            }
+            eprintln!(
+                "warning: the server did not stop within {}s; ending it",
+                STOP_TIMEOUT.as_secs()
+            );
+        }
+        // SAFETY: the process is open with PROCESS_TERMINATE.
+        if unsafe { TerminateProcess(process.0, 1) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("end the server's process {pid}"));
+        }
+        Ok(())
+    }
+
+    /// Where the installed task writes its log, else where an installed one would.
+    fn log_path() -> Result<PathBuf> {
+        let installed = std::fs::read_to_string(definition_path()?)
+            .ok()
+            .and_then(|xml| task::log(&xml));
+        match installed {
+            Some(log) => Ok(log),
+            None => Ok(endpoint::state_dir()?.join("server.log")),
+        }
+    }
+
+    pub fn log_hint() -> Result<String> {
+        Ok(log_path()?.display().to_string())
+    }
+
+    /// Prints the log's last `lines` lines and, with `follow`, what is added to it after them.
+    pub fn log(follow: bool, lines: usize) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let log = log_path()?;
+        let mut file = std::fs::File::open(&log).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!("no log yet at {}", log.display()),
+            _ => anyhow::Error::new(err).context(format!("read {}", log.display())),
+        })?;
+        let mut text = Vec::new();
+        file.read_to_end(&mut text)
+            .with_context(|| format!("read {}", log.display()))?;
+        let start = text
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(at, byte)| **byte == b'\n' && at + 1 < text.len())
+            .nth(lines.saturating_sub(1))
+            .map_or(0, |(at, _)| at + 1);
+        let start = if lines == 0 { text.len() } else { start };
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&text[start..])?;
+        stdout.flush()?;
+        if !follow {
+            return Ok(());
+        }
+        let mut position = text.len() as u64;
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let len = file.metadata()?.len();
+            if len < position {
+                position = 0;
+            }
+            if len > position {
+                file.seek(SeekFrom::Start(position))?;
+                let mut added = Vec::new();
+                file.read_to_end(&mut added)?;
+                position += added.len() as u64;
+                stdout.write_all(&added)?;
+                stdout.flush()?;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1835,5 +2419,90 @@ to = "bot:triage"
             Some(second.join("hc"))
         );
         assert_eq!(find_program(Path::new("hc"), None), None);
+    }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::task::{definition, is_ours, log, quote, split, xml};
+    use super::*;
+
+    fn written() -> Definition {
+        Definition {
+            exe: r"C:\Program Files\hc inbox\hc-inbox-server.exe".into(),
+            config: r"C:\Users\me\100% <inbox> & co\server.toml".into(),
+            env: vec![
+                ("HC_INBOX_SOCKET".into(), r"\\.\pipe\hc-inbox-me".into()),
+                ("HERDR_APP_HOME".into(), r#"C:\a "quoted" dir\"#.into()),
+                ("XDG_CONFIG_HOME".into(), "".into()),
+            ],
+        }
+    }
+
+    const LOG: &str = r"C:\Users\me\AppData\Local\hc-inbox\server.log";
+
+    fn task() -> String {
+        xml(
+            &written(),
+            Path::new(LOG),
+            Path::new(r"C:\Users\me"),
+            r"HOST\me",
+            Path::new(r"C:\Windows\System32\conhost.exe"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_task_runs_the_server_headless_at_logon_with_its_config_environment_and_log() {
+        let task = task();
+        assert!(
+            task.contains("<LogonType>InteractiveToken</LogonType>"),
+            "{task}"
+        );
+        assert!(task.contains("<UserId>HOST\\me</UserId>"), "{task}");
+        assert!(task.contains("<Command>C:\\Windows\\System32\\conhost.exe</Command>"));
+        assert!(task.contains("<WorkingDirectory>C:\\Users\\me</WorkingDirectory>"));
+        assert!(task.contains("&lt;inbox&gt; &amp; co"), "{task}");
+        assert_eq!(definition(&task), Some(written()));
+        assert_eq!(log(&task).as_deref(), Some(Path::new(LOG)));
+        assert!(is_ours(&task));
+    }
+
+    #[test]
+    fn only_tasks_this_tool_registered_are_ours() {
+        let exported = "<Task><RegistrationInfo><Description>hc-inbox server, \
+            https://github.com/doitian/hc-inbox</Description></RegistrationInfo></Task>";
+        assert!(is_ours(exported));
+        let other = "<Task><RegistrationInfo><Description>other</Description></RegistrationInfo>\
+            <Actions><Exec><Arguments>--headless C:\\other.exe</Arguments></Exec></Actions></Task>";
+        assert!(!is_ours(other));
+        assert_eq!(definition(other), None);
+    }
+
+    #[test]
+    fn arguments_survive_the_command_line() {
+        for arg in [
+            "plain",
+            "",
+            "with space",
+            r#"say "hi""#,
+            r"C:\trailing\",
+            r#"C:\a dir\"#,
+            r#"back\\"quote"#,
+            "tab\there",
+            r"\\.\pipe\hc-inbox-me",
+        ] {
+            let quoted = quote(arg).unwrap();
+            assert_eq!(
+                split(&quoted),
+                Some(vec![arg.to_owned()]),
+                "{arg:?} as {quoted}"
+            );
+        }
+        assert_eq!(
+            split(r#"a  "b c"	d"#),
+            Some(vec!["a".into(), "b c".into(), "d".into()])
+        );
+        assert!(quote("line\nbreak").is_err());
     }
 }

@@ -19,9 +19,11 @@ pub const HERDR_APP_ENV: &str = "HC_INBOX_HERDR_APP";
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// The Unix socket. Defaults to `$HC_INBOX_SOCKET`, else the platform default.
+    /// The Unix socket, or on Windows the named pipe. Defaults to `$HC_INBOX_SOCKET`, else the
+    /// platform default.
     pub socket: Option<PathBuf>,
-    /// The redb file. Defaults to `~/.local/state/hc-inbox/inbox.redb`.
+    /// The redb file. Defaults to `~/.local/state/hc-inbox/inbox.redb` (`%LOCALAPPDATA%\hc-inbox\…`
+    /// on Windows).
     pub db: Option<PathBuf>,
     /// Also serve on TCP, with a bearer token, such as `127.0.0.1:7317`.
     pub listen: Option<SocketAddr>,
