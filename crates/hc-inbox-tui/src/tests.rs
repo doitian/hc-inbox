@@ -55,6 +55,7 @@ fn press(app: &mut App, keys: &str) -> Option<Effect> {
         last = app.handle_key(key(match c {
             '\n' => KeyCode::Enter,
             '\x1b' => KeyCode::Esc,
+            '\t' => KeyCode::Tab,
             c => KeyCode::Char(c),
         }));
     }
@@ -714,6 +715,150 @@ fn prompts_draw_over_the_screen() {
     assert!(shown.contains("Other…"), "{shown}");
     press(&mut app, "\x1b?");
     assert!(screen(&app).contains("forward to an hc agent or bot"));
+}
+
+fn chat_agents() -> Vec<Agent> {
+    serde_json::from_value(json!([
+        { "address": "t1", "name": "fix-login", "agent": "claude-code", "where": "hc-inbox" },
+        { "address": "t2", "agent": "pi", "where": "website" },
+        { "address": "t3", "name": "hc-bot-triage", "agent": "pi", "bot": "triage" }
+    ]))
+    .unwrap()
+}
+
+fn chat(app: &App) -> &crate::app::Chat {
+    match &app.mode {
+        Mode::Chat(chat) => chat,
+        other => panic!("expected the chat box, got {other:?}"),
+    }
+}
+
+fn published(effect: Option<Effect>) -> (String, hc_inbox_proto::PublishRequest) {
+    let job = job(effect);
+    match job.request {
+        Request::Publish(request) => (job.label, *request),
+        other => panic!("expected a publish, got {other:?}"),
+    }
+}
+
+fn open_chat() -> App {
+    let mut app = app_with(vec![rollback()]);
+    assert!(matches!(press(&mut app, "c"), Some(Effect::LoadAgents)));
+    app.update(Update::Agents(Ok(chat_agents())));
+    app
+}
+
+#[test]
+fn c_sends_the_text_to_every_recipient_picked_with_at() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\n@web\t");
+    assert_eq!(
+        chat(&app).recipients,
+        ["bot:triage".parse().unwrap(), "hc:t2".parse().unwrap()]
+    );
+    assert_eq!(chat(&app).text, "");
+
+    let (label, request) = published(press(&mut app, "deploy is done\n"));
+    assert_eq!(label, "Sent to @triage @t2");
+    assert_eq!(request.title, "deploy is done");
+    assert_eq!(request.body, "deploy is done");
+    assert_eq!(request.sender, Some(hc_inbox_proto::Address::user()));
+    assert_eq!(request.source.as_deref(), Some("tui"));
+    assert_eq!(request.status, Some(Status::Done));
+    assert_eq!(request.subscribers, chat(&app).recipients);
+
+    assert_eq!(chat(&app).text, "", "the text clears");
+    let (_, again) = published(press(&mut app, "and the next one\n"));
+    assert_eq!(again.subscribers.len(), 2, "the recipients stay");
+    assert_eq!(again.body, "and the next one");
+}
+
+#[test]
+fn backspace_on_empty_text_drops_the_last_recipient() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\n@login\nhi");
+    app.handle_key(key(KeyCode::Backspace));
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!(chat(&app).recipients.len(), 2, "first the text goes");
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!(chat(&app).recipients, ["bot:triage".parse().unwrap()]);
+    app.handle_key(key(KeyCode::Backspace));
+    app.handle_key(key(KeyCode::Backspace));
+    assert!(chat(&app).recipients.is_empty());
+}
+
+#[test]
+fn nothing_is_sent_without_text_or_a_recipient() {
+    let mut app = open_chat();
+    assert!(press(&mut app, "hello\n").is_none());
+    assert!(app.notice.as_ref().unwrap().error);
+    assert_eq!(chat(&app).text, "hello", "the text is kept");
+    app.handle_key(ctrl('u'));
+    press(&mut app, "@t2\n");
+    assert!(press(&mut app, "  \n").is_none());
+}
+
+#[test]
+fn an_at_word_picks_the_highlighted_candidate_or_reads_an_address() {
+    let mut app = open_chat();
+    press(&mut app, "@");
+    assert_eq!(chat(&app).candidates().len(), 3);
+    app.handle_key(ctrl('j'));
+    press(&mut app, "\n");
+    assert_eq!(chat(&app).recipients, ["hc:t2".parse().unwrap()]);
+
+    press(&mut app, "@");
+    assert_eq!(
+        chat(&app).candidates().len(),
+        2,
+        "a recipient is offered once"
+    );
+    press(&mut app, "bot:slack\n");
+    assert_eq!(chat(&app).recipients[1], "bot:slack".parse().unwrap());
+
+    press(&mut app, "mail me@t1 ");
+    assert!(chat(&app).mention().is_none(), "@ inside a word is text");
+    press(&mut app, "@nobody\n");
+    assert_eq!(
+        chat(&app).text,
+        "mail me@t1 @nobody",
+        "no match adds nothing"
+    );
+}
+
+#[test]
+fn the_chat_box_keeps_its_recipients_when_closed() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\ndraft\x1b");
+    assert!(matches!(app.mode, Mode::Normal));
+    press(&mut app, "c");
+    assert_eq!(chat(&app).recipients, ["bot:triage".parse().unwrap()]);
+    assert_eq!(chat(&app).text, "");
+}
+
+#[test]
+fn the_chat_box_shows_recipients_and_candidates() {
+    let mut app = open_chat();
+    press(&mut app, "@tri\nhi @");
+    let shown = screen(&app);
+    assert!(shown.contains("to: @triage"), "{shown}");
+    assert!(shown.contains("hi @"), "{shown}");
+    assert!(shown.contains("fix-login"), "{shown}");
+    assert!(
+        !shown.contains("hc-bot-triage"),
+        "a recipient leaves the list: {shown}"
+    );
+}
+
+#[test]
+fn f_forwards_to_a_running_bot_through_hc_bot() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "f");
+    app.update(Update::Agents(Ok(chat_agents())));
+    assert_eq!(
+        forward_ops(press(&mut app, "triage\n"))[0],
+        Op::AddSubscriber("bot:triage".parse().unwrap())
+    );
 }
 
 #[test]

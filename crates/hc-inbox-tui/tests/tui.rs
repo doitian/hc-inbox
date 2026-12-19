@@ -25,12 +25,18 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Self {
+        Self::start_with(|_| ("/usr/bin/false".into(), "/usr/bin/false".into())).await
+    }
+
+    /// `programs` gives the hc and hc-bot the server delivers with, made in the server's folder.
+    async fn start_with(programs: impl FnOnce(&Path) -> (PathBuf, PathBuf)) -> Self {
         let dir = tempfile::Builder::new().prefix("hct").tempdir().unwrap();
+        let (hc, hc_bot) = programs(dir.path());
         let config = Config {
             socket: Some(dir.path().join("s.sock")),
             db: Some(dir.path().join("inbox.redb")),
-            hc: Some("/usr/bin/false".into()),
-            hc_bot: Some("/usr/bin/false".into()),
+            hc: Some(hc),
+            hc_bot: Some(hc_bot),
             ..Default::default()
         };
         let server = Server::bind(&config).await.unwrap();
@@ -167,6 +173,78 @@ async fn jobs_report_saves_and_conflicts() {
     };
     assert_eq!(saved.status, Status::Done);
     assert_eq!(saved.resolution, Some(Resolution::Answered));
+}
+
+/// A program at `path` that appends its arguments, and its input when `stdin` is set, to `log`.
+fn recorder(path: &Path, log: &Path, stdin: bool) -> PathBuf {
+    let input = if stdin { "; cat" } else { "" };
+    let script = format!(
+        "#!/bin/sh\n{{ echo \"$*\"{input}; echo; }} >> '{}'\n",
+        log.display()
+    );
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_path_buf()
+}
+
+async fn wait_for(log: &Path, text: &str) -> String {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let read = std::fs::read_to_string(log).unwrap_or_default();
+        if read.contains(text) || std::time::Instant::now() > deadline {
+            return read;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chat_box_sends_one_message_to_every_recipient() {
+    let server = TestServer::start_with(|dir| {
+        (
+            recorder(&dir.join("hc"), &dir.join("hc.log"), false),
+            recorder(&dir.join("hc-bot"), &dir.join("hc-bot.log"), true),
+        )
+    })
+    .await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    let mut app = App::new(false);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.update(Update::Agents(Ok(serde_json::from_value(
+        serde_json::json!([
+            { "address": "t7", "name": "fix-login" },
+            { "address": "t9", "bot": "triage" }
+        ]),
+    )
+    .unwrap())));
+    let mut effect = None;
+    for c in "@login\n@triage\nship it\n".chars() {
+        let code = if c == '\n' {
+            KeyCode::Enter
+        } else {
+            KeyCode::Char(c)
+        };
+        effect = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    let Some(Effect::Job(job)) = effect else {
+        panic!("enter sends the text");
+    };
+    jobs.send(job).unwrap();
+    let Update::Saved { message, .. } = next(&updates).await else {
+        panic!("the message is published");
+    };
+    assert_eq!(message.status, Status::Done);
+    assert_eq!(message.body, "ship it");
+
+    let hc = wait_for(&server.dir.path().join("hc.log"), "ship it").await;
+    assert!(hc.contains("send --json -- t7"), "{hc}");
+    let bot = wait_for(&server.dir.path().join("hc-bot.log"), "ship it").await;
+    assert!(bot.contains("send triage -"), "{bot}");
 }
 
 fn result_file_writer(record: &str) -> String {

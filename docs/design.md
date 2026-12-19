@@ -88,7 +88,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
   "id": "msg_01J…",               // ULID
   "version": 7,                   // bumped on every change; delivery records don't change it
   "status": "pending",            // new | triage | pending | done
-  "source": "feed:github",         // where it came in: feed:<name>, cli, bot:<name>, api
+  "source": "feed:github",         // where it came in: feed:<name>, cli, tui, bot:<name>, api
   "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
   "subscribers": [{ "kind": "bot", "address": "triage" }, { "kind": "user" }],
   "title": "Deploy failed on main",
@@ -381,8 +381,22 @@ the 1000 most recently updated messages in `triage` (the API's largest list), an
 ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` answers the current
 question (choices, then an optional note, or free text); `r` opens the message's review request in plannotator-tui; `f` forwards to another
-hc agent or bot; `d` marks done; `x` dismisses. It follows `/v1/events`, so changes from bots appear without a
-refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message becomes pending.
+hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses. It follows `/v1/events`, so changes from bots
+appear without a refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message
+becomes pending.
+
+The forward list and the chat box offer the live terminals of `hc ls --json`, leaving out `$HC_TERMINAL_ID`. A terminal
+that `hc-bot list --json` names as a bot's is that bot, shown by its folder's name (`@triage`) and addressed as
+`bot:<name>`, so the server delivers through hc-bot; without a working hc-bot every terminal is a plain `hc` address.
+
+**Chat box.** In the chat box, `@` at the start of a word opens a list of those agents, filtered by the rest of the word;
+`enter` or `tab` takes the highlighted one out of the text and adds it to the recipients (once each). `@bot:<name>` or
+`@hc:<terminal>` adds that address, such as a bot that is not running. `enter` otherwise publishes the text to every
+recipient as one message: sender `user`, source `tui`, status `done` (it waits on nobody in the inbox; the recipients
+get it all the same), the text as the body and its first line, cut to 72 characters, as the title. The text clears and
+the recipients stay for the next message. `backspace` in an empty box drops the last recipient. `esc` closes the box;
+it opens again with the same recipients. A reply from a recipient goes, as any reply does, to the other recipients and
+is kept in the message's history.
 
 ## Forward rules
 

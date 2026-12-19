@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hc_inbox_proto::{
-    Address, AddressKind, Answer, AnswerRequest, Message, Op, PatchRequest, Question, ReplyRequest,
-    Resolution, ReviewRequest, Status,
+    Address, AddressKind, Answer, AnswerRequest, Message, Op, PatchRequest, PublishRequest,
+    Question, ReplyRequest, Resolution, ReviewRequest, Status,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -86,29 +86,35 @@ pub struct Forward {
     pub cursor: usize,
 }
 
+/// The agents with every word of `query` in one of their fields.
+fn matching<'a>(agents: &'a Option<Result<Vec<Agent>, String>>, query: &str) -> Vec<&'a Agent> {
+    let Some(Ok(agents)) = agents else {
+        return Vec::new();
+    };
+    let query = query.to_lowercase();
+    agents
+        .iter()
+        .filter(|agent| {
+            let fields = [
+                Some(agent.address.as_str()),
+                agent.name.as_deref(),
+                agent.agent.as_deref(),
+                agent.place.as_deref(),
+                agent.bot.as_deref(),
+            ];
+            query.split_whitespace().all(|word| {
+                fields
+                    .iter()
+                    .flatten()
+                    .any(|field| field.to_lowercase().contains(word))
+            })
+        })
+        .collect()
+}
+
 impl Forward {
     pub fn matches(&self) -> Vec<&Agent> {
-        let Some(Ok(agents)) = &self.agents else {
-            return Vec::new();
-        };
-        let query = self.query.to_lowercase();
-        agents
-            .iter()
-            .filter(|agent| {
-                let fields = [
-                    Some(agent.address.as_str()),
-                    agent.name.as_deref(),
-                    agent.agent.as_deref(),
-                    agent.place.as_deref(),
-                ];
-                query.split_whitespace().all(|word| {
-                    fields
-                        .iter()
-                        .flatten()
-                        .any(|field| field.to_lowercase().contains(word))
-                })
-            })
-            .collect()
+        matching(&self.agents, &self.query)
     }
 
     /// The highlighted agent, else the query read as an address (`bot:triage`, `hc:t12`) or as
@@ -119,13 +125,106 @@ impl Forward {
             return query.parse().ok();
         }
         if let Some(agent) = self.matches().get(self.cursor) {
-            return Some(Address {
-                kind: AddressKind::Hc,
-                address: Some(agent.address.clone()),
-                name: agent.name.clone(),
-            });
+            return Some(agent.target());
         }
         (!query.is_empty()).then(|| Address::new(AddressKind::Hc, query))
+    }
+}
+
+/// The chat box: a line of text for every recipient picked with `@`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chat {
+    pub recipients: Vec<Address>,
+    pub text: String,
+    /// `None` until hc has listed them.
+    pub agents: Option<Result<Vec<Agent>, String>>,
+    /// The highlighted candidate while picking.
+    pub cursor: usize,
+}
+
+impl Chat {
+    /// What follows the `@` of the word being typed, when that word starts with one.
+    pub fn mention(&self) -> Option<&str> {
+        self.text[mention_start(&self.text)..].strip_prefix('@')
+    }
+
+    /// The agents the `@` word matches that are not recipients yet.
+    pub fn candidates(&self) -> Vec<&Agent> {
+        let Some(query) = self.mention() else {
+            return Vec::new();
+        };
+        matching(&self.agents, query)
+            .into_iter()
+            .filter(|agent| {
+                let target = agent.target();
+                !self.recipients.iter().any(|r| r.same_target(&target))
+            })
+            .collect()
+    }
+
+    /// The highlighted candidate, else the `@` word read as an address (`@bot:triage`,
+    /// `@hc:t12`), which also reaches a bot that is not running.
+    fn picked(&self) -> Option<Address> {
+        let query = self.mention()?;
+        if query.contains(':') {
+            return query.parse().ok();
+        }
+        self.candidates()
+            .get(self.cursor)
+            .map(|agent| agent.target())
+    }
+
+    /// Takes the `@` word out of the text and adds what it names to the recipients.
+    fn pick(&mut self) -> bool {
+        let Some(address) = self.picked() else {
+            return false;
+        };
+        self.text.truncate(mention_start(&self.text));
+        if !self.recipients.iter().any(|r| r.same_target(&address)) {
+            self.recipients.push(address);
+        }
+        self.cursor = 0;
+        true
+    }
+}
+
+fn mention_start(text: &str) -> usize {
+    text.char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8())
+}
+
+/// How a recipient shows in the chat box: a bot by its name, an hc agent by its terminal's
+/// name or address.
+pub fn mention(address: &Address) -> String {
+    match (address.kind, &address.name, &address.address) {
+        (AddressKind::Bot, _, Some(bot)) => format!("@{bot}"),
+        (AddressKind::Hc, Some(name), _) => format!("@{name}"),
+        (AddressKind::Hc, None, Some(terminal)) => format!("@{terminal}"),
+        _ => format!("@{address}"),
+    }
+}
+
+const CHAT_TITLE_CHARS: usize = 72;
+
+/// The text as a message from the user to every recipient. It is published done: it waits on
+/// nobody in the inbox, and the recipients get it all the same.
+fn chat_request(recipients: &[Address], text: &str) -> PublishRequest {
+    let text = text.trim();
+    let first = text.lines().next().unwrap_or_default();
+    let title = match first.char_indices().nth(CHAT_TITLE_CHARS) {
+        Some((cut, _)) => format!("{}…", &first[..cut]),
+        None => first.to_string(),
+    };
+    PublishRequest {
+        title,
+        body: text.to_string(),
+        source: Some("tui".into()),
+        sender: Some(Address::user()),
+        subscribers: recipients.to_vec(),
+        status: Some(Status::Done),
+        ..Default::default()
     }
 }
 
@@ -136,6 +235,7 @@ pub enum Mode {
     Choose(Choose),
     Text { typing: Typing, text: String },
     Forward(Forward),
+    Chat(Chat),
 }
 
 #[derive(Debug)]
@@ -152,6 +252,8 @@ pub struct App {
     reviews: HashMap<String, Waiting>,
     next_token: u64,
     pub detail_scroll: u16,
+    /// The recipients of the chat box when it was last closed, for when it opens again.
+    chat_recipients: Vec<Address>,
 }
 
 impl App {
@@ -167,6 +269,7 @@ impl App {
             reviews: HashMap::new(),
             next_token: 0,
             detail_scroll: 0,
+            chat_recipients: Vec::new(),
         }
     }
 
@@ -296,12 +399,17 @@ impl App {
                 }
             }
             Update::Review(event) => return self.review_event(event),
-            Update::Agents(agents) => {
-                if let Mode::Forward(forward) = &mut self.mode {
+            Update::Agents(agents) => match &mut self.mode {
+                Mode::Forward(forward) => {
                     forward.agents = Some(agents);
                     forward.cursor = 0;
                 }
-            }
+                Mode::Chat(chat) => {
+                    chat.agents = Some(agents);
+                    chat.cursor = 0;
+                }
+                _ => {}
+            },
         }
         None
     }
@@ -411,6 +519,7 @@ impl App {
             Mode::Choose(choose) => self.choose_key(choose, key),
             Mode::Text { typing, text } => self.text_key(typing, text, key),
             Mode::Forward(forward) => self.forward_key(forward, key),
+            Mode::Chat(chat) => self.chat_key(chat, key),
         }
     }
 
@@ -443,6 +552,15 @@ impl App {
                     id: message.id.clone(),
                     version: message.version,
                     query: String::new(),
+                    agents: None,
+                    cursor: 0,
+                });
+                return Some(Effect::LoadAgents);
+            }
+            KeyCode::Char('c') => {
+                self.mode = Mode::Chat(Chat {
+                    recipients: self.chat_recipients.clone(),
+                    text: String::new(),
                     agents: None,
                     cursor: 0,
                 });
@@ -702,6 +820,65 @@ impl App {
         }
         self.mode = Mode::Forward(forward);
         None
+    }
+
+    fn chat_key(&mut self, mut chat: Chat, key: KeyEvent) -> Option<Effect> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let picking = chat.mention().is_some();
+        if picking && let Some(delta) = movement(key, false) {
+            let last = chat.candidates().len().saturating_sub(1);
+            chat.cursor = chat.cursor.saturating_add_signed(delta).min(last);
+            self.mode = Mode::Chat(chat);
+            return None;
+        }
+        let mut effect = None;
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Enter | KeyCode::Tab if picking => {
+                chat.pick();
+            }
+            KeyCode::Enter => effect = self.send_chat(&mut chat),
+            KeyCode::Backspace if chat.text.is_empty() => {
+                chat.recipients.pop();
+            }
+            KeyCode::Backspace => {
+                chat.text.pop();
+                chat.cursor = 0;
+            }
+            KeyCode::Char('u') if control => chat.text.clear(),
+            KeyCode::Char('w') if control => {
+                delete_word(&mut chat.text);
+                chat.cursor = 0;
+            }
+            KeyCode::Char(c) if !control => {
+                chat.text.push(c);
+                chat.cursor = 0;
+            }
+            _ => {}
+        }
+        self.chat_recipients = chat.recipients.clone();
+        self.mode = Mode::Chat(chat);
+        effect
+    }
+
+    /// Sends the text to every recipient and clears it; the recipients stay for the next one.
+    fn send_chat(&mut self, chat: &mut Chat) -> Option<Effect> {
+        if chat.text.trim().is_empty() {
+            return None;
+        }
+        if chat.recipients.is_empty() {
+            self.warn("No recipient: type @ to add one");
+            return None;
+        }
+        let to: Vec<String> = chat.recipients.iter().map(mention).collect();
+        let request = chat_request(&chat.recipients, &chat.text);
+        chat.text.clear();
+        chat.cursor = 0;
+        Some(Effect::Job(Job {
+            id: String::new(),
+            label: format!("Sent to {}", to.join(" ")),
+            request: Request::Publish(Box::new(request)),
+        }))
     }
 
     fn review(&mut self) -> Option<Effect> {

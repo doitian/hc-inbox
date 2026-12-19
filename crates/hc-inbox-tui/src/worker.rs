@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::{
-    AnswerRequest, Endpoint, Event, ListQuery, Message, PatchRequest, ReplyRequest, Status,
+    Address, AddressKind, AnswerRequest, Endpoint, Event, ListQuery, Message, PatchRequest,
+    PublishRequest, ReplyRequest, Status,
 };
 use serde::Deserialize;
 
@@ -30,17 +31,20 @@ pub enum Request {
         if_version: u64,
         finish: bool,
     },
+    /// A new message, such as one written in the chat box.
+    Publish(Box<PublishRequest>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Job {
+    /// The message the request changes; empty for [`Request::Publish`].
     pub id: String,
     /// What the change does, for the status line.
     pub label: String,
     pub request: Request,
 }
 
-/// An hc terminal that a message can be forwarded to.
+/// An hc terminal that a message can be forwarded or sent to.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Agent {
     pub address: String,
@@ -50,6 +54,24 @@ pub struct Agent {
     pub agent: Option<String>,
     #[serde(default, rename = "where")]
     pub place: Option<String>,
+    /// The hc-bot running in this terminal, named after its folder.
+    #[serde(default)]
+    pub bot: Option<String>,
+}
+
+impl Agent {
+    /// Where the server delivers to it: a bot through hc-bot, which restarts it when needed,
+    /// any other agent through its terminal.
+    pub fn target(&self) -> Address {
+        match &self.bot {
+            Some(bot) => Address::new(AddressKind::Bot, bot),
+            None => Address {
+                kind: AddressKind::Hc,
+                address: Some(self.address.clone()),
+                name: self.name.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -127,6 +149,7 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
                 },
             )
         }
+        Request::Publish(publish) => client.publish(publish),
     }
 }
 
@@ -205,8 +228,9 @@ fn connect(
     Ok((messages, events))
 }
 
-/// The live terminals in hc, from `hc ls --json`, without `own`.
-pub fn agents(hc: &Path, own: Option<&str>) -> Result<Vec<Agent>, String> {
+/// The live terminals in hc, from `hc ls --json`, without `own`, each bot among them marked
+/// from `hc-bot list --json`. Without a working hc-bot, bots are listed as plain terminals.
+pub fn agents(hc: &Path, hc_bot: &Path, own: Option<&str>) -> Result<Vec<Agent>, String> {
     let output = Command::new(hc)
         .args(["ls", "--json"])
         .stdin(Stdio::null())
@@ -216,7 +240,42 @@ pub fn agents(hc: &Path, own: Option<&str>) -> Result<Vec<Agent>, String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("hc ls failed: {}", stderr.trim()));
     }
-    parse_agents(&output.stdout, own)
+    let mut agents = parse_agents(&output.stdout, own)?;
+    let bots = Command::new(hc_bot)
+        .args(["list", "--json"])
+        .env("HC_INBOX_HC", hc)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(output) = bots
+        && output.status.success()
+    {
+        mark_bots(&mut agents, &output.stdout);
+    }
+    Ok(agents)
+}
+
+fn mark_bots(agents: &mut [Agent], json: &[u8]) {
+    #[derive(Deserialize)]
+    struct Bot {
+        name: String,
+        terminal: Option<Running>,
+    }
+    #[derive(Deserialize)]
+    struct Running {
+        address: String,
+    }
+    let Ok(bots) = serde_json::from_slice::<Vec<Bot>>(json) else {
+        return;
+    };
+    for bot in bots {
+        let Some(running) = bot.terminal else {
+            continue;
+        };
+        if let Some(agent) = agents.iter_mut().find(|a| a.address == running.address) {
+            agent.bot = Some(bot.name);
+        }
+    }
 }
 
 fn parse_agents(json: &[u8], own: Option<&str>) -> Result<Vec<Agent>, String> {
@@ -250,5 +309,25 @@ mod tests {
         assert_eq!(agents[0].place.as_deref(), Some("app"));
         assert_eq!(agents[1].name.as_deref(), Some("fix-login"));
         assert!(parse_agents(b"nope", None).is_err());
+    }
+
+    #[test]
+    fn running_bots_are_marked_by_their_terminal() {
+        let mut agents = parse_agents(
+            br#"{"terminals":[{"address":"t1"},{"address":"t2"}]}"#,
+            None,
+        )
+        .unwrap();
+        mark_bots(
+            &mut agents,
+            br#"[{"name":"triage","terminal":{"address":"t2","status":"idle"}},
+                 {"name":"slack","terminal":null}]"#,
+        );
+        assert_eq!(agents[0].bot, None);
+        assert_eq!(agents[1].bot.as_deref(), Some("triage"));
+        assert_eq!(agents[1].target().to_string(), "bot:triage");
+        assert_eq!(agents[0].target().to_string(), "hc:t1");
+        mark_bots(&mut agents, b"not json");
+        assert_eq!(agents[1].bot.as_deref(), Some("triage"));
     }
 }

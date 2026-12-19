@@ -6,7 +6,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Connection, Mode, Typing, current_question};
+use crate::app::{App, Connection, Mode, Typing, current_question, mention};
+use crate::worker::Agent;
 
 const HELP: &[(&str, &str)] = &[
     ("j/k ctrl-j/ctrl-k", "move"),
@@ -16,6 +17,7 @@ const HELP: &[(&str, &str)] = &[
         "open the review in plannotator-tui (again: stop waiting)",
     ),
     ("f", "forward to an hc agent or bot"),
+    ("c", "chat: send text to agents picked with @"),
     ("d", "mark done"),
     ("x", "dismiss"),
     ("a", "show triage and done too"),
@@ -297,7 +299,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Red),
         ),
         (None, _) => (
-            "enter answer  r review  f forward  d done  x dismiss  a all  ? help  q quit".into(),
+            "enter answer  r review  f forward  c chat  d done  x dismiss  a all  ? help  q quit"
+                .into(),
             Style::new().fg(Color::DarkGray),
         ),
     };
@@ -331,6 +334,24 @@ fn render_help(frame: &mut Frame) {
         Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Keys ")),
         area,
     );
+}
+
+/// A candidate to forward or send to: a bot by its name, any other agent by its terminal.
+fn agent_line(agent: &Agent) -> Line<'static> {
+    let mut text = match &agent.bot {
+        Some(bot) => format!("@{}  bot", clean(bot)),
+        None => clean(&agent.address),
+    };
+    let address = agent.bot.as_ref().map(|_| &agent.address);
+    for part in [&agent.name, &agent.agent, &agent.place]
+        .into_iter()
+        .flatten()
+        .chain(address)
+    {
+        text.push_str("  ");
+        text.push_str(&clean(part));
+    }
+    Line::raw(text)
 }
 
 /// The rows of a list shown in `rows` lines: a window that always holds `cursor`.
@@ -389,17 +410,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode) {
                 None => head.push(Line::styled("listing hc terminals…", dim)),
                 Some(Err(err)) => head.push(Line::styled(clean(err), Style::new().fg(Color::Red))),
                 Some(Ok(_)) => {
-                    for agent in forward.matches() {
-                        let mut text = clean(&agent.address);
-                        for part in [&agent.name, &agent.agent, &agent.place]
-                            .into_iter()
-                            .flatten()
-                        {
-                            text.push_str("  ");
-                            text.push_str(&clean(part));
-                        }
-                        items.push(Line::raw(text));
-                    }
+                    items.extend(forward.matches().into_iter().map(agent_line));
                     cursor = Some(forward.cursor);
                 }
             }
@@ -407,6 +418,33 @@ fn render_prompt(frame: &mut Frame, mode: &Mode) {
                 "Forward".to_string(),
                 "type to filter or bot:name, hc:t12  ctrl-j/ctrl-k move  enter forward  esc cancel",
             )
+        }
+        Mode::Chat(chat) => {
+            let to = if chat.recipients.is_empty() {
+                Span::styled("type @ to add a recipient", dim)
+            } else {
+                let names: Vec<String> =
+                    chat.recipients.iter().map(|r| clean(&mention(r))).collect();
+                Span::styled(names.join(" "), Style::new().fg(Color::Cyan))
+            };
+            head.push(Line::from(vec![Span::raw("to: "), to]));
+            head.push(Line::raw(format!("{}▏", clean(&chat.text))));
+            let hint = if chat.mention().is_some() {
+                match &chat.agents {
+                    None => head.push(Line::styled("listing hc terminals…", dim)),
+                    Some(Err(err)) => {
+                        head.push(Line::styled(clean(err), Style::new().fg(Color::Red)))
+                    }
+                    Some(Ok(_)) => {
+                        items.extend(chat.candidates().into_iter().map(agent_line));
+                        cursor = Some(chat.cursor);
+                    }
+                }
+                "ctrl-j/ctrl-k move  enter/tab add  or type @bot:name, @hc:t12  esc close"
+            } else {
+                "enter send  backspace on empty text drops a recipient  esc close"
+            };
+            ("Chat".to_string(), hint)
         }
         Mode::Normal | Mode::Help => return,
     };
