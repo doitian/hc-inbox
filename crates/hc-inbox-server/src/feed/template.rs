@@ -1,9 +1,13 @@
 //! A feed's `title_template`, `body_template` and `url_template`: minijinja templates that
 //! render a message's fields from its item.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context as _, Result};
+use hc_inbox_proto::json;
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::config::FeedConfig;
@@ -36,19 +40,115 @@ impl Templates {
         Ok(Self { env })
     }
 
-    /// The field rendered from `item`, whose top-level keys are variables and which is itself
-    /// `item`. `None` when the feed has no such template or it fails on this item, so the
-    /// caller falls back to what it would use without one.
-    pub(super) fn render(&self, name: &str, item: &Value, source: &str) -> Option<String> {
+    /// The field rendered from the item's `text`, whose top-level keys are variables and
+    /// which is itself `item`. `None` when the feed has no such template or it fails on this
+    /// item, so the caller falls back to what it would use without one.
+    pub(super) fn render(&self, name: &str, text: &str, source: &str) -> Option<String> {
         let template = self.env.get_template(name).ok()?;
-        let mut vars = match item {
+        let item = match serde_json::from_str::<&RawValue>(text.trim()) {
+            Ok(raw) => exact(raw, 0),
+            Err(_) => Value::String(text.to_string()),
+        };
+        let mut vars = match &item {
             Value::Object(map) => map.clone(),
             _ => Map::new(),
         };
-        vars.insert("item".into(), item.clone());
+        vars.insert("item".into(), item);
         template
             .render(Serde(vars))
             .inspect_err(|err| tracing::warn!("{source}: {name}_template failed: {err:#}"))
             .ok()
+    }
+}
+
+/// How deep [`exact`] reads; deeper values are their compact JSON text.
+const MAX_DEPTH: usize = 128;
+
+/// `raw` as a value whose numbers are exact: a number that neither 64-bit integers nor
+/// `f64` hold exactly becomes the string of its digits as written, so an id renders whole
+/// rather than rounded.
+fn exact(raw: &RawValue, depth: usize) -> Value {
+    let text = raw.get().trim();
+    if depth == MAX_DEPTH {
+        return Value::String(json::compact(text));
+    }
+    let parsed = match text.as_bytes().first() {
+        Some(b'{') => serde_json::from_str::<BTreeMap<String, &RawValue>>(text)
+            .map(|map| {
+                map.into_iter()
+                    .map(|(key, value)| (key, exact(value, depth + 1)))
+                    .collect()
+            })
+            .ok(),
+        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text)
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|item| exact(item, depth + 1))
+                    .collect()
+            })
+            .ok(),
+        Some(b'-' | b'0'..=b'9') => Some(number(text)),
+        _ => serde_json::from_str(text).ok(),
+    };
+    parsed.unwrap_or_else(|| Value::String(text.to_string()))
+}
+
+fn number(text: &str) -> Value {
+    if let Ok(n) = text.parse::<i64>() {
+        return n.into();
+    }
+    if let Ok(n) = text.parse::<u64>() {
+        return n.into();
+    }
+    let mantissa = text.split(['e', 'E']).next().unwrap_or_default();
+    let digits = mantissa
+        .chars()
+        .filter(char::is_ascii_digit)
+        .skip_while(|&digit| digit == '0')
+        .count();
+    match text.parse::<f64>() {
+        Ok(n) if mantissa.contains('.') && digits <= 15 && n.is_finite() => n.into(),
+        _ => Value::String(text.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exact_text(text: &str) -> Value {
+        exact(serde_json::from_str(text).unwrap(), 0)
+    }
+
+    #[test]
+    fn numbers_a_float_or_64_bits_cant_hold_keep_their_digits() {
+        assert_eq!(
+            exact_text(
+                r#"{"a":[-3, 18446744073709551615, 1.5, 18446744073709551617, 1e400, 0.1000000000000000055511]}"#
+            ),
+            serde_json::json!({ "a": [
+                -3, 18446744073709551615u64, 1.5, "18446744073709551617", "1e400",
+                "0.1000000000000000055511"
+            ]})
+        );
+        assert_eq!(
+            exact_text(r#"[true, null, "s"]"#),
+            serde_json::json!([true, null, "s"])
+        );
+    }
+
+    #[test]
+    fn deep_values_become_their_text() {
+        let depth = MAX_DEPTH + 10;
+        let deep = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        let mut value = &exact_text(&deep);
+        for _ in 0..MAX_DEPTH {
+            value = &value[0];
+        }
+        assert_eq!(
+            value,
+            &Value::String(format!("{}1{}", "[".repeat(10), "]".repeat(10)))
+        );
     }
 }

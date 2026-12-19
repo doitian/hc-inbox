@@ -19,14 +19,14 @@ pub(super) fn publish_request(feed: &Feed, item: &Item) -> (PublishRequest, Opti
         .filter(|id| !id.is_empty());
     let source = feed.source();
     let request = PublishRequest {
-        title: title(feed, &item.text, &value),
+        title: title(feed, &item.text),
         body: feed
             .templates
-            .render(BODY, &value, &source)
+            .render(BODY, &item.text, &source)
             .unwrap_or_else(|| pick(feed.body.as_deref(), &value)),
         url: feed
             .templates
-            .render(URL, &value, &source)
+            .render(URL, &item.text, &source)
             .and_then(|url| web_link(&url)),
         source: Some(source),
         payload: Some(payload),
@@ -96,10 +96,10 @@ pub(super) fn pointer_text(text: &str, pointer: &str) -> Option<String> {
 /// item on one line, cut to its lines as `title_lines` says; the source when that is blank,
 /// since a message needs a title. A pointer is read from the item's text, so numbers keep
 /// every digit.
-fn title(feed: &Feed, text: &str, item: &Value) -> String {
+fn title(feed: &Feed, text: &str) -> String {
     let title = feed
         .templates
-        .render(TITLE, item, &feed.source())
+        .render(TITLE, text, &feed.source())
         .or_else(|| {
             feed.title
                 .as_deref()
@@ -126,12 +126,11 @@ fn one_line(text: &str, keep: TitleLines) -> String {
     }
 }
 
-/// `text` trimmed, when it is an `http` or `https` URL: an item is untrusted, and the link
-/// is meant to be opened.
+/// `text` as a URL, escaped where it must be so it reads as one link, when it is an `http`
+/// or `https` URL: an item is untrusted, and the link is meant to be opened.
 fn web_link(text: &str) -> Option<String> {
-    let text = text.trim();
-    let url = url::Url::parse(text).ok()?;
-    matches!(url.scheme(), "http" | "https").then(|| text.to_string())
+    let url = url::Url::parse(text.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.into())
 }
 
 /// The value at `pointer`, else the whole item: a string as it is, anything else
@@ -296,6 +295,20 @@ mod tests {
     }
 
     #[test]
+    fn a_url_keeps_every_digit_of_a_large_id() {
+        let feed = feed("url_template = \"https://x.example/items/{{ id }}?n={{ n }}\"");
+        let url = |text: &str| request(&feed, text).0.url.unwrap();
+        assert_eq!(
+            url(r#"{"id":18446744073709551616,"n":1}"#),
+            "https://x.example/items/18446744073709551616?n=1"
+        );
+        assert_eq!(
+            url(r#"{"id":18446744073709551617,"n":1}"#),
+            "https://x.example/items/18446744073709551617?n=1"
+        );
+    }
+
+    #[test]
     fn a_url_must_be_http() {
         let feed = feed("url_template = \"{{ link }}\"");
         let url = |link: &str| request(&feed, &format!(r#"{{"link":"{link}"}}"#)).0.url;
@@ -303,7 +316,11 @@ mod tests {
             url(" https://x.example/a "),
             Some("https://x.example/a".into())
         );
-        assert_eq!(url("http://x.example"), Some("http://x.example".into()));
+        assert_eq!(url("http://x.example"), Some("http://x.example/".into()));
+        assert_eq!(
+            url("https://example.org/releases/June notes?q=a b"),
+            Some("https://example.org/releases/June%20notes?q=a%20b".into())
+        );
         assert_eq!(url("javascript:alert(1)"), None);
         assert_eq!(url("file:///etc/passwd"), None);
         assert_eq!(url("not a url"), None);
