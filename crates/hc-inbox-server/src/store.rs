@@ -56,6 +56,8 @@ pub enum StoreError {
         expected: u64,
         current: Box<Message>,
     },
+    #[error("the idempotency key {key:?} published {id}, which has been purged")]
+    Purged { key: String, id: String },
     #[error("{0}")]
     Invalid(String),
     #[error("database: {0}")]
@@ -203,7 +205,10 @@ impl Store {
             };
             if let Some(id) = existing {
                 let messages = txn.open_table(MESSAGES)?;
-                let message = read_message(&messages, &id)?.ok_or(StoreError::NotFound(id))?;
+                let message = read_message(&messages, &id)?.ok_or_else(|| StoreError::Purged {
+                    key: key.clone(),
+                    id,
+                })?;
                 return Ok((message, false));
             }
             txn.open_table(IDEMPOTENCY)?
@@ -611,9 +616,10 @@ impl Store {
         Ok(counts)
     }
 
-    /// Removes the done messages last updated before `before`, with their events and the idempotency keys that name
-    /// them, and records the time it ran. Their feed item ids stay, so a feed that replays a purged item still has it
-    /// dropped, and so do their queued deliveries, which carry their own body. Returns how many messages it removed.
+    /// Removes the done messages last updated before `before`, with their events, and records the time it ran. The
+    /// idempotency keys that name them stay, so a retry of a purged publish is refused rather than published again;
+    /// so do their feed item ids, so a feed that replays a purged item still has it dropped, and their queued
+    /// deliveries, which carry their own body. Returns how many messages it removed.
     pub fn purge(&self, before: Timestamp) -> Result<usize> {
         let txn = self.db.begin_write()?;
         let purged = {
@@ -641,8 +647,6 @@ impl Store {
                     serde_json::from_slice::<EventMessage>(value)
                         .map_or(true, |event| !ids.contains(&event.message.id))
                 })?;
-                txn.open_table(IDEMPOTENCY)?
-                    .retain(|_, id| !ids.contains(id))?;
             }
             let now = (self.now)().as_second().max(0) as u64;
             meta.insert(META_LAST_PURGE, now)?;
@@ -662,20 +666,22 @@ impl Store {
     }
 
     /// Purges the done messages older than `retention.after` once `retention.interval` has passed since the last
-    /// purge, or at once when none ran yet. Returns how many messages it removed, or `None` when no purge was due.
-    pub fn purge_if_due(&self, retention: Retention) -> Result<Option<usize>> {
+    /// purge, or at once when none ran yet. Returns how many messages it removed, `None` when no purge was due, and
+    /// when the next purge is due.
+    pub fn purge_if_due(&self, retention: Retention) -> Result<(Option<usize>, Timestamp)> {
         let now = (self.now)();
-        let due = match self.last_purge()? {
-            None => true,
-            Some(last) => last
-                .checked_add(retention.interval)
-                .is_ok_and(|next| next <= now),
+        let next_after = |last: Timestamp| {
+            last.checked_add(retention.interval)
+                .unwrap_or(Timestamp::MAX)
         };
-        if !due {
-            return Ok(None);
+        if let Some(last) = self.last_purge()?
+            && next_after(last) > now
+        {
+            return Ok((None, next_after(last)));
         }
         let before = now.checked_sub(retention.after).unwrap_or(Timestamp::MIN);
-        self.purge(before).map(Some)
+        let purged = self.purge(before)?;
+        Ok((Some(purged), next_after(now)))
     }
 
     /// `change` edits the message and names the history event, or returns `None` when it
@@ -2012,7 +2018,7 @@ mod tests {
     }
 
     #[test]
-    fn a_purge_removes_done_messages_updated_before_it_with_their_events_and_keys() {
+    fn a_purge_removes_done_messages_updated_before_it_with_their_events() {
         static NOW: AtomicI64 = AtomicI64::new(0);
         fn clock() -> Timestamp {
             Timestamp::from_second(NOW.load(AtomicOrdering::SeqCst)).unwrap()
@@ -2044,15 +2050,16 @@ mod tests {
         assert_eq!((counts.pending, counts.done), (1, 1));
         assert_eq!(store.last_purge().unwrap(), Some(days(40)));
 
-        let (again, created) = store
-            .publish(PublishRequest {
-                title: "again".into(),
-                idempotency_key: Some("k".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(created, "the purged message's key is free again");
-        assert_ne!(again.id, old.id);
+        let retry = store.publish(PublishRequest {
+            title: "old".into(),
+            idempotency_key: Some("k".into()),
+            ..Default::default()
+        });
+        assert!(
+            matches!(retry, Err(StoreError::Purged { ref id, .. }) if *id == old.id),
+            "a retry of a purged publish publishes nothing: {retry:?}"
+        );
+        assert_eq!(store.counts().unwrap().done, 1);
     }
 
     #[test]
@@ -2143,24 +2150,24 @@ mod tests {
         finish(&store, &message.id, true);
         assert_eq!(
             store.purge_if_due(retention).unwrap(),
-            Some(0),
+            (Some(0), days(7)),
             "none ran yet"
         );
         set(6);
-        assert_eq!(store.purge_if_due(retention).unwrap(), None);
+        assert_eq!(store.purge_if_due(retention).unwrap(), (None, days(7)));
         drop(store);
 
         let mut store = Store::open(&dir.path().join("inbox.redb")).unwrap();
         store.now = clock;
-        assert_eq!(store.purge_if_due(retention).unwrap(), None);
+        assert_eq!(store.purge_if_due(retention).unwrap(), (None, days(7)));
         set(7);
         assert_eq!(
             store.purge_if_due(retention).unwrap(),
-            Some(0),
+            (Some(0), days(14)),
             "kept for 30 days"
         );
         set(31);
-        assert_eq!(store.purge_if_due(retention).unwrap(), Some(1));
+        assert_eq!(store.purge_if_due(retention).unwrap(), (Some(1), days(38)));
         assert!(store.get(&message.id).is_err());
     }
 }

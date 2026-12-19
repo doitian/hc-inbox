@@ -841,7 +841,12 @@ async fn the_server_purges_old_done_messages_at_start_and_counts_events_on() {
     let dir = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
     let (old, last) = {
         let store = hc_inbox_server::Store::open(&dir.path().join("inbox.redb")).unwrap();
-        let (message, _) = store.publish(titled("old")).unwrap();
+        let (message, _) = store
+            .publish(PublishRequest {
+                idempotency_key: Some("k".into()),
+                ..titled("old")
+            })
+            .unwrap();
         store
             .answer(
                 &message.id,
@@ -870,6 +875,14 @@ async fn the_server_purges_old_done_messages_at_start_and_counts_events_on() {
         assert!(Instant::now() < deadline, "the done message is purged");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let retry = client
+        .publish(&PublishRequest {
+            idempotency_key: Some("k".into()),
+            ..titled("old")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(retry.status(), Some(410), "{retry}");
     let mut events = client.events(Some(0)).await.unwrap();
     let next = client.publish(&titled("next")).await.unwrap();
     let event = next_event(&mut events).await;

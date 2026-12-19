@@ -98,6 +98,7 @@ impl From<StoreError> for ApiError {
         let status = match &err {
             StoreError::NotFound(_) => StatusCode::NOT_FOUND,
             StoreError::Conflict { .. } => StatusCode::CONFLICT,
+            StoreError::Purged { .. } => StatusCode::GONE,
             StoreError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             StoreError::Db(_) | StoreError::Data(_) => {
                 tracing::error!("{err}");
