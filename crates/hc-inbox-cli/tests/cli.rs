@@ -595,3 +595,79 @@ async fn a_bot_triages_a_forwarded_message_and_the_answer_comes_back() {
     assert_eq!(reply["from"]["address"], "triage");
     assert_eq!(reply["text"], "Rolled back.");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_reports_a_running_server() {
+    let server = TestServer::start().await;
+    server
+        .ok(&[
+            "publish", "--title", "Hi", "--to", "user", "--status", "pending",
+        ])
+        .await;
+
+    let text = server.ok(&["health"]).await;
+    assert!(
+        text.starts_with(&format!(
+            "hc-inbox-server {} answers on unix:{}; 1 pending,",
+            env!("CARGO_PKG_VERSION"),
+            server.socket.display()
+        )),
+        "{text}"
+    );
+
+    let health: hc_inbox_proto::Health =
+        serde_json::from_str(&server.ok(&["health", "--json"]).await).unwrap();
+    assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(health.counts.pending, 1);
+    assert_eq!(health.last_seq, 1);
+}
+
+#[test]
+fn health_fails_when_nothing_listens() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("missing.sock");
+    let output = command(&socket, &["health"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("cannot connect"), "{err}");
+    assert!(err.contains(&socket.display().to_string()), "{err}");
+}
+
+#[test]
+fn health_gives_up_on_a_server_that_never_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("hung.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let output = command(&socket, &["health", "--timeout", "0.3"])
+        .output()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!output.status.success());
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("gave no answer within 0.3s"), "{err}");
+}
+
+#[test]
+fn health_refuses_a_timeout_that_is_not_positive() {
+    let dir = tempfile::tempdir().unwrap();
+    for timeout in ["0", "inf", "soon"] {
+        let output = command(
+            &dir.path().join("s.sock"),
+            &["health", "--timeout", timeout],
+        )
+        .output()
+        .unwrap();
+        assert!(!output.status.success(), "{timeout}");
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(err.contains("not a positive number of seconds"), "{err}");
+    }
+}

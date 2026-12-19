@@ -7,12 +7,14 @@ mod watch;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, ListQuery, Message, Op, Payload, PublishRequest,
+    Address, AddressKind, AnswerRequest, Health, ListQuery, Message, Op, Payload, PublishRequest,
     ReplyRequest, Resolution, Status,
 };
 
@@ -67,6 +69,16 @@ enum Command {
     /// Work through the messages waiting in triage: show the oldest, then act on it
     #[command(after_help = triage::HELP)]
     Triage(TriageArgs),
+    /// Check that the server answers: prints its version and message counts, and fails when
+    /// it cannot be reached, rejects the request or gives no answer in time
+    Health(HealthArgs),
+}
+
+#[derive(Debug, Args)]
+struct HealthArgs {
+    /// How long to wait for the answer, in seconds
+    #[arg(long, value_name = "SECS", default_value_t = 5.0, value_parser = parse_timeout)]
+    timeout: f64,
 }
 
 #[derive(Debug, Args)]
@@ -242,6 +254,13 @@ fn parse_version(text: &str) -> Result<u64, String> {
         .unwrap_or(text)
         .parse()
         .map_err(|_| format!("{text:?} is not a version, such as 3 or v3"))
+}
+
+fn parse_timeout(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .ok_or_else(|| format!("{text:?} is not a positive number of seconds"))
 }
 
 fn parse_resolution(text: &str) -> Result<Resolution, String> {
@@ -432,6 +451,42 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             out,
             &mut io::stderr(),
             json,
+        ),
+        Command::Health(args) => {
+            let health = health(&client, Duration::from_secs_f64(args.timeout))?;
+            if json {
+                print_json(out, &health)
+            } else {
+                let counts = health.counts;
+                Ok(writeln!(
+                    out,
+                    "hc-inbox-server {} answers on {}; {} pending, {} triage, {} new, {} done",
+                    health.version,
+                    client.endpoint(),
+                    counts.pending,
+                    counts.triage,
+                    counts.new,
+                    counts.done
+                )?)
+            }
+        }
+    }
+}
+
+/// The server's health, failing when it gives no answer within `timeout`. The request runs on
+/// its own thread, which is left behind on a timeout as the command then ends.
+fn health(client: &Client, timeout: Duration) -> Result<Health> {
+    let (send, receive) = mpsc::channel();
+    let request = client.clone();
+    std::thread::spawn(move || {
+        let _ = send.send(request.health());
+    });
+    match receive.recv_timeout(timeout) {
+        Ok(health) => Ok(health?),
+        Err(_) => bail!(
+            "the hc-inbox server at {} gave no answer within {}s",
+            client.endpoint(),
+            timeout.as_secs_f64()
         ),
     }
 }

@@ -16,7 +16,8 @@ new ──▶ triage ──bot: needs the person──▶ pending ──person a
 ```
 
 `hc-inbox-cli` talks to the hc-inbox server. If a command says it cannot connect, the
-server isn't running: tell the person rather than retrying. Every command takes `--json`
+server isn't running: tell the person rather than retrying. `hc-inbox-cli health` checks
+that it is up before you start. Every command takes `--json`
 for output you can parse; `hc-inbox-cli <command> --help` lists every flag.
 
 Addresses name senders and subscribers: `user` (the person), `hc:t12` (a terminal),

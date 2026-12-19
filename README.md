@@ -218,6 +218,7 @@ hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done
 hc-inbox-cli reply $id --text "Rolling back at 5pm."
 hc-inbox-cli watch --status pending        # one JSON event per line
 hc-inbox-cli triage                        # work through the triage messages yourself
+hc-inbox-cli health                        # is the server up? fails when it is not
 ```
 
 Every command takes `--json`, and `hc-inbox-cli <command> --help` lists its flags. Flags that describe a question
