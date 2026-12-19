@@ -708,6 +708,84 @@ fn control_characters_in_messages_are_escaped() {
 }
 
 #[test]
+fn p_shows_the_raw_payload_in_place_of_the_body_until_the_selection_moves() {
+    let with_payload: Message = serde_json::from_str(
+        r#"{"id":"m1","version":1,"status":"pending","source":"feed:x","title":"title m1",
+            "body":"the body","url":"https://ci.example/runs/1",
+            "payload":{"n":18446744073709551617,"s":"x"},
+            "created":"2026-01-02T03:00:00Z","updated":"2026-01-02T03:04:00Z"}"#,
+    )
+    .unwrap();
+    let mut app = app_with(vec![
+        with_payload,
+        message("m2", "2026-01-02T03:00:00Z", json!({ "body": "other" })),
+    ]);
+    let shown = screen(&app);
+    assert!(shown.contains("││the body"), "{shown}");
+    assert!(shown.contains("https://ci.example/runs/1"), "{shown}");
+    assert!(!shown.contains("\"s\": \"x\""), "{shown}");
+
+    press(&mut app, "p");
+    let shown = screen(&app);
+    assert!(!shown.contains("││the body"), "{shown}");
+    assert!(shown.contains("payload (p shows the body)"), "{shown}");
+    assert!(shown.contains("  \"n\": 18446744073709551617,"), "{shown}");
+    assert!(shown.contains("  \"s\": \"x\""), "{shown}");
+
+    let mut changed = app.selected().unwrap().clone();
+    changed.version += 1;
+    app.update(Update::Event(Box::new(event(changed))));
+    assert!(
+        screen(&app).contains("payload (p shows the body)"),
+        "a change to the selected message keeps the view"
+    );
+
+    press(&mut app, "jk");
+    assert!(
+        screen(&app).contains("││the body"),
+        "moving away and back shows the body again"
+    );
+
+    press(&mut app, "pj");
+    assert!(screen(&app).contains("other"));
+    press(&mut app, "p");
+    assert!(screen(&app).contains("no payload (p shows the body)"));
+    press(&mut app, "k");
+    assert!(screen(&app).contains("││the body"));
+
+    press(&mut app, "p");
+    let mut done = app.selected().unwrap().clone();
+    done.version += 2;
+    done.status = Status::Done;
+    app.update(Update::Event(Box::new(event(done))));
+    assert!(
+        screen(&app).contains("││other"),
+        "the next message shows its body"
+    );
+    press(&mut app, "ak");
+    assert_eq!(app.selected().unwrap().id, "m1");
+    assert!(
+        screen(&app).contains("││the body"),
+        "nor does the first when it shows again"
+    );
+}
+
+#[test]
+fn a_title_of_several_lines_shows_its_first_in_the_list_and_all_in_the_detail() {
+    let app = app_with(vec![message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({ "title": "\nDeploy failed\r\nat step 3\rretrying" }),
+    )]);
+    let shown = screen(&app);
+    assert!(!shown.contains("\\u{"), "{shown}");
+    assert!(shown.contains("│Deploy failed …"), "{shown}");
+    assert!(shown.contains("││Deploy failed "), "{shown}");
+    assert!(shown.contains("││at step 3 "), "{shown}");
+    assert!(shown.contains("││retrying "), "{shown}");
+}
+
+#[test]
 fn prompts_draw_over_the_screen() {
     let mut app = app_with(vec![rollback()]);
     press(&mut app, "\n");

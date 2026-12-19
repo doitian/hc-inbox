@@ -93,6 +93,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
   "subscribers": [{ "kind": "bot", "address": "triage" }, { "kind": "user" }],
   "title": "Deploy failed on main",
   "body": "markdown",
+  "url": "https://github.com/…/actions/runs/1",  // optional link to what it is about
   "payload": { /* the raw feed event, untouched */ },
   "labels": ["ci"],
   "questions": [{
@@ -212,8 +213,9 @@ The server subscribes to feeds listed in its config. Each feed has a name, a URL
 | `ndjson`    | one JSON object per line               | `?after=<checkpoint>` if `cursor_field` is set |
 | `raw`       | each chunk, or each line, is a message | none                                          |
 
-Each item becomes a message with `source = feed:<name>`, the item in `payload`, and title and body taken from
-configurable JSON pointers (default: the whole item, pretty-printed). Reconnects back off exponentially up to a
+Each item becomes a message with `source = feed:<name>`, the item in `payload`, and title, body and URL taken from
+configurable JSON pointers or templates (default: the whole item, on one line for the title and pretty-printed for the
+body; no URL). Reconnects back off exponentially up to a
 minute; the server saves each item before it advances the checkpoint, and drops replays by the feed's item id.
 
 The keys of a `[[feed]]` table:
@@ -222,11 +224,27 @@ The keys of a `[[feed]]` table:
 | ------------------------- | ----------------------------------------------------------------------------------------------- |
 | `name`, `url`, `transport` | Required. A websocket `url` may be `http(s)://`, which becomes `ws(s)://`                      |
 | `token_file`, `token_env` | The bearer token, from a file or an environment variable (the file wins); none when both unset |
-| `title`, `body`           | JSON pointers into the item; a string is taken as it is, anything else pretty-printed. A blank title becomes `feed:<name>` |
+| `title`, `body`           | JSON pointers into the item; a string is taken as it is, anything else on one line (title) or pretty-printed (body). A blank title becomes `feed:<name>` |
+| `title_template`, `body_template`, `url_template` | [minijinja](https://docs.rs/minijinja) (Jinja2) templates that render the field from the item, in place of its pointer (setting both is an error) |
+| `title_lines`             | What a title of several lines keeps: `first` (default), its first line that isn't blank, or `join`, every line that isn't blank, trimmed and joined with spaces |
 | `id`                      | A JSON pointer to the item id, for transports without one of their own                          |
 | `cursor_field`            | `ndjson`: a JSON pointer (or top-level field name) to the cursor; also the item id unless `id` is set. It replaces any `after` already in the `url` |
 | `split`                   | `raw`: `line` (default) or `chunk`                                                              |
 | `ack`                     | `websocket`: the hc-inbox-webhook protocol (default `true`); `false` makes each text frame an item |
+
+A template sees the item's top-level keys as variables, and the whole item as `item`; a key an item lacks, and any
+key below it, renders empty. An integer that fits 64 bits is an integer, and a number with a fraction or an exponent is
+an `f64` when that is the same decimal value (`1e3` and `1.0e3` are both 1000); any other number (an integer beyond 64
+bits, a float that would round or underflow) is the string of its digits as written, so a large id renders whole; values nested more than 128 deep are their compact JSON text. A
+template that fails on an item (such as adding a number to a string) is logged and the field falls back to its
+default; one that doesn't compile stops the server at startup. A URL is kept only when it is an `http(s)` URL, and is
+stored as parsed, escaped where it must be (a space becomes `%20`), so it reads as one link. For example, a Slack message's link, with the workspace's domain written in:
+
+```toml
+title = "/text"
+body = "/text"
+url_template = "{% if channel and ts %}https://example.slack.com/archives/{{ channel }}/p{{ ts | replace('.', '') }}{% if thread_ts %}?thread_ts={{ thread_ts }}&cid={{ channel }}{% endif %}{% endif %}"
+```
 
 The item id comes from the transport where it has one: the webhook frame's `id`, or an SSE event's own `id:` line (an
 event without one is not deduplicated, since the last event ID carries over to it). The checkpoint is the webhook's
@@ -355,7 +373,7 @@ posts the reply the user picks through a Slack MCP server.
 ## hc-inbox-cli
 
 ```
-hc-inbox-cli publish --title T [--body - | --file F] [--to bot:triage [--rules]] [--question "…" --choice A --choice B]
+hc-inbox-cli publish --title T [--body - | --file F] [--url U] [--to bot:triage [--rules]] [--question "…" --choice A --choice B]
                      [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]
                       | --review-last]
 hc-inbox-cli list [--status pending] [--json | --markdown]   hc-inbox-cli show <id> [--json | --markdown]
@@ -383,7 +401,11 @@ the 1000 most recently updated messages in `triage` (the API's largest list), an
 ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` answers the current
 question (choices, then an optional note, or free text); `r` opens the message's review request in plannotator-tui; `f` forwards to another
-hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses. It follows `/v1/events`, so changes from bots
+hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses; `p` shows the message's raw payload,
+pretty-printed with every digit kept (compact instead when indenting would make it more than eight times longer, as
+deep nesting does), in place of its body, until pressed again or the selection moves to another message, however it
+moves; coming back shows the body. The detail shows the message's URL under its sender. A title of several lines (split
+at LF, CRLF or a lone CR) shows its first line, marked `…`, in the list, and every line in the detail. It follows `/v1/events`, so changes from bots
 appear without a refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message
 becomes pending.
 

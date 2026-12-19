@@ -278,7 +278,7 @@ async fn websocket_feed_acknowledges_saved_items_and_drops_replays() {
         inbox.titles("hooks").await[3..],
         [
             "7",
-            "{\n  \"event\": \"message\",\n  \"id\": \"e\",\n  \"seq\": 6\n}",
+            r#"{"event":"message","id":"e","seq":6}"#,
             "no id, first",
             "no id, second"
         ]
@@ -508,7 +508,7 @@ async fn raw_feed_takes_each_line_or_each_chunk() {
     ))
     .await;
     let titles = inbox.wait_for_titles("chunks", 2).await;
-    assert_eq!(titles[..2], ["first chunk", "{\n  \"x\": 1\n}"]);
+    assert_eq!(titles[..2], ["first chunk", r#"{"x":1}"#]);
     inbox.stop().await;
 }
 

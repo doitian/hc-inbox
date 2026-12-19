@@ -108,6 +108,9 @@ struct PublishArgs {
     title: String,
     #[command(flatten)]
     body: BodyFlags,
+    /// A link to what the message is about
+    #[arg(long)]
+    url: Option<String>,
     /// A subscriber, such as bot:triage, hc:t12 or user; repeat it for each. The message is
     /// delivered to each, and the server's forward rules are skipped
     #[arg(long, value_name = "ADDRESS")]
@@ -500,6 +503,7 @@ fn publish_request(
     Ok(PublishRequest {
         title: args.title,
         body: args.body.read()?.unwrap_or_default(),
+        url: args.url,
         source: Some("cli".to_string()),
         sender: identity(args.from, context),
         subscribers: args.to,

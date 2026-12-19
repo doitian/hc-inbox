@@ -134,6 +134,9 @@ pub fn show(out: &mut impl Write, message: &Message) -> io::Result<()> {
     if let Some(review) = &message.review {
         put(out, format_args!("Review:     {}", review_line(review)))?;
     }
+    if let Some(url) = &message.url {
+        put(out, format_args!("URL:        {url}"))?;
+    }
     put(
         out,
         format_args!(
@@ -534,7 +537,7 @@ mod tests {
             "id": "msg_x", "version": 2, "status": "pending", "source": "cli",
             "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
             "subscribers": [{ "kind": "user" }],
-            "title": "Deploy failed", "body": "It broke.\n",
+            "title": "Deploy failed", "body": "It broke.\n", "url": "https://ci.example/1",
             "questions": [{ "id": "q1", "prompt": "Roll back?", "choices": ["Roll back", "Wait"],
                             "recommended": "Roll back" }],
             "answers": [{ "question": "q1", "selected": ["Wait"], "note": "after 5pm" }],
@@ -554,6 +557,10 @@ mod tests {
         assert!(text.contains("From:       hc:t12 (fix-login)\n"), "{text}");
         assert!(
             text.contains("Review:     diff since main in /r, for t12\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("URL:        https://ci.example/1\n"),
             "{text}"
         );
         assert!(text.contains("\nIt broke.\n"), "{text}");

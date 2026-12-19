@@ -62,8 +62,16 @@ pub struct FeedConfig {
     pub token_file: Option<PathBuf>,
     /// A JSON pointer to the title in the item. Defaults to a one-line form of the item.
     pub title: Option<String>,
+    /// A template that renders the title from the item, in place of `title`.
+    pub title_template: Option<String>,
+    /// What a title of several lines keeps. Defaults to its first line.
+    pub title_lines: Option<TitleLines>,
     /// A JSON pointer to the body in the item. Defaults to the whole item, pretty-printed.
     pub body: Option<String>,
+    /// A template that renders the body from the item, in place of `body`.
+    pub body_template: Option<String>,
+    /// A template that renders the message's link from the item.
+    pub url_template: Option<String>,
     /// A JSON pointer to the item id that replay protection uses, for transports that carry
     /// no id of their own.
     pub id: Option<String>,
@@ -85,6 +93,16 @@ pub enum Transport {
     Sse,
     Ndjson,
     Raw,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TitleLines {
+    /// The first line that isn't blank.
+    #[default]
+    First,
+    /// Every line that isn't blank, trimmed and joined with spaces.
+    Join,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -197,6 +215,22 @@ impl FeedConfig {
                 && !pointer.starts_with('/')
             {
                 bail!("{key} {pointer:?} is not a JSON pointer: it starts with /");
+            }
+        }
+        for (pointer, template, set) in [
+            (
+                "title",
+                "title_template",
+                self.title.is_some() && self.title_template.is_some(),
+            ),
+            (
+                "body",
+                "body_template",
+                self.body.is_some() && self.body_template.is_some(),
+            ),
+        ] {
+            if set {
+                bail!("set {pointer} or {template}, not both");
             }
         }
         let only = |key: &str, set: bool, transport: Transport| {
@@ -333,6 +367,10 @@ mod tests {
         assert!(feed("transport = \"websocket\"\nack = false").is_ok());
         assert!(feed("transport = \"raw\"\nack = false").is_err());
         assert!(feed("transport = \"raw\"\ntitle = \"title\"").is_err());
+        assert!(feed("transport = \"raw\"\ntitle = \"/t\"\ntitle_template = \"{{ t }}\"").is_err());
+        assert!(feed("transport = \"raw\"\nbody = \"/b\"\nbody_template = \"{{ b }}\"").is_err());
+        assert!(feed("transport = \"raw\"\ntitle_lines = \"join\"").is_ok());
+        assert!(feed("transport = \"raw\"\ntitle_lines = \"last\"").is_err());
         assert!(feed("transport = \"carrier-pigeon\"").is_err());
         assert!(
             feeds(&format!(
