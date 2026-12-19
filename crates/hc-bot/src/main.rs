@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
-use crate::bot::{Bot, Config};
+use crate::bot::{Bot, Config, Session};
 use crate::hc::{Hc, Launch, Listed, Terminal};
 use crate::herdr::HerdrApp;
 
@@ -328,6 +328,10 @@ fn show(hc: &Hc, name: &str, json: bool) -> Result<()> {
     println!("terminal {state}");
     if let Some(session) = &session {
         println!("session  {session}");
+    } else if let Some(flag) = config.claude_session_flag() {
+        println!(
+            "session  picked by the command's {flag}: remove it from bot.toml to let hc-bot resume the bot's session"
+        );
     }
     println!("\n{}", soul.trim_end());
     Ok(())
@@ -374,11 +378,20 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
         let mut argv = launch_argv(&config, session.resume_args(&id));
         argv.extend(typed.map(str::to_owned));
         let address = launch(hc, bot, &cwd, argv)?;
-        if !ended_after_start(hc, bot, &address) {
+        let failed = check_started(hc, bot, &address).is_some_and(|terminal| terminal.failed());
+        if !failed {
+            return Ok((address, true));
+        }
+        if !session_missing(hc, session, &address) {
+            eprintln!(
+                "hc-bot: warning: {} in {address} exited with an error while resuming session {id}; see it with: \
+                 hc read {address}. hc-bot reset {} starts it in a new session",
+                bot.name, bot.name
+            );
             return Ok((address, true));
         }
         eprintln!(
-            "hc-bot: warning: {} in {address} ended instead of resuming session {id}; starting it in a new session",
+            "hc-bot: warning: {} has no session {id} any more; starting it in a new session",
             bot.name
         );
         bot.forget_session()?;
@@ -399,7 +412,7 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     if let Some(id) = id {
         bot.save_session_id(&id)?;
     }
-    ended_after_start(hc, bot, &address);
+    check_started(hc, bot, &address);
     Ok((address, true))
 }
 
@@ -416,9 +429,22 @@ fn launch_argv(config: &Config, args: Vec<String>) -> Vec<String> {
                 .map(|(key, value)| format!("{key}={value}")),
         );
     }
-    argv.extend(config.command.iter().cloned());
-    argv.extend(args);
+    argv.extend(config.command_with(args));
     argv
+}
+
+/// Whether the agent said it has no such session as it exited: it ended before it could take in the message.
+fn session_missing(hc: &Hc, session: &Session, address: &str) -> bool {
+    let Some(missing) = &session.missing else {
+        return false;
+    };
+    match hc.read(address, 200) {
+        Ok(text) => text.contains(missing.as_str()),
+        Err(err) => {
+            eprintln!("hc-bot: warning: cannot read {address}: {err:#}");
+            false
+        }
+    }
 }
 
 /// Starts the bot in a new tab and names the tab. The address of its terminal.
@@ -441,11 +467,10 @@ fn tab_name(bot: &Bot) -> String {
     )
 }
 
-/// Whether the bot's program ended soon after it started, such as an agent that could not find the session it was
-/// told to resume. The prompt is an argument of the program, so it arrives with it. What can still go wrong is the
-/// agent stopping at a prompt of its own, such as whether to trust the folder, which nobody may be watching: that is
-/// a warning.
-fn ended_after_start(hc: &Hc, bot: &Bot, address: &str) -> bool {
+/// The bot's terminal, once it has had a moment to start. The prompt is an argument of the program, so it arrives with
+/// it. What can still go wrong is the agent stopping at a prompt of its own, such as whether to trust the folder, which
+/// nobody may be watching, or exiting, such as when it has no session to resume.
+fn check_started(hc: &Hc, bot: &Bot, address: &str) -> Option<Terminal> {
     hc.wait(address, BLOCKED_CHECK_SECS);
     match hc.get(address) {
         Ok(terminal) => {
@@ -455,14 +480,14 @@ fn ended_after_start(hc: &Hc, bot: &Bot, address: &str) -> bool {
                     bot.name
                 );
             }
-            terminal.ended()
+            Some(terminal)
         }
         Err(err) => {
             eprintln!(
                 "hc-bot: warning: cannot check {} in {address}: {err:#}",
                 bot.name
             );
-            false
+            None
         }
     }
 }

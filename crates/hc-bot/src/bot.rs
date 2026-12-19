@@ -29,14 +29,27 @@ pub struct Config {
 }
 
 /// `[session]` in `bot.toml`: the arguments that start the agent in a session named by hc-bot and that resume it,
-/// with `{session}` standing for the session's id. An empty `resume` turns resuming off.
+/// with `{session}` standing for the session's id. An empty `resume` turns resuming off. `missing` is what the agent
+/// prints when it exits because it has no such session: only then does hc-bot start the bot in a new session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub start: Vec<String>,
     pub resume: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
 }
 
 const SESSION_ID: &str = "{session}";
+
+/// Claude Code's flags that pick a session, which it refuses alongside another `--session-id` or `--resume`.
+const CLAUDE_SESSION_FLAGS: &[&str] = &[
+    "--continue",
+    "--resume",
+    "--session-id",
+    "--fork-session",
+    "--from-pr",
+    "--teleport",
+];
 
 #[derive(Debug)]
 pub struct Bot {
@@ -88,8 +101,43 @@ impl Config {
                     bail!("session.{key} must pass the session's id as {SESSION_ID}");
                 }
             }
+            if session.missing.as_deref() == Some("") {
+                bail!("session.missing is empty: leave it out instead");
+            }
         }
         Ok(())
+    }
+
+    /// The command's own arguments, up to the `--` that ends its options.
+    fn options(&self) -> &[String] {
+        let args = self.command.get(1..).unwrap_or_default();
+        let end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        &args[..end]
+    }
+
+    /// A flag in a `claude` command that already picks the session, such as `-c`. Such a bot starts as its command
+    /// says, as it did before hc-bot resumed sessions.
+    pub fn claude_session_flag(&self) -> Option<&str> {
+        self.options().iter().map(String::as_str).find(|arg| {
+            let long = arg.split_once('=').map_or(*arg, |(flag, _)| flag);
+            CLAUDE_SESSION_FLAGS.contains(&long)
+                || (arg.len() > 1
+                    && arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && arg[1..].contains(['c', 'r']))
+        })
+    }
+
+    /// The command with `args` among its options: before its `--`, so the agent reads them as flags, else at the end.
+    pub fn command_with(&self, args: Vec<String>) -> Vec<String> {
+        let end = 1 + self.options().len();
+        let mut command = self.command.clone();
+        command.splice(end..end, args);
+        command
     }
 
     /// How the agent names and resumes its session: `[session]`, else Claude Code's flags when the command runs
@@ -99,9 +147,10 @@ impl Config {
             return (!session.resume.is_empty()).then(|| session.clone());
         }
         let program = Path::new(self.command.first()?).file_name()?;
-        (program == "claude").then(|| Session {
+        (program == "claude" && self.claude_session_flag().is_none()).then(|| Session {
             start: vec!["--session-id".into(), SESSION_ID.into()],
             resume: vec!["--resume".into(), SESSION_ID.into()],
+            missing: Some("No conversation found with session ID".into()),
         })
     }
 }
@@ -462,12 +511,56 @@ mod tests {
     #[test]
     fn claude_resumes_its_session_by_default() {
         let config: Config =
-            toml::from_str(r#"command = ["/usr/local/bin/claude", "-c"]"#).unwrap();
+            toml::from_str(r#"command = ["/usr/local/bin/claude", "--model", "opus"]"#).unwrap();
         let session = config.session().unwrap();
         assert_eq!(session.start_args("u1"), ["--session-id", "u1"]);
         assert_eq!(session.resume_args("u1"), ["--resume", "u1"]);
+        assert_eq!(
+            session.missing.as_deref(),
+            Some("No conversation found with session ID")
+        );
         let other: Config = toml::from_str(r#"command = ["codex"]"#).unwrap();
         assert_eq!(other.session(), None);
+    }
+
+    #[test]
+    fn a_claude_command_that_picks_its_session_keeps_it() {
+        for picks in [
+            &["claude", "-p", "-c"][..],
+            &["claude", "--continue"],
+            &["claude", "-pc"],
+            &["claude", "-r", "abc"],
+            &["claude", "--resume=abc"],
+            &["claude", "--session-id", "u1"],
+            &["claude", "--fork-session"],
+        ] {
+            let config = Config {
+                command: picks.iter().map(|arg| arg.to_string()).collect(),
+                cwd: None,
+                env: BTreeMap::new(),
+                session: None,
+            };
+            assert!(config.claude_session_flag().is_some(), "{picks:?}");
+            assert_eq!(config.session(), None, "{picks:?}");
+        }
+        let prompt: Config = toml::from_str(r#"command = ["claude", "--", "-c"]"#).unwrap();
+        assert_eq!(prompt.claude_session_flag(), None);
+        assert!(prompt.session().is_some());
+    }
+
+    #[test]
+    fn session_flags_go_before_the_end_of_options() {
+        let args = || vec!["--resume".to_owned(), "u1".to_owned()];
+        let ended: Config = toml::from_str(r#"command = ["claude", "--x", "--", "y"]"#).unwrap();
+        assert_eq!(
+            ended.command_with(args()),
+            ["claude", "--x", "--resume", "u1", "--", "y"]
+        );
+        let open: Config = toml::from_str(r#"command = ["claude", "--x"]"#).unwrap();
+        assert_eq!(
+            open.command_with(args()),
+            ["claude", "--x", "--resume", "u1"]
+        );
     }
 
     #[test]
@@ -485,6 +578,12 @@ mod tests {
             toml::from_str("command = [\"claude\"]\n[session]\nstart = []\nresume = []\n").unwrap();
         off.validate().unwrap();
         assert_eq!(off.session(), None);
+
+        let empty: Config = toml::from_str(
+            "command = [\"agent\"]\n[session]\nstart = [\"{session}\"]\nresume = [\"{session}\"]\nmissing = \"\"\n",
+        )
+        .unwrap();
+        assert!(empty.validate().is_err());
 
         let unnamed: Config = toml::from_str(
             "command = [\"agent\"]\n[session]\nstart = []\nresume = [\"--continue\"]\n",

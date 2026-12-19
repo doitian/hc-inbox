@@ -72,6 +72,8 @@ pub struct Terminal {
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
     pub created_ms: Option<u64>,
@@ -99,6 +101,12 @@ pub struct Foreground {
     pub pid: u32,
     #[serde(default)]
     pub argv: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Screen {
+    #[serde(default)]
+    text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,9 +156,9 @@ impl Terminal {
         self.labels.get(SPACE_KEY).map(String::as_str) == Some(BOTS_SPACE)
     }
 
-    /// The program is gone: the terminal finished, or only a shell is left in it.
-    pub fn ended(&self) -> bool {
-        self.state.as_deref().is_some_and(|state| state != "live") || self.is_bare_shell()
+    /// The program exited with an error and the terminal finished.
+    pub fn failed(&self) -> bool {
+        self.state.as_deref() == Some("finished") && self.exit_code.is_some_and(|code| code != 0)
     }
 
     /// Only a shell is left: the bot's program ended and the terminal was revived as a shell.
@@ -200,6 +208,13 @@ impl Hc {
 
     pub fn get(&self, address: &str) -> Result<Terminal> {
         self.json(&["get", "--json", address])
+    }
+
+    /// The terminal's screen and up to `lines` lines of history above it.
+    pub fn read(&self, address: &str, lines: u32) -> Result<String> {
+        let screen: Screen =
+            self.json(&["read", "--json", "--lines", &lines.to_string(), address])?;
+        Ok(screen.text)
     }
 
     pub fn unlabel(&self, address: &str) -> Result<()> {
@@ -334,16 +349,12 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_terminal_or_a_bare_shell_has_ended() {
-        assert!(terminal(r#"{"state":"finished","exit_code":1}"#).ended());
-        assert!(
-            terminal(
-                r#"{"state":"live","pid":7,"foreground":{"name":"zsh","pid":7,"argv":["zsh"]}}"#
-            )
-            .ended()
-        );
-        assert!(!terminal(r#"{"state":"live","pid":7,"status":{"state":"idle"}}"#).ended());
-        assert!(!terminal("{}").ended());
+    fn only_an_error_exit_has_failed() {
+        assert!(terminal(r#"{"state":"finished","exit_code":1}"#).failed());
+        assert!(!terminal(r#"{"state":"finished","exit_code":0}"#).failed());
+        assert!(!terminal(r#"{"state":"finished","exit_code":null}"#).failed());
+        assert!(!terminal(r#"{"state":"live","pid":7,"status":{"state":"idle"}}"#).failed());
+        assert!(!terminal("{}").failed());
     }
 
     #[test]

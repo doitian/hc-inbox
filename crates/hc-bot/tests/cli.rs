@@ -421,17 +421,22 @@ fn a_restarted_bot_resumes_its_session_with_only_the_message() {
 }
 
 #[test]
-fn a_session_that_cannot_be_resumed_is_replaced() {
+fn a_session_the_agent_cannot_find_is_replaced() {
     let env = Env::new();
     env.new_bot("triage", "Triage the inbox.\n");
     env.set_session("triage", "gone");
     env.fixture("get.json", r#"{"state":"finished","exit_code":1}"#);
+    env.fixture(
+        "read.json",
+        r#"{"text":"No conversation found with session ID: gone"}"#,
+    );
     let output = env.run(&["send", "triage", "hi"]);
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("has no session gone any more"), "{stderr}");
     assert!(
-        stderr.contains("ended instead of resuming session gone"),
-        "{stderr}"
+        env.calls()
+            .contains(&strings(&["read", "--json", "--lines", "200", "t9"]))
     );
 
     let runs = env.runs();
@@ -444,6 +449,100 @@ fn a_session_that_cannot_be_resumed_is_replaced() {
         &session,
         "Triage the inbox.\n\n\\[hc-inbox] \"hi\"",
     ])));
+}
+
+#[test]
+fn a_resumed_bot_that_fails_for_another_reason_keeps_its_session() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "kept");
+    env.fixture("get.json", r#"{"state":"finished","exit_code":1}"#);
+    env.fixture(
+        "read.json",
+        r#"{"text":"Invalid API key · Please run /login"}"#,
+    );
+    let output = env.run(&["send", "triage", "hi"]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exited with an error while resuming session kept"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("hc-bot reset triage"), "{stderr}");
+    assert_eq!(env.runs().len(), 1);
+    assert_eq!(env.session("triage").as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_resumed_bot_that_finishes_its_work_keeps_its_session() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage the inbox.\n");
+    env.set_session("triage", "kept");
+    env.fixture("get.json", r#"{"state":"finished","exit_code":0}"#);
+    env.fixture(
+        "read.json",
+        r#"{"text":"No conversation found with session ID: kept"}"#,
+    );
+    let output = env.run(&["send", "triage", "hi"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(env.runs().len(), 1);
+    assert!(env.calls().iter().all(|call| call[0] != "read"));
+    assert_eq!(env.session("triage").as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_claude_command_that_picks_its_session_starts_as_before() {
+    let env = Env::new();
+    env.ok(&["new", "own", "--", "claude", "-p", "-c"]);
+    env.ok(&["send", "own", "one"]);
+    env.ok(&["send", "own", "two"]);
+    assert_eq!(env.session("own"), None);
+    assert!(
+        env.ok(&["show", "own"])
+            .contains("session  picked by the command's -c"),
+        "{}",
+        env.ok(&["show", "own"])
+    );
+    let runs = env.runs();
+    let dash = runs[1].iter().position(|arg| arg == "--").unwrap();
+    assert_eq!(
+        runs[1][dash + 1..],
+        strings(&["claude", "-p", "-c", runs[1].last().unwrap()])
+    );
+    assert!(runs[1].last().unwrap().ends_with("\\[hc-inbox] \"two\""));
+}
+
+#[test]
+fn session_flags_go_before_the_commands_own_end_of_options() {
+    let env = Env::new();
+    env.ok(&["new", "ended", "--", "claude", "--model", "opus", "--"]);
+    env.ok(&["send", "ended", "one"]);
+    let first = env.session("ended").unwrap();
+    env.ok(&["send", "ended", "two"]);
+    let runs = env.runs();
+    let tail = |run: &[String]| {
+        let dash = run.iter().position(|arg| arg == "--").unwrap();
+        run[dash + 1..].to_vec()
+    };
+    let started = tail(&runs[0]);
+    assert_eq!(
+        started[..6],
+        strings(&["claude", "--model", "opus", "--session-id", &first, "--"])
+    );
+    assert_eq!(started.len(), 7, "{started:?}");
+    assert_eq!(
+        tail(&runs[1]),
+        strings(&[
+            "claude",
+            "--model",
+            "opus",
+            "--resume",
+            &first,
+            "--",
+            "\\[hc-inbox] \"two\"",
+        ])
+    );
 }
 
 #[test]

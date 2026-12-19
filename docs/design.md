@@ -320,7 +320,7 @@ A bot is a folder, `~/.config/hc-inbox/bots/<name>/`:
 ```
 SOUL.md      the bot's instructions, sent as its first prompt
 bot.toml     command = ["claude", "--permission-mode", "auto"], cwd = "…", env = {…},
-             [session] start = ["--session-id", "{session}"], resume = ["--resume", "{session}"]
+             [session] start = ["--session-id", "{session}"], resume = ["--resume", "{session}"], missing = "…"
 ```
 
 A folder is a bot only when it has both files. `list` passes over folders that lack either, and the commands that take
@@ -345,15 +345,26 @@ waits for its turn.
 
 **Sessions.** A bot that starts again, after `stop`, a crash or its tab closing, resumes the agent's session, so it
 keeps its context. hc-bot names the session rather than finding it: hc reports no session id, and resuming the latest
-session in the folder could take another agent's when `cwd` is shared. Each fresh start gets a new UUID, passed with
-`session.start` in place of `{session}` after the command, and saved once `hc run` succeeds in `<name>.session` beside
+session in the folder could take another agent's when `cwd` is shared. Each fresh start gets a new UUID, passed through
+`session.start` with the id in place of `{session}`, and saved once `hc run` succeeds in `<name>.session` beside
 the bot's folder, like the lock, so `new --from` doesn't copy it; `new` and `rm` delete it. A later start passes
-`session.resume` instead, and the prompt is only the message (none for `start`): the session already has SOUL.md. Then
-hc-bot checks the bot as it does after any start; a terminal that has finished or holds only a shell, such as Claude
-Code exiting with "No conversation found", loses the saved id, and the bot starts in a new session with SOUL.md and
-the message. Without `[session]`, a command whose program is `claude` uses `--session-id {session}` and
-`--resume {session}`; others start afresh each time, as does any bot whose `session.resume` is empty. When `resume` is
-not empty, both lists must contain `{session}`.
+`session.resume` instead, and the prompt is only the message (none for `start`): the session already has SOUL.md.
+Both go among the command's options: before its `--` if it has one, so the agent reads them as flags, with the prompt
+still after it.
+
+hc-bot checks the bot as it does after any start. A resumed agent that has finished with a non-zero exit code and
+printed `session.missing`, such as Claude Code's "No conversation found with session ID", ended before it took in the
+message: the saved id is deleted and the bot starts in a new session with SOUL.md and the message. Any other end
+keeps the session and the message is not sent again, since it may have been handled: a one-shot agent that did its
+work and exited 0 is fine, and an error exit for another reason, such as a failed login, is a warning that points to
+`reset`. Without `missing`, hc-bot never replaces a session on its own.
+
+Without `[session]`, a command whose program is `claude` uses `--session-id {session}`, `--resume {session}` and
+that message, unless its options already pick a session (`-c`, `--continue`, `-r`, `--resume`, `--session-id`,
+`--fork-session`, `--from-pr`, `--teleport`, alone or among short flags such as `-pc`): Claude Code refuses a second
+choice, so such a bot starts as its command says, and `show` says to remove the flag to let hc-bot resume it. Other
+agents start afresh each time, as does any bot whose `session.resume` is empty. When `resume` is not empty, both lists
+must contain `{session}`.
 
 `reset` takes the bot's lock, stops it as `stop` does, deletes the saved id and starts it like `start`, in a new
 session. A changed SOUL.md reaches the bot only through `reset`.
