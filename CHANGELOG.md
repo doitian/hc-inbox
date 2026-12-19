@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0](https://github.com/doitian/hc-inbox/releases/tag/v0.3.0) - 2026-12-19
+
+### Added
+
+- Add a weekly purge of done messages older than 30 days (#28) ([696a231](https://github.com/doitian/hc-inbox/commit/696a231f512256891826966478e0ea9f52bdf871))
+- Add a bot-creator example bot ([ff8e55f](https://github.com/doitian/hc-inbox/commit/ff8e55f24eba866b39b44f460e045d22fb297c75))
+
+### Changed
+
+- Rework the TUI answer dialog to distinguish choices, notes and keyboard focus (#29) ([851b6a9](https://github.com/doitian/hc-inbox/commit/851b6a9357467c390e2e39d0eefaf3a85b50225c))
+
+### Fixed
+
+- Fix accidental submit when pasting into TUI text boxes (#30) ([55a7319](https://github.com/doitian/hc-inbox/commit/55a731969bbc3c5ab7237089ced1132e8f93cf83))
+- Fix TUI answer form blocking blank free-text submission (#31) ([2f74c96](https://github.com/doitian/hc-inbox/commit/2f74c9641fc156cd88c606700f585100c5ee3b01))
+- Fix long prompts and notes in the tui answer form (#32) ([ca93f31](https://github.com/doitian/hc-inbox/commit/ca93f314df4412059f2a8d768b2c046ebdc64986))
+
 ## [0.2.0](https://github.com/doitian/hc-inbox/releases/tag/v0.2.0) - 2026-12-19
 
 ### Added
