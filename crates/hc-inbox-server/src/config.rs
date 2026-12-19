@@ -7,6 +7,7 @@ use hc_inbox_proto::endpoint;
 use serde::Deserialize;
 
 pub use crate::forward::{ForwardConfig, MatchConfig};
+pub use crate::notify::{NotifyConfig, PushoverConfig};
 
 /// The variable that names the hc program, which hc-bot reads too.
 pub const HC_ENV: &str = "HC_INBOX_HC";
@@ -33,6 +34,9 @@ pub struct Config {
     /// The `[[forward]]` rules, checked in order.
     #[serde(rename = "forward")]
     pub forwards: Vec<ForwardConfig>,
+    /// The `[[notify]]` methods that tell the user a message is waiting for them.
+    #[serde(rename = "notify")]
+    pub notifies: Vec<NotifyConfig>,
     /// The hc program that delivers to `hc` addresses. Defaults to `$HC_INBOX_HC`, else `hc` on the `PATH`.
     pub hc: Option<PathBuf>,
     /// The hc-bot program that delivers to `bot` addresses. Defaults to `hc-bot` on the `PATH`.
@@ -155,13 +159,23 @@ impl Config {
     /// The TCP bearer token, from `token_file` or the `token_env` variable.
     pub fn token(&self) -> Result<Option<String>> {
         let name = self.token_env.as_deref().unwrap_or(endpoint::TOKEN_ENV);
-        read_secret(self.token_file.as_deref(), Some(name), env_var)
+        read_secret(
+            "token_file",
+            self.token_file.as_deref(),
+            Some(name),
+            env_var,
+        )
     }
 
     /// The key that signs `http` deliveries, from `http_secret_file` or the `http_secret_env` variable.
     pub fn http_secret(&self) -> Result<Option<String>> {
         let name = self.http_secret_env.as_deref().unwrap_or(HTTP_SECRET_ENV);
-        read_secret(self.http_secret_file.as_deref(), Some(name), env_var)
+        read_secret(
+            "http_secret_file",
+            self.http_secret_file.as_deref(),
+            Some(name),
+            env_var,
+        )
     }
 
     /// `hc`, else `$HC_INBOX_HC`, else `hc` on the `PATH`.
@@ -254,7 +268,12 @@ impl FeedConfig {
 
     /// The feed's bearer token, from `token_file` or the variable named by `token_env`.
     pub fn token(&self, env: impl Fn(&str) -> Option<String>) -> Result<Option<String>> {
-        let token = read_secret(self.token_file.as_deref(), self.token_env.as_deref(), env)?;
+        let token = read_secret(
+            "token_file",
+            self.token_file.as_deref(),
+            self.token_env.as_deref(),
+            env,
+        )?;
         if token.is_none()
             && let Some(name) = &self.token_env
             && self.token_file.is_none()
@@ -276,12 +295,13 @@ impl FeedConfig {
     }
 }
 
-fn env_var(name: &str) -> Option<String> {
+pub(crate) fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// A trimmed, non-empty secret from `file`, else from the variable `env_name`.
-fn read_secret(
+/// A trimmed, non-empty secret from `file`, else from the variable `env_name`. `key` names the file's key in errors.
+pub(crate) fn read_secret(
+    key: &str,
     file: Option<&Path>,
     env_name: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
@@ -289,10 +309,10 @@ fn read_secret(
     if let Some(path) = file {
         let path = expand_home(path)?;
         let secret = std::fs::read_to_string(&path)
-            .with_context(|| format!("read token_file {}", path.display()))?;
+            .with_context(|| format!("read {key} {}", path.display()))?;
         let secret = secret.trim();
         if secret.is_empty() {
-            bail!("token_file {} is empty", path.display());
+            bail!("{key} {} is empty", path.display());
         }
         return Ok(Some(secret.to_string()));
     }
@@ -302,7 +322,7 @@ fn read_secret(
         .filter(|secret| !secret.is_empty()))
 }
 
-fn expand_home(path: &Path) -> Result<PathBuf> {
+pub(crate) fn expand_home(path: &Path) -> Result<PathBuf> {
     match path.strip_prefix("~") {
         Ok(rest) => Ok(endpoint::home()?.join(rest)),
         Err(_) => Ok(path.to_path_buf()),

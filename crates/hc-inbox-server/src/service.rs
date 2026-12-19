@@ -363,11 +363,32 @@ fn check_paths(file: &Path, config: &Config) -> Result<()> {
             feed.token_file.as_deref(),
         ));
     }
-    for (key, program) in [("hc", &config.hc), ("hc_bot", &config.hc_bot)] {
-        let program = program
-            .as_deref()
-            .filter(|program| program.components().count() > 1);
-        paths.push((key.to_string(), program));
+    for notify in &config.notifies {
+        if let Some(pushover) = &notify.pushover {
+            for (key, file) in [
+                ("token_file", &pushover.token_file),
+                ("user_file", &pushover.user_file),
+            ] {
+                paths.push((format!("{key} of notify {}", notify.name), file.as_deref()));
+            }
+        }
+    }
+    let notify_programs = config.notifies.iter().filter_map(|notify| {
+        let program = notify.command.as_ref()?.first()?;
+        Some((
+            format!("command of notify {}", notify.name),
+            Path::new(program),
+        ))
+    });
+    for (key, program) in [
+        ("hc".to_string(), config.hc.as_deref()),
+        ("hc_bot".to_string(), config.hc_bot.as_deref()),
+    ]
+    .into_iter()
+    .chain(notify_programs.map(|(key, program)| (key, Some(program))))
+    {
+        let program = program.filter(|program| program.components().count() > 1);
+        paths.push((key, program));
     }
     let relative: Vec<String> = paths
         .into_iter()
@@ -1640,15 +1661,26 @@ name = "ci"
 url = "wss://example.com/ci"
 transport = "websocket"
 token_file = "secrets/ci"
+
+[[notify]]
+name = "desktop"
+command = ["bin/notify", "{{ title }}"]
+
+[[notify]]
+name = "phone"
+pushover = { token_file = "pushover/token", user_file = "~/pushover-user" }
 "#,
         )
         .unwrap();
         let err = check_paths(file, &relative).unwrap_err().to_string();
+        assert!(!err.contains("pushover-user"), "{err}");
         for part in [
             "db = \"./inbox.redb\"",
             "token_file = \"token\"",
             "hc = \"bin/hc\"",
             "token_file of feed ci = \"secrets/ci\"",
+            "command of notify desktop = \"bin/notify\"",
+            "token_file of notify phone = \"pushover/token\"",
         ] {
             assert!(err.contains(part), "{err}");
         }

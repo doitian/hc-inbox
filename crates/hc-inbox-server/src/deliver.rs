@@ -96,8 +96,8 @@ pub(crate) struct Deliverer {
 
 /// Why an attempt failed, and whether trying again could help.
 #[derive(Debug)]
-struct Failure {
-    error: String,
+pub(crate) struct Failure {
+    pub(crate) error: String,
     permanent: bool,
 }
 
@@ -135,6 +135,10 @@ impl Deliverer {
             secret: config.http_secret()?,
             timing: DeliveryTiming::default(),
         })
+    }
+
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub(crate) fn set_timing(&mut self, timing: DeliveryTiming) {
@@ -230,7 +234,10 @@ pub fn signature(secret: &str, timestamp: &str, body: &str) -> String {
 
 /// Runs a delivery program, writing `stdin` to it. It fails with what the program printed, and succeeds with what the
 /// program printed on stderr anyway.
-async fn run(mut command: Command, stdin: Option<&str>) -> Result<Option<String>, Failure> {
+pub(crate) async fn run(
+    mut command: Command,
+    stdin: Option<&str>,
+) -> Result<Option<String>, Failure> {
     let program = command
         .as_std()
         .get_program()

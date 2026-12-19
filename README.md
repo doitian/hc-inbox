@@ -149,6 +149,34 @@ a reply with their answers goes to the same subscribers, and a bot's reply goes 
 Failed deliveries are retried with backoff, and every attempt is in the message's history. See
 [Forward rules](docs/design.md#forward-rules) and [Deliveries](docs/design.md#deliveries).
 
+### Notifications
+
+Each `[[notify]]` table tells you when a message starts waiting for you, that is when it becomes `pending`: by
+running a command, or through [Pushover](https://pushover.net):
+
+```toml
+[[notify]]
+name = "desktop"
+command = ["/opt/homebrew/bin/terminal-notifier", "-title", "hc-inbox", "-subtitle", "{{ source }}",
+           "-group", "{{ id }}"]
+stdin = "{{ title }}"             # terminal-notifier reads the text from stdin; default: the message as JSON
+
+[[notify]]
+name = "phone"
+match = { label = "urgent" }      # the forward rules' keys, except status
+pushover = { token_file = "~/.config/hc-inbox/pushover-token", user_env = "PUSHOVER_USER", priority = 1 }
+```
+
+A command runs without a shell, and each of its arguments, and `stdin`, is a minijinja template of the message's
+`id`, `title`, `body`, `url`, `source`, `status`, `labels` and `sender` (and the whole `message`). Pushover's
+application token comes from `token_file`, else the variable named by `token_env` (default
+`HC_INBOX_PUSHOVER_TOKEN`), and the user key from `user_file`, else `user_env` (default `HC_INBOX_PUSHOVER_USER`).
+Its `message` is the message's title unless a `message` template says otherwise, `title` is a template too, and
+`sound`, `device` and `priority` (-2 to 1) are passed on. Notifications are best effort: each is tried once and a
+failure is logged. Under the [service](#service), give a command's absolute path, since the service's `PATH` is
+minimal, and use the `*_file` keys, since it doesn't copy secrets from the environment. See
+[Notifications](docs/design.md#notifications).
+
 ### Service
 
 `hc-inbox-server service` runs the server in the background: a launchd agent on macOS, a systemd user unit on Linux.

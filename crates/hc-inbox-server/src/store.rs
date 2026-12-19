@@ -14,7 +14,7 @@ use redb::{
     Builder, Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use ulid::Ulid;
 
 use crate::forward::{self, Rule};
@@ -127,6 +127,7 @@ pub struct Store {
     last_seq: watch::Sender<u64>,
     now: fn() -> Timestamp,
     rules: Vec<Rule>,
+    waiting: Option<mpsc::UnboundedSender<Message>>,
 }
 
 impl Store {
@@ -157,12 +158,27 @@ impl Store {
             last_seq: watch::Sender::new(last_seq),
             now: Timestamp::now,
             rules: Vec::new(),
+            waiting: None,
         })
     }
 
     /// The forward rules that route each new message.
     pub fn set_rules(&mut self, rules: Vec<Rule>) {
         self.rules = rules;
+    }
+
+    /// Where each message that starts waiting for the user (becomes `pending`) is sent, without its history, once
+    /// the change is committed.
+    pub fn set_waiting(&mut self, waiting: mpsc::UnboundedSender<Message>) {
+        self.waiting = Some(waiting);
+    }
+
+    fn tell_if_waiting(&self, old: Option<&Message>, message: &Message) {
+        if let Some(waiting) = &self.waiting
+            && crate::notify::becomes_pending(old, message)
+        {
+            let _ = waiting.send(message.summary());
+        }
     }
 
     /// Follows the sequence number of the last committed event.
@@ -199,6 +215,7 @@ impl Store {
         }
         let deliveries = message_deliveries(&message, &message.subscribers)?;
         self.commit(txn, None, &message, entries, deliveries)?;
+        self.tell_if_waiting(None, &message);
         Ok((message, true))
     }
 
@@ -228,6 +245,7 @@ impl Store {
         }
         let deliveries = message_deliveries(&message, &message.subscribers)?;
         self.commit(txn, None, &message, entries, deliveries)?;
+        self.tell_if_waiting(None, &message);
         Ok(Some(message))
     }
 
@@ -588,6 +606,7 @@ impl Store {
             Send::Reply(reply) => reply_deliveries(&next, reply)?,
         };
         self.commit(txn, Some(&current), &next, vec![entry], deliveries)?;
+        self.tell_if_waiting(Some(&current), &next);
         Ok(next)
     }
 
