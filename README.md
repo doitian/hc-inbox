@@ -386,15 +386,17 @@ hc-inbox-tui [--all] [--on local,d7l]
 The list on the left shows the pending messages (`a` adds triage and done); the right shows the selected one. It
 follows the server's event stream, so changes made elsewhere appear at once.
 
-| Key                         | Does                                                                     |
-| --------------------------- | ------------------------------------------------------------------------ |
-| `j`/`k`, `ctrl-j`/`ctrl-k`  | Move (`ctrl-j`/`ctrl-k` also move in prompts, where `j`/`k` are typed)   |
-| `enter`                     | Answer the first open question: a choice and an optional note, or text   |
-| `r`                         | Open the review request in plannotator-tui (again: stop waiting for it)  |
-| `f`                         | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
-| `d` / `x`                   | Mark done / dismiss; an agent waiting on an answer is told               |
-| `space` / `b`               | Scroll the message                                                       |
-| `?` / `q`                   | Keys / quit                                                              |
+| Key                        | Does                                                                     |
+| -------------------------- | ------------------------------------------------------------------------ |
+| `j`/`k`, `ctrl-j`/`ctrl-k` | Move (`ctrl-j`/`ctrl-k` also move in prompts, where `j`/`k` are typed)   |
+| `enter`                    | Answer the first open question: a choice and an optional note, or text   |
+| `r`                        | Open the review request in plannotator-tui (again: stop waiting for it)  |
+| `f`                        | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
+| `d` / `x`                  | Mark done / dismiss; an agent waiting on an answer is told               |
+| `space` / `b`              | Scroll the message                                                       |
+| `PageUp` / `PageDown`      | Scroll a long answer prompt, note or free text in the answer form        |
+| `ctrl-PageUp` / `PageDown` | Scroll a long answer prompt while typing in the note or free text        |
+| `?` / `q`                  | Keys / quit                                                              |
 
 Answering the last open question finishes the message. Reviews run `plannotator-tui hc open|review|last`; see
 [Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for what happens to the message after

@@ -1,6 +1,7 @@
 //! The inbox's state and what each key does to it. Nothing here does I/O: keys and updates
 //! return an [`Effect`] for the loop to carry out.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +59,13 @@ pub struct Answering {
     pub entries: Vec<Entry>,
     pub current: usize,
     pub focus: Focus,
+    /// The first prompt line shown: `PageUp`/`PageDown` scroll a long question.
+    pub prompt_scroll: Cell<usize>,
+    /// Lines scrolled up from the end of the focused note or text entry.
+    pub editor_scroll: Cell<usize>,
+    /// Visible rows of the prompt and focused editor, so a page moves by what is on screen.
+    pub(crate) prompt_page: Cell<usize>,
+    pub(crate) editor_page: Cell<usize>,
     /// The [`Job::ticket`] of the answer sent and not yet saved or refused; keys wait for it.
     pub sending: Option<u64>,
 }
@@ -105,6 +113,10 @@ impl Answering {
             entries,
             current: 0,
             focus: Focus::Choices,
+            prompt_scroll: Cell::new(0),
+            editor_scroll: Cell::new(0),
+            prompt_page: Cell::new(1),
+            editor_page: Cell::new(1),
             sending: None,
         };
         answering.go_to(answering.next_unanswered().unwrap_or(0));
@@ -130,6 +142,10 @@ impl Answering {
         } else {
             Focus::Choices
         };
+        self.prompt_scroll.set(0);
+        self.editor_scroll.set(0);
+        self.prompt_page.set(1);
+        self.editor_page.set(1);
     }
 
     /// Moves to the question `delta` away; at either end it stays where it is, focus included.
@@ -943,6 +959,9 @@ impl App {
                         Focus::Other => entry.other.push_str(&text),
                         Focus::Choices => {}
                     }
+                    if focus != Focus::Choices {
+                        form.editor_scroll.set(0);
+                    }
                 }
                 self.mode = Mode::Answer(form);
             }
@@ -1090,12 +1109,37 @@ impl App {
             KeyCode::Left => form.step(-1),
             KeyCode::Right => form.step(1),
             KeyCode::Esc if focus == Focus::Choices || !has_choices => return None,
-            KeyCode::Esc => form.focus = Focus::Choices,
+            KeyCode::Esc => {
+                form.focus = Focus::Choices;
+                form.editor_scroll.set(0);
+            }
             KeyCode::Tab if has_choices => {
                 form.focus = match focus {
                     Focus::Note => Focus::Choices,
                     Focus::Choices | Focus::Other => Focus::Note,
                 };
+                form.editor_scroll.set(0);
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let down = key.code == KeyCode::PageDown;
+                let prompt = control || focus == Focus::Choices;
+                if prompt {
+                    let scroll = form.prompt_scroll.get();
+                    let page = form.prompt_page.get().max(1);
+                    form.prompt_scroll.set(if down {
+                        scroll.saturating_add(page)
+                    } else {
+                        scroll.saturating_sub(page)
+                    });
+                } else {
+                    let scroll = form.editor_scroll.get();
+                    let page = form.editor_page.get().max(1);
+                    form.editor_scroll.set(if down {
+                        scroll.saturating_sub(page)
+                    } else {
+                        scroll.saturating_add(page)
+                    });
+                }
             }
             KeyCode::Enter => return self.submit_answer(form),
             _ if focus == Focus::Choices => {
@@ -1107,6 +1151,7 @@ impl App {
                 } else if key.code == KeyCode::Char(' ') {
                     if entry.cursor == other {
                         form.focus = Focus::Other;
+                        form.editor_scroll.set(0);
                     } else if multi {
                         entry.picked[entry.cursor] = !entry.picked[entry.cursor];
                     }
@@ -1119,11 +1164,18 @@ impl App {
                     entry.cursor = entry.cursor.saturating_add_signed(delta).min(other);
                     if focus == Focus::Other {
                         form.focus = Focus::Choices;
+                        form.editor_scroll.set(0);
                     }
                 } else {
                     let text = match focus {
                         Focus::Note => &mut entry.note,
                         _ => &mut entry.other,
+                    };
+                    let typed = match key.code {
+                        KeyCode::Char(_) if !control => true,
+                        KeyCode::Backspace => true,
+                        KeyCode::Char('u' | 'w') if control => true,
+                        _ => false,
                     };
                     match key.code {
                         KeyCode::Backspace => {
@@ -1133,6 +1185,9 @@ impl App {
                         KeyCode::Char('w') if control => delete_word(text),
                         KeyCode::Char(c) if !control => text.push(c),
                         _ => {}
+                    }
+                    if typed {
+                        form.editor_scroll.set(0);
                     }
                 }
             }
@@ -1148,6 +1203,7 @@ impl App {
         let Some(answer) = form.answer() else {
             if !form.question().choices.is_empty() {
                 form.focus = Focus::Other;
+                form.editor_scroll.set(0);
                 self.mode = Mode::Answer(form);
                 return None;
             }
