@@ -389,16 +389,24 @@ The forward list and the chat box offer the live terminals of `hc ls --json`, le
 that `hc-bot list --json` names as a bot's is that bot, shown by its folder's name (`@triage`) and addressed as
 `bot:<name>`, so the server delivers through hc-bot; without a working hc-bot every terminal is a plain `hc` address.
 
-**Chat box.** In the chat box, `@` at the start of a word opens a list of those agents, filtered by the rest of the word;
-`enter` or `tab` takes the highlighted one out of the text and adds it to the recipients (once each). `@bot:<name>` or
-`@hc:<terminal>` adds that address, such as a bot that is not running. `enter` otherwise sends the text to every
-recipient as one message, the text as its body and its first line, cut to 72 characters, as its title. The TUI
-publishes it from `user`, source `tui`, status `done` and the user as its only subscriber, so it waits on nobody in the
-inbox and no forward rule takes it, then forwards it to the recipients with one `PATCH` (`add_subscriber` each,
-`set_resolution` `forwarded`), which delivers it to each. A bot acts on a message the user forwarded to it, so it takes
-a chat message as its own. The text clears and the recipients stay for the next message. `backspace` in an empty box drops the last recipient. `esc` closes the box;
-it opens again with the same recipients. A reply from a recipient goes, as any reply does, to the other recipients and
-is kept in the message's history.
+**Chat box.** In the chat box, `@` at the start of a word opens a list of those agents, filtered by the rest of the word.
+It leaves out terminals that report no status, such as a plain shell, which would get the text typed at its prompt; a
+bot is offered all the same. `enter` or `tab` takes the highlighted one out of the text and adds it to the recipients.
+`@bot:<name>` or `@hc:<terminal>` adds that address, such as a bot that is not running. A recipient is kept once: an
+`hc` address naming a listed terminal, by address or name, becomes that agent's own address, also for recipients added
+before the list arrived, so a bot's terminal and the bot are one recipient and it hears each message once.
+
+`enter` otherwise sends the text to every recipient as one message, the text as its body and its first line, cut to 72
+characters, as its title. The TUI publishes it from `user`, source `tui`, status `done` and the user as its only
+subscriber, so it waits on nobody in the inbox and no forward rule takes it, then forwards it to the recipients with one
+`PATCH` (`add_subscriber` each, `set_resolution` `forwarded`), which delivers it to each. A bot acts on a message the
+user forwarded to it, so it takes a chat message as its own. The text clears and the recipients stay for the next
+message. A send that fails is kept, with the id of the message when the publish went through, and the box shows it as
+unsent: `ctrl-r` sends the oldest again (only the forward, once published), leaving the draft alone, and `ctrl-x` drops
+it. `backspace` in an empty box drops the last recipient. `esc` closes the box; it opens again with the same recipients.
+Long text wraps by display width, and when the box is full it shows the end of the text, where the cursor is, above
+rows kept for the list. A reply from a recipient goes, as any reply does, to the other recipients and is kept in the
+message's history.
 
 ## Forward rules
 

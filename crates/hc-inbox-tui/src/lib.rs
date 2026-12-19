@@ -98,8 +98,18 @@ fn carry_out(
     match effect {
         Effect::Quit => return false,
         Effect::Job(job) => {
-            if jobs.send(job).is_err() {
-                app.connection = app::Connection::Lost("the request thread stopped".into());
+            if let Err(mpsc::SendError(job)) = jobs.send(job) {
+                let error = "the request thread stopped";
+                app.connection = app::Connection::Lost(error.into());
+                if let worker::Request::Send { token, .. } = job.request {
+                    app.update(Update::Sent {
+                        token,
+                        result: Err(worker::SendFailed {
+                            error: error.into(),
+                            published: None,
+                        }),
+                    });
+                }
             }
         }
         Effect::Review {

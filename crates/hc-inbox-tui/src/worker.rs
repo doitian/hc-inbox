@@ -32,11 +32,29 @@ pub enum Request {
         finish: bool,
     },
     /// A new message, published done, then forwarded to `to`: the server delivers it to each,
-    /// and a bot takes a message the user forwarded as its own to act on.
+    /// and a bot takes a message the user forwarded as its own to act on. Its outcome comes
+    /// back as [`Update::Sent`] with `token`.
     Send {
+        token: u64,
         message: Box<PublishRequest>,
         to: Vec<Address>,
+        /// The message an earlier try published but didn't forward: only the forward is left.
+        published: Option<Published>,
     },
+}
+
+/// A message as it was published, by id and version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    pub id: String,
+    pub version: u64,
+}
+
+/// Why a [`Request::Send`] failed, and what it published before it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendFailed {
+    pub error: String,
+    pub published: Option<Published>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,12 +76,20 @@ pub struct Agent {
     pub agent: Option<String>,
     #[serde(default, rename = "where")]
     pub place: Option<String>,
+    /// What the agent last reported, such as `idle`; a plain shell reports nothing.
+    #[serde(default)]
+    pub status: Option<String>,
     /// The hc-bot running in this terminal, named after its folder.
     #[serde(default)]
     pub bot: Option<String>,
 }
 
 impl Agent {
+    /// Whether an agent runs here, one that reports its status or a bot, rather than a shell.
+    pub fn is_agent(&self) -> bool {
+        self.bot.is_some() || self.status.is_some()
+    }
+
     /// Where the server delivers to it: a bot through hc-bot, which restarts it when needed,
     /// any other agent through its terminal.
     pub fn target(&self) -> Address {
@@ -95,6 +121,10 @@ pub enum Update {
     },
     Review(ReviewEvent),
     Agents(Result<Vec<Agent>, String>),
+    Sent {
+        token: u64,
+        result: Result<Box<Message>, SendFailed>,
+    },
 }
 
 /// Runs each job in order until `jobs` closes.
@@ -107,6 +137,19 @@ pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Updat
         }
     };
     for job in jobs {
+        if let Request::Send {
+            token,
+            message,
+            to,
+            published,
+        } = job.request
+        {
+            let result = send(&client, &message, &to, published).map(Box::new);
+            if updates.send(Update::Sent { token, result }).is_err() {
+                return;
+            }
+            continue;
+        }
         let update = match run_job(&client, &job) {
             Ok(message) => Update::Saved {
                 label: job.label,
@@ -153,23 +196,45 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
                 },
             )
         }
-        Request::Send { message, to } => {
-            let published = client.publish(message)?;
-            let ops = to
-                .iter()
-                .cloned()
-                .map(Op::AddSubscriber)
-                .chain([Op::SetResolution(Resolution::Forwarded)])
-                .collect();
-            client.patch(
-                &published.id,
-                &PatchRequest {
-                    if_version: published.version,
-                    ops,
-                },
-            )
-        }
+        Request::Send { .. } => unreachable!("serve_jobs sends these"),
     }
+}
+
+fn send(
+    client: &Client,
+    message: &PublishRequest,
+    to: &[Address],
+    published: Option<Published>,
+) -> Result<Message, SendFailed> {
+    let published = match published {
+        Some(published) => published,
+        None => {
+            let message = client.publish(message).map_err(|err| SendFailed {
+                error: err.to_string(),
+                published: None,
+            })?;
+            Published {
+                id: message.id,
+                version: message.version,
+            }
+        }
+    };
+    let ops = to
+        .iter()
+        .cloned()
+        .map(Op::AddSubscriber)
+        .chain([Op::SetResolution(Resolution::Forwarded)])
+        .collect();
+    let request = PatchRequest {
+        if_version: published.version,
+        ops,
+    };
+    client
+        .patch(&published.id, &request)
+        .map_err(|err| SendFailed {
+            error: err.to_string(),
+            published: Some(published),
+        })
 }
 
 fn conflict(current: Message) -> hc_inbox_proto::client::Error {

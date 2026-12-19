@@ -6,12 +6,13 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use hc_inbox_proto::{
-    AnswerRequest, Client, Endpoint, Message, PublishRequest, Resolution, ReviewRequest, Status,
+    Address, AddressKind, AnswerRequest, Client, Endpoint, Message, PublishRequest, Resolution,
+    ReviewRequest, Status,
 };
 use hc_inbox_server::{Config, Server};
 use hc_inbox_tui::app::{App, Effect};
 use hc_inbox_tui::review::{self, ReviewEvent, Verdict};
-use hc_inbox_tui::worker::{self, Job, Request, Update};
+use hc_inbox_tui::worker::{self, Job, Published, Request, Update};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::oneshot;
 
@@ -217,7 +218,7 @@ async fn the_chat_box_sends_one_message_to_every_recipient() {
     app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
     app.update(Update::Agents(Ok(serde_json::from_value(
         serde_json::json!([
-            { "address": "t7", "name": "fix-login" },
+            { "address": "t7", "name": "fix-login", "status": "idle" },
             { "address": "t9", "bot": "triage" }
         ]),
     )
@@ -235,7 +236,11 @@ async fn the_chat_box_sends_one_message_to_every_recipient() {
         panic!("enter sends the text");
     };
     jobs.send(job).unwrap();
-    let Update::Saved { message, .. } = next(&updates).await else {
+    let Update::Sent {
+        result: Ok(message),
+        ..
+    } = next(&updates).await
+    else {
         panic!("the message is published");
     };
     assert_eq!(message.status, Status::Done);
@@ -247,6 +252,63 @@ async fn the_chat_box_sends_one_message_to_every_recipient() {
     assert!(hc.contains("send --json -- t7"), "{hc}");
     let bot = wait_for(&server.dir.path().join("hc-bot.log"), "ship it").await;
     assert!(bot.contains("send triage -"), "{bot}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_that_published_only_forwards_when_tried_again() {
+    let server = TestServer::start().await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+    let first = server
+        .publish(PublishRequest {
+            status: Some(Status::Done),
+            subscribers: vec![Address::user()],
+            ..pending("ship it")
+        })
+        .await;
+    let send = |version| Job {
+        id: String::new(),
+        label: String::new(),
+        request: Request::Send {
+            token: version,
+            message: Box::new(pending("never published")),
+            to: vec![Address::new(AddressKind::Hc, "t7")],
+            published: Some(Published {
+                id: first.id.clone(),
+                version,
+            }),
+        },
+    };
+
+    jobs.send(send(first.version + 1)).unwrap();
+    let Update::Sent {
+        result: Err(failed),
+        ..
+    } = next(&updates).await
+    else {
+        panic!("a forward against the wrong version fails");
+    };
+    assert_eq!(failed.published.unwrap().id, first.id, "the id is kept");
+
+    jobs.send(send(first.version)).unwrap();
+    let Update::Sent {
+        result: Ok(message),
+        ..
+    } = next(&updates).await
+    else {
+        panic!("the forward goes through");
+    };
+    assert_eq!(message.id, first.id);
+    assert_eq!(message.resolution, Some(Resolution::Forwarded));
+    let all = server
+        .client()
+        .list(&hc_inbox_proto::ListQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 1, "nothing is published twice");
 }
 
 fn result_file_writer(record: &str) -> String {

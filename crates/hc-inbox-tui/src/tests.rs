@@ -4,9 +4,9 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 
-use crate::app::{App, Connection, Effect, Mode};
+use crate::app::{App, Connection, Effect, Mode, mention};
 use crate::review::{Decision, ReviewEvent, Verdict};
-use crate::worker::{Agent, Job, Request, Update};
+use crate::worker::{Agent, Job, Published, Request, SendFailed, Update};
 
 fn message(id: &str, updated: &str, extra: serde_json::Value) -> Message {
     let mut value = json!({
@@ -719,9 +719,9 @@ fn prompts_draw_over_the_screen() {
 
 fn chat_agents() -> Vec<Agent> {
     serde_json::from_value(json!([
-        { "address": "t1", "name": "fix-login", "agent": "claude-code", "where": "hc-inbox" },
-        { "address": "t2", "agent": "pi", "where": "website" },
-        { "address": "t3", "name": "hc-bot-triage", "agent": "pi", "bot": "triage" }
+        { "address": "t1", "name": "fix-login", "agent": "claude-code", "where": "hc-inbox", "status": "idle" },
+        { "address": "t2", "agent": "pi", "where": "website", "status": "working" },
+        { "address": "t3", "name": "hc-bot-triage", "agent": "pi", "bot": "triage", "status": "idle" }
     ]))
     .unwrap()
 }
@@ -733,18 +733,40 @@ fn chat(app: &App) -> &crate::app::Chat {
     }
 }
 
-fn sent(
-    effect: Option<Effect>,
-) -> (
-    String,
-    hc_inbox_proto::PublishRequest,
-    Vec<hc_inbox_proto::Address>,
-) {
-    let job = job(effect);
-    match job.request {
-        Request::Send { message, to } => (job.label, *message, to),
+struct Sent {
+    token: u64,
+    message: hc_inbox_proto::PublishRequest,
+    to: Vec<hc_inbox_proto::Address>,
+    published: Option<Published>,
+}
+
+fn sent(effect: Option<Effect>) -> Sent {
+    match job(effect).request {
+        Request::Send {
+            token,
+            message,
+            to,
+            published,
+        } => Sent {
+            token,
+            message: *message,
+            to,
+            published,
+        },
         other => panic!("expected a send, got {other:?}"),
     }
+}
+
+fn confirm(app: &mut App, sent: &Sent) {
+    let saved = message(
+        "m9",
+        "2026-01-02T05:00:00Z",
+        json!({ "status": "done", "body": sent.message.body }),
+    );
+    app.update(Update::Sent {
+        token: sent.token,
+        result: Ok(Box::new(saved)),
+    });
 }
 
 fn open_chat() -> App {
@@ -764,8 +786,11 @@ fn c_sends_the_text_to_every_recipient_picked_with_at() {
     );
     assert_eq!(chat(&app).text, "");
 
-    let (label, request, to) = sent(press(&mut app, "deploy is done\n"));
-    assert_eq!(label, "Sent to @triage @t2");
+    let first = sent(press(&mut app, "deploy is done\n"));
+    let (request, to) = (first.message.clone(), first.to.clone());
+    assert_eq!(first.published, None);
+    confirm(&mut app, &first);
+    assert_eq!(app.notice.as_ref().unwrap().text, "Sent to @triage @t2");
     assert_eq!(request.title, "deploy is done");
     assert_eq!(request.body, "deploy is done");
     assert_eq!(request.sender, Some(hc_inbox_proto::Address::user()));
@@ -775,9 +800,9 @@ fn c_sends_the_text_to_every_recipient_picked_with_at() {
     assert_eq!(to, chat(&app).recipients);
 
     assert_eq!(chat(&app).text, "", "the text clears");
-    let (_, again, to) = sent(press(&mut app, "and the next one\n"));
-    assert_eq!(to.len(), 2, "the recipients stay");
-    assert_eq!(again.body, "and the next one");
+    let again = sent(press(&mut app, "and the next one\n"));
+    assert_eq!(again.to.len(), 2, "the recipients stay");
+    assert_eq!(again.message.body, "and the next one");
 }
 
 #[test]
@@ -832,6 +857,134 @@ fn an_at_word_picks_the_highlighted_candidate_or_reads_an_address() {
         "no match adds nothing"
     );
     assert!(app.notice.as_ref().unwrap().error);
+}
+
+#[test]
+fn chat_offers_running_agents_and_bots_but_not_shells() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "c");
+    let listed = serde_json::from_value(json!([
+        { "address": "t1", "agent": "claude-code", "status": "idle" },
+        { "address": "t2", "agent": "zsh", "where": "home" },
+        { "address": "t3" },
+        { "address": "t4", "name": "hc-bot-triage", "agent": "pi", "bot": "triage" }
+    ]))
+    .unwrap();
+    app.update(Update::Agents(Ok(listed)));
+    press(&mut app, "@");
+    let offered: Vec<&str> = chat(&app)
+        .candidates()
+        .iter()
+        .map(|agent| agent.address.as_str())
+        .collect();
+    assert_eq!(offered, ["t1", "t4"]);
+    press(&mut app, "zsh");
+    assert!(chat(&app).candidates().is_empty());
+}
+
+#[test]
+fn a_terminal_address_and_its_agent_are_one_recipient() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "c");
+    press(&mut app, "@hc:t3\n@hc:fix-login\n");
+    assert_eq!(
+        chat(&app).recipients.len(),
+        2,
+        "unknown until hc lists them"
+    );
+    app.update(Update::Agents(Ok(chat_agents())));
+    let named: Vec<String> = chat(&app).recipients.iter().map(mention).collect();
+    assert_eq!(
+        named,
+        ["@triage", "@fix-login"],
+        "the list names the recipients added before it"
+    );
+    press(&mut app, "@tri");
+    assert!(chat(&app).candidates().is_empty(), "the bot is a recipient");
+    app.handle_key(ctrl('u'));
+    press(&mut app, "@hc:t3\n@hc:hc-bot-triage\n@bot:triage\n");
+    assert_eq!(chat(&app).recipients.len(), 2);
+    let request = sent(press(&mut app, "hi\n"));
+    assert_eq!(request.to.len(), 2, "each agent is sent it once");
+
+    press(&mut app, "\x1b");
+    press(&mut app, "c");
+    app.update(Update::Agents(Ok(chat_agents())));
+    assert_eq!(chat(&app).recipients.len(), 2);
+}
+
+#[test]
+fn a_failed_send_is_kept_and_ctrl_r_sends_it_again() {
+    let mut app = open_chat();
+    let first = sent(press(&mut app, "@tri\nfirst try\n"));
+    assert_eq!(chat(&app).text, "");
+    let published = Published {
+        id: "m9".into(),
+        version: 1,
+    };
+    app.update(Update::Sent {
+        token: first.token,
+        result: Err(SendFailed {
+            error: "connection refused".into(),
+            published: Some(published.clone()),
+        }),
+    });
+    assert!(app.notice.as_ref().unwrap().error);
+    assert_eq!(app.unsent.len(), 1);
+    assert!(screen(&app).contains("1 unsent"));
+
+    press(&mut app, "the next draft");
+    let again = sent(app.handle_key(ctrl('r')));
+    assert_eq!(again.message.body, "first try");
+    assert_eq!(again.to, first.to);
+    assert_eq!(again.published, Some(published), "only the forward is left");
+    assert_eq!(chat(&app).text, "the next draft", "the draft stays");
+    assert!(app.unsent.is_empty());
+
+    app.update(Update::Sent {
+        token: again.token,
+        result: Err(SendFailed {
+            error: "still down".into(),
+            published: None,
+        }),
+    });
+    assert_eq!(
+        app.unsent[0].published.as_ref().map(|p| p.id.as_str()),
+        Some("m9"),
+        "what a try published is never forgotten"
+    );
+    app.handle_key(ctrl('x'));
+    assert!(app.unsent.is_empty());
+    assert!(app.handle_key(ctrl('r')).is_none());
+}
+
+#[test]
+fn a_long_draft_shows_its_end_and_the_picked_agent() {
+    for draft in ["word ".repeat(300), "字".repeat(400)] {
+        let mut app = open_chat();
+        press(&mut app, &draft);
+        press(&mut app, " @");
+        app.handle_key(ctrl('j'));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        let shown: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(shown.contains("@▏"), "the cursor shows: {shown}");
+        let rows = highlighted(&app, 80, 24);
+        assert!(
+            rows.iter().any(|row| row.starts_with("t2")),
+            "the highlighted agent shows: {rows:?}"
+        );
+        press(&mut app, "\n");
+        assert_eq!(chat(&app).recipients, ["hc:t2".parse().unwrap()]);
+    }
 }
 
 #[test]
