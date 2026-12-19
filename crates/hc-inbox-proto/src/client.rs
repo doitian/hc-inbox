@@ -1,14 +1,17 @@
-//! A client for the server's API over its Unix socket or TCP. [`Client`] is async (tokio);
-//! [`blocking::Client`] runs it on its own single-threaded runtime.
+//! A client for the server's API over its Unix socket, TCP or another machine's
+//! `hc-inbox-cli api` (see [`crate::remote`]). [`Client`] is async (tokio); [`blocking::Client`]
+//! runs it on its own single-threaded runtime.
 
+use std::collections::VecDeque;
 use std::io;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
+pub use hyper::Method;
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
-use hyper::{Method, Request, Response};
+use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -40,6 +43,8 @@ pub enum Error {
     },
     #[error("unexpected response: {0}")]
     Decode(#[from] serde_json::Error),
+    #[error("cannot reach the hc-inbox server on {machine}: {error}")]
+    Remote { machine: String, error: String },
 }
 
 impl Error {
@@ -127,6 +132,17 @@ impl Client {
     /// Follows the event stream. `after: Some(0)` replays every event first; `None` sends only
     /// new ones. To resume after a disconnect, pass the last `seq` received.
     pub async fn events(&self, after: Option<u64>) -> Result<EventStream> {
+        if let Endpoint::Machine { .. } = &self.endpoint {
+            let after = match after {
+                Some(seq) => seq,
+                None => self.health().await?.last_seq,
+            };
+            return Ok(EventStream::Poll {
+                client: self.clone(),
+                after,
+                ready: VecDeque::new(),
+            });
+        }
         let path = match after {
             Some(seq) => format!("/v1/events?after={seq}"),
             None => "/v1/events".to_string(),
@@ -134,12 +150,31 @@ impl Client {
         let request = self.request(Method::GET, &path, None)?;
         let response = self.send(request).await?;
         if !response.status().is_success() {
-            return Err(error_from(response).await);
+            let status = response.status().as_u16();
+            let bytes = response.into_body().collect().await?.to_bytes();
+            return Err(error_from(status, &bytes));
         }
-        Ok(EventStream {
+        Ok(EventStream::Sse {
             body: response.into_body(),
             parser: SseParser::default(),
         })
+    }
+
+    /// One request as given, answered with its status and body, whatever the status.
+    pub async fn raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<(u16, Bytes)> {
+        if let Endpoint::Machine { hc, name } = &self.endpoint {
+            let envelope = crate::remote::call(hc, name, method.as_str(), path, body).await?;
+            return Ok((envelope.status, Bytes::from(envelope.body)));
+        }
+        let request = self.request(method, path, body)?;
+        let response = self.send(request).await?;
+        let status = response.status().as_u16();
+        Ok((status, response.into_body().collect().await?.to_bytes()))
     }
 
     async fn call<T: DeserializeOwned>(
@@ -149,12 +184,10 @@ impl Client {
         body: Option<&impl Serialize>,
     ) -> Result<T> {
         let body = body.map(serde_json::to_vec).transpose()?;
-        let request = self.request(method, path, body)?;
-        let response = self.send(request).await?;
-        if !response.status().is_success() {
-            return Err(error_from(response).await);
+        let (status, bytes) = self.raw(method, path, body).await?;
+        if !(200..300).contains(&status) {
+            return Err(error_from(status, &bytes));
         }
-        let bytes = response.into_body().collect().await?.to_bytes();
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -165,8 +198,8 @@ impl Client {
         body: Option<Vec<u8>>,
     ) -> Result<Request<Full<Bytes>>> {
         let host = match &self.endpoint {
-            Endpoint::Unix(_) => "localhost",
             Endpoint::Tcp { authority, .. } => authority.as_str(),
+            Endpoint::Unix(_) | Endpoint::Machine { .. } => "localhost",
         };
         let mut builder = Request::builder()
             .method(method)
@@ -205,6 +238,7 @@ impl Client {
                     .map_err(connect_error)?;
                 handshake(stream).await?
             }
+            Endpoint::Machine { .. } => unreachable!("raw runs these through hc"),
         };
         Ok(sender.send_request(request).await?)
     }
@@ -221,21 +255,16 @@ where
     Ok(sender)
 }
 
-async fn error_from(response: Response<Incoming>) -> Error {
-    let status = response.status();
-    let bytes = match response.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(err) => return Error::Http(err),
-    };
-    match serde_json::from_slice::<ErrorBody>(&bytes) {
+pub(crate) fn error_from(status: u16, bytes: &[u8]) -> Error {
+    match serde_json::from_slice::<ErrorBody>(bytes) {
         Ok(body) => Error::Api {
-            status: status.as_u16(),
+            status,
             error: body.error,
             current: body.current,
         },
         Err(_) => Error::Api {
-            status: status.as_u16(),
-            error: String::from_utf8_lossy(&bytes).trim().to_string(),
+            status,
+            error: String::from_utf8_lossy(bytes).trim().to_string(),
             current: None,
         },
     }
@@ -255,22 +284,63 @@ fn message_path(id: &str, suffix: &str) -> String {
 }
 
 /// The open event stream. It ends when the server closes it, for example when it shuts down.
+/// From another machine it is polled, one `hc exec` at a time, and ends only on an error.
 #[derive(Debug)]
-pub struct EventStream {
-    body: Incoming,
-    parser: SseParser,
+pub enum EventStream {
+    Sse {
+        body: Incoming,
+        parser: SseParser,
+    },
+    Poll {
+        client: Client,
+        after: u64,
+        ready: VecDeque<Event>,
+    },
 }
 
 impl EventStream {
     pub async fn next(&mut self) -> Option<Result<Event>> {
-        loop {
-            if let Some(event) = self.parser.next_event() {
-                return Some(serde_json::from_str(&event.data).map_err(Error::from));
+        match self {
+            EventStream::Sse { .. } => {
+                let data = self.next_raw().await?;
+                Some(data.and_then(|data| serde_json::from_str(&data).map_err(Error::from)))
             }
-            match self.body.frame().await? {
+            EventStream::Poll {
+                client,
+                after,
+                ready,
+            } => loop {
+                if let Some(event) = ready.pop_front() {
+                    *after = event.seq;
+                    return Some(Ok(event));
+                }
+                let Endpoint::Machine { hc, name } = &client.endpoint else {
+                    unreachable!("only another machine's events are polled");
+                };
+                match crate::remote::poll_events(hc, name, *after).await {
+                    Ok(events) => ready.extend(events),
+                    Err(err) => return Some(Err(err)),
+                }
+            },
+        }
+    }
+
+    /// The next event's JSON as the server wrote it. Only a server's own stream has it.
+    pub async fn next_raw(&mut self) -> Option<Result<String>> {
+        let EventStream::Sse { body, parser } = self else {
+            return Some(Err(Error::Remote {
+                machine: "another machine".into(),
+                error: "its events are polled, not streamed".into(),
+            }));
+        };
+        loop {
+            if let Some(event) = parser.next_event() {
+                return Some(Ok(event.data));
+            }
+            match body.frame().await? {
                 Ok(frame) => {
                     if let Ok(data) = frame.into_data() {
-                        self.parser.push(&data);
+                        parser.push(&data);
                     }
                 }
                 Err(err) => return Some(Err(err.into())),
@@ -350,6 +420,15 @@ pub mod blocking {
             self.runtime.block_on(self.inner.reply(id, request))
         }
 
+        pub fn raw(
+            &self,
+            method: super::Method,
+            path: &str,
+            body: Option<Vec<u8>>,
+        ) -> Result<(u16, bytes::Bytes)> {
+            self.runtime.block_on(self.inner.raw(method, path, body))
+        }
+
         pub fn events(&self, after: Option<u64>) -> Result<Events> {
             let inner = self.runtime.block_on(self.inner.events(after))?;
             Ok(Events {
@@ -363,6 +442,13 @@ pub mod blocking {
     pub struct Events {
         inner: super::EventStream,
         runtime: Arc<Runtime>,
+    }
+
+    impl Events {
+        /// See [`super::EventStream::next_raw`].
+        pub fn next_raw(&mut self) -> Option<Result<String>> {
+            self.runtime.block_on(self.inner.next_raw())
+        }
     }
 
     impl Iterator for Events {
