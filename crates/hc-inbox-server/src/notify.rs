@@ -494,8 +494,8 @@ impl Tracker {
     }
 }
 
-/// Follows the store's changes and sends each method's notifications until `stopped` turns true; then the ones still
-/// in progress are dropped. The messages already pending when it starts wait from their last update, and since what
+/// Follows the store's changes and sends each method's notifications, one at a time per method, until `stopped` turns
+/// true; then the ones still in progress are dropped. The messages already pending when it starts wait from their last update, and since what
 /// was told before is not kept, those that have waited long enough are told of again.
 pub(crate) async fn run(
     notifiers: Vec<Arc<Notifier>>,
@@ -518,6 +518,7 @@ pub(crate) async fn run(
         Err(err) => tracing::error!("pending messages task failed: {err}"),
     }
     let mut sends = JoinSet::new();
+    let mut sending: HashMap<tokio::task::Id, usize> = HashMap::new();
     loop {
         loop {
             let reader = store.clone();
@@ -549,9 +550,13 @@ pub(crate) async fn run(
         let now = Timestamp::now();
         let mut wake: Option<Timestamp> = None;
         for (index, notifier) in notifiers.iter().enumerate() {
+            if sending.values().any(|busy| *busy == index) {
+                continue;
+            }
             let next = match tracker.next(index, &notifier.when, now) {
                 Next::Send(digest) => {
-                    sends.spawn(send(notifier.clone(), digest));
+                    let task = sends.spawn(send(notifier.clone(), digest));
+                    sending.insert(task.id(), index);
                     tracker.next(index, &notifier.when, now)
                 }
                 wait => wait,
@@ -574,7 +579,13 @@ pub(crate) async fn run(
         tokio::select! {
             changed = committed.wait_for(|last| *last > target) => if changed.is_err() { break },
             () = sleep => {}
-            Some(_) = sends.join_next(), if !sends.is_empty() => {}
+            Some(done) = sends.join_next_with_id(), if !sends.is_empty() => {
+                let id = match done {
+                    Ok((id, ())) => id,
+                    Err(err) => err.id(),
+                };
+                sending.remove(&id);
+            }
             _ = stopped.wait_for(|stop| *stop) => break,
         }
     }

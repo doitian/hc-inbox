@@ -582,7 +582,8 @@ does, so it sees every change into and out of `pending` and never holds up a com
 when each began to wait and what each method told of in memory, and wakes at the next time a message becomes due or a
 method may send again. When the server starts, the messages already pending wait from their `updated` time, and
 since what was told before is not kept, those that have waited long enough are told of again. Each notification is
-tried once with a 30-second limit, and a failure is logged. A command's stdin is written while its output is read, and
+tried once with a 30-second limit, and a failure is logged; a method doesn't start one while its last is still
+running, so a slow command never piles up. A command's stdin is written while its output is read, and
 a command that closes its stdin without reading it is judged by its exit status alone.
 The service's `PATH` is minimal and it copies no secrets from the environment, so a service config names a command
 by its absolute path and reads Pushover's secrets from files; `service install` refuses relative `command`,

@@ -363,14 +363,17 @@ async fn a_server_with_an_incomplete_method_does_not_start() {
 }
 
 #[tokio::test]
-async fn a_slow_notifier_neither_holds_up_publishes_nor_shutdown() {
-    let inbox = Inbox::start(&format!(
-        r#"{TIMING}
+async fn a_slow_notifier_neither_holds_up_publishes_nor_runs_twice_at_once() {
+    let inbox = Inbox::start(
+        r#"
+        notify_after = "0s"
+        notify_interval = "0s"
+
         [[notify]]
         name = "slow"
         command = ["/bin/sh", "-c", "echo started >> DIR/slow.log; exec sleep 10"]
-        "#
-    ))
+        "#,
+    )
     .await;
     let client = inbox.client();
     let started = Instant::now();
