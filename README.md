@@ -233,6 +233,12 @@ Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from`
 `--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
 attach a plannotator-tui review request; the last two need `$HC_TERMINAL_ID`, whose agent gets the feedback.
 
+`--on` uses other machines' servers, reached with `hc exec` (`hc machine ls` lists them): `--on d7l` for one,
+`--on local,d7l` for several, and `!NAME` leaves one out, as in `hcs`. With several, `list` and `watch` merge every
+machine's messages and name each one's machine, a command on one message finds the machine that has it, and `publish`
+and `triage` need one machine. Review requests and `$HC_TERMINAL_ID` stay on this machine. See
+[Other machines](docs/design.md#other-machines).
+
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
 triage and reply. Install it as a skill, or point an agent at the command.
 
@@ -287,7 +293,7 @@ drafts replies for you to pick from in the inbox, and posts your choice in the S
 ## Terminal inbox
 
 ```sh
-hc-inbox-tui [--all]
+hc-inbox-tui [--all] [--on local,d7l]
 ```
 
 The list on the left shows the pending messages (`a` adds triage and done); the right shows the selected one. It
@@ -308,6 +314,10 @@ Answering the last open question finishes the message. Reviews run `plannotator-
 each kind. A review of a message body, or of a file request without a `terminal`, opens on the inbox's own hc
 terminal, so run `hc-inbox-tui` inside hc for those. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries
 when they aren't on `PATH`.
+
+`--on` follows other machines' servers too, as in the CLI: the list shows every machine's messages with their machine
+in front, each change goes to its message's machine, and forward and chat offer the agents on that machine. A review
+of another machine's message opens only in `hc-inbox-tui` there.
 
 ## Development
 

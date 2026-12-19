@@ -150,3 +150,11 @@ hc-inbox-cli watch --status triage
 It starts with the next change; `--after 0` replays every change first, and `--after SEQ`
 resumes after a `seq` you saw. Filter with `--status`, `--subscriber`, `--source` and
 `--message`, and stop after N events with `--count N`.
+
+## Another machine's inbox
+
+`--on MACHINE` runs any command against the server on another machine that hc reaches
+(`hc machine ls`); `local` is this one and the default. `--on local,d7l` lists or watches
+several at once, with a `machine` field on each message or event. There, messages and replies
+aren't sent as `hc:$HC_TERMINAL_ID` (that server can't reach your terminal), and review
+requests are refused: publish them from that machine.
