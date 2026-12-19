@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use hc_inbox_proto::{Address, HistoryEntry, HistoryEvent, Message, ReviewRequest};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use pulldown_cmark::{Event, Options, Parser};
 
 fn when(at: Timestamp) -> String {
     at.to_zoned_datetime(TimeZone::system())
@@ -323,10 +324,34 @@ fn md(text: &str) -> String {
     escaped
 }
 
-/// Writes Markdown from a message as a block quote, so whatever it leaves open, such as a
-/// code fence or an HTML comment, ends with the quote instead of taking in what follows.
+/// Writes Markdown from a message as a block quote, so a block it leaves open, such as a
+/// code fence, ends with the quote instead of taking in what follows. Its raw HTML is
+/// written as text: an unclosed `<!--` would hide the rest of the rendered page.
 fn quote(out: &mut impl Write, markdown: &str) -> io::Result<()> {
-    put_lines(out, "> ", markdown)
+    put_lines(out, "> ", &without_raw_html(markdown))
+}
+
+/// Writes each `<` of the raw HTML in `markdown` as `&lt;`. Turning an HTML block into text
+/// can change how the lines after it parse, so it parses again until no raw HTML is left.
+fn without_raw_html(markdown: &str) -> String {
+    let mut text = markdown.to_string();
+    loop {
+        let html_at: Vec<usize> = Parser::new_ext(&text, Options::ENABLE_TABLES)
+            .into_offset_iter()
+            .filter(|(event, _)| matches!(event, Event::Html(_) | Event::InlineHtml(_)))
+            .flat_map(|(_, range)| {
+                text[range.clone()]
+                    .match_indices('<')
+                    .map(move |(at, _)| range.start + at)
+            })
+            .collect();
+        if html_at.is_empty() {
+            return text;
+        }
+        for at in html_at.into_iter().rev() {
+            text.replace_range(at..=at, "&lt;");
+        }
+    }
 }
 
 /// A table row, with each `|` in the cells escaped so it can't end a cell early.
@@ -744,6 +769,48 @@ mod tests {
             assert!(!kinds.contains(&"rule"), "{body:?}: {kinds:?}\n{text}");
             assert_eq!(kinds.last(), Some(&"table"), "{body:?}: {kinds:?}\n{text}");
         }
+    }
+
+    #[test]
+    fn raw_html_from_a_message_renders_as_text() {
+        let bodies = [
+            "<!--",
+            "<div><!--",
+            "Notes\n\n<!--\nmore",
+            "a <!-- b",
+            "<div>\n```\n<!--",
+        ];
+        for body in bodies {
+            let mut message = hostile();
+            message.body = body.to_string();
+            message.questions[0].context = Some("<!--".to_string());
+            let mut out = Vec::new();
+            show_markdown(&mut out, &message).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let mut html = String::new();
+            pulldown_cmark::html::push_html(
+                &mut html,
+                Parser::new_ext(&text, Options::ENABLE_TABLES),
+            );
+            assert!(!html.contains("<!--"), "{body:?}:\n{html}");
+            assert!(!html.contains("<div>"), "{body:?}:\n{html}");
+            assert!(html.contains("&lt;!--"), "{body:?}:\n{html}");
+            for heading in ["Questions", "Payload", "History"] {
+                assert!(
+                    html.contains(&format!("<h2>{heading}</h2>")),
+                    "{body:?}: no {heading}:\n{html}"
+                );
+            }
+            assert!(html.contains("<table>"), "{body:?}:\n{html}");
+        }
+    }
+
+    #[test]
+    fn markdown_in_a_message_keeps_its_code_and_autolinks() {
+        assert_eq!(
+            without_raw_html("`<b>` <https://x.y> **<i>a</i>**\n\n```\n<!--\n```\n"),
+            "`<b>` <https://x.y> **&lt;i>a&lt;/i>**\n\n```\n<!--\n```\n"
+        );
     }
 
     #[test]
