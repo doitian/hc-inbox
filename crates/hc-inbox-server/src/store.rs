@@ -295,6 +295,15 @@ impl Store {
         read_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
+    /// The messages with these ids, without their history, read in one transaction; `None` for an unknown id.
+    pub fn get_many(&self, ids: &[String]) -> Result<Vec<Option<Message>>> {
+        let txn = self.db.begin_read()?;
+        let messages = txn.open_table(MESSAGES)?;
+        ids.iter()
+            .map(|id| Ok(read_message(&messages, id)?.map(|message| message.summary())))
+            .collect()
+    }
+
     /// Applies all operations or none. Operations that change nothing record nothing. A patch that sets the
     /// resolution `forwarded` delivers the message to each subscriber its operations add and leave in place, even one
     /// it had already; otherwise adding a subscriber delivers nothing, so a bot can add itself to hear the answer.
