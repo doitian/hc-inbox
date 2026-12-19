@@ -408,6 +408,9 @@ struct Done {
     attempted: Option<Instant>,
     /// The messages the plan told of that this send didn't, because it wasn't made: they can be told of again.
     untold: Vec<String>,
+    /// The listed messages that are no longer in the database, purged before the tracker read the change that
+    /// finished them: they wait no more.
+    gone: Vec<String>,
 }
 
 /// A pending message, as little of it as deciding needs.
@@ -564,6 +567,13 @@ impl Tracker {
         for id in &done.untold {
             sent.told.remove(id);
         }
+        for id in &done.gone {
+            if self.pending.remove(id).is_some() {
+                for sent in &mut self.sent {
+                    sent.told.remove(id);
+                }
+            }
+        }
     }
 }
 
@@ -685,6 +695,7 @@ pub(crate) async fn run(
                         index,
                         attempted: Some(Instant::now()),
                         untold: Vec::new(),
+                        gone: Vec::new(),
                     }),
                     (None, None) => {}
                 }
@@ -707,6 +718,7 @@ async fn send(index: usize, notifier: Arc<Notifier>, store: Arc<Store>, plan: Pl
         index,
         attempted: None,
         untold: Vec::new(),
+        gone: Vec::new(),
     };
     let attempt = async {
         let ids: Vec<String> = plan.listed.iter().map(|(id, _)| id.clone()).collect();
@@ -724,6 +736,13 @@ async fn send(index: usize, notifier: Arc<Notifier>, store: Arc<Store>, plan: Pl
                 });
         if !unchanged {
             done.untold = plan.told.clone();
+            done.gone = plan
+                .listed
+                .iter()
+                .zip(&found)
+                .filter(|(_, message)| message.is_none())
+                .map(|((id, _), _)| id.clone())
+                .collect();
             return Ok(false);
         }
         done.attempted = Some(Instant::now());
@@ -919,6 +938,7 @@ mod tests {
             index,
             attempted: Some(clock),
             untold: Vec::new(),
+            gone: Vec::new(),
         });
         let listed = plan.told.iter().take(LISTED).cloned().collect();
         (plan.count, plan.told.len(), listed)
@@ -1062,6 +1082,7 @@ mod tests {
                 index,
                 attempted: Some(on(base, minute)),
                 untold: Vec::new(),
+                gone: Vec::new(),
             });
             (index, plan.told)
         };
@@ -1149,6 +1170,7 @@ mod tests {
             index: 0,
             attempted: Some(on(base, 17)),
             untold: Vec::new(),
+            gone: Vec::new(),
         });
         assert_eq!(
             tracker.next(0, at(20), on(base, 20)),
@@ -1238,6 +1260,7 @@ mod tests {
                 index: 0,
                 attempted: None,
                 untold: vec![changed.id.clone(), kept.id.clone()],
+                gone: Vec::new(),
             }
         );
         assert!(!dir.path().join("out").exists());
@@ -1293,6 +1316,38 @@ mod tests {
         let Next::Wait(Some(_)) = tracker.next(0, Timestamp::now(), Instant::now()) else {
             panic!("the new wait has not elapsed");
         };
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_purged_before_the_tracker_saw_it_finish_waits_no_more() {
+        let (dir, store, notifier) = urgent_method();
+        let (kept, purged) = (urgent(&store, "kept"), urgent(&store, "purged"));
+        let Start {
+            mut seq,
+            mut tracker,
+        } = start(std::slice::from_ref(&notifier), at_once(), &store).unwrap();
+        let first = plan(&mut tracker);
+        patch(
+            &store,
+            &purged.id,
+            vec![hc_inbox_proto::Op::SetStatus(Status::Done)],
+        );
+        store.purge(Timestamp::MAX).unwrap();
+        let done = send(0, notifier.clone(), store.clone(), first).await;
+        assert_eq!(done.attempted, None);
+        assert_eq!(done.gone, vec![purged.id.clone()]);
+
+        tracker.finish(done);
+        catch_up(&store, &mut seq, &mut tracker);
+        let second = plan(&mut tracker);
+        assert_eq!(second.told, vec![kept.id.clone()]);
+        let done = send(0, notifier, store, second).await;
+        assert!(done.attempted.is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out")).unwrap(),
+            "1 kept"
+        );
     }
 
     #[tokio::test]
