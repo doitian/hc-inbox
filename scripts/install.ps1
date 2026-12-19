@@ -19,8 +19,12 @@ function Remove-OldCopies {
 
 $running = $false
 if (Test-Path -LiteralPath $server) {
+    # Windows PowerShell turns a native command's redirected stderr into a terminating error while
+    # $ErrorActionPreference is Stop.
+    $ErrorActionPreference = 'Continue'
     & $server service status *> $null
     $running = $LASTEXITCODE -eq 0
+    $ErrorActionPreference = 'Stop'
     if ($running) {
         & $server service stop
         if ($LASTEXITCODE -ne 0) { throw 'hc-inbox-server service stop failed' }
