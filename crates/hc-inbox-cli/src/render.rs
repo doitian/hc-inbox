@@ -329,17 +329,32 @@ fn md(text: &str) -> String {
 
 /// Writes Markdown from a message as a block quote, so a block it leaves open, such as a
 /// code fence, ends with the quote instead of taking in what follows.
-fn quote(out: &mut impl Write, markdown: &str) -> io::Result<()> {
-    put_lines(out, "> ", markdown)
+fn quote(out: &mut impl Write, markdown: &str, html: Html) -> io::Result<()> {
+    match html {
+        Html::Kept => put_lines(out, "> ", markdown),
+        Html::AsText => put_lines(out, "> ", &markdown.replace('<', "&lt;")),
+    }
 }
+
+/// What to do with the `<` in the Markdown of a message.
+#[derive(Clone, Copy)]
+enum Html {
+    Kept,
+    /// Every `<` is written as `&lt;`, inside code too, so none of it can be raw HTML.
+    AsText,
+}
+
+/// Turning raw HTML into text takes a parse of the whole document for each HTML block that
+/// takes in the ones after it, so after this many the document is written with [`Html::AsText`].
+const HTML_PASSES: usize = 8;
 
 /// Writes the `<` that opens each piece of raw HTML in `markdown` as `&lt;`, as an unclosed
 /// `<!--` would hide the rest of the rendered page. What follows an HTML block's opening line
 /// may parse as something else once the block is text, so it parses again until no raw HTML
-/// is left.
-fn without_raw_html(markdown: &str) -> String {
+/// is left, or gives up after [`HTML_PASSES`] parses.
+fn without_raw_html(markdown: &str) -> Option<String> {
     let mut text = markdown.to_string();
-    loop {
+    for _ in 0..HTML_PASSES {
         let html_at: Vec<usize> = Parser::new_ext(&text, Options::ENABLE_TABLES)
             .into_offset_iter()
             .filter(|(event, _)| {
@@ -348,12 +363,25 @@ fn without_raw_html(markdown: &str) -> String {
             .filter_map(|(_, range)| text[range.clone()].find('<').map(|at| range.start + at))
             .collect();
         if html_at.is_empty() {
-            return text;
+            return Some(text);
         }
         for at in html_at.into_iter().rev() {
             text.replace_range(at..=at, "&lt;");
         }
     }
+    None
+}
+
+/// A link to `url` that shows it, with the characters that would end the link escaped.
+fn link(url: &str) -> String {
+    let mut destination = String::with_capacity(url.len());
+    for c in url.chars() {
+        if matches!(c, '\\' | '<' | '>') {
+            destination.push('\\');
+        }
+        destination.push(c);
+    }
+    format!("[{}](<{destination}>)", md(url))
 }
 
 /// A table row, with each `|` in the cells escaped so it can't end a cell early.
@@ -409,18 +437,24 @@ pub fn list_markdown(out: &mut impl Write, messages: &[Message]) -> io::Result<(
 /// whole document as written, quotes and escapes included, so it parses as it will render.
 pub fn show_markdown(out: &mut impl Write, message: &Message) -> io::Result<()> {
     let mut document = Vec::new();
-    write_show_markdown(&mut document, message)?;
+    write_show_markdown(&mut document, message, Html::Kept)?;
     let document = String::from_utf8(document).expect("rendered from strings");
-    out.write_all(without_raw_html(&document).as_bytes())
+    match without_raw_html(&document) {
+        Some(document) => out.write_all(document.as_bytes()),
+        None => write_show_markdown(out, message, Html::AsText),
+    }
 }
 
-fn write_show_markdown(out: &mut impl Write, message: &Message) -> io::Result<()> {
+fn write_show_markdown(out: &mut impl Write, message: &Message, html: Html) -> io::Result<()> {
     put(out, format_args!("# {}", md(&message.title)))?;
     put(out, "")?;
     put(out, format_args!("- **ID:** {}", code(&message.id)))?;
     put(out, format_args!("- **Version:** {}", message.version))?;
     put(out, format_args!("- **Status:** {}", md(&status(message))))?;
     put(out, format_args!("- **Source:** {}", md(&message.source)))?;
+    if let Some(url) = &message.url {
+        put(out, format_args!("- **URL:** {}", link(url)))?;
+    }
     if let Some(sender) = &message.sender {
         put(out, format_args!("- **From:** {}", md(&address(sender))))?;
     }
@@ -453,7 +487,7 @@ fn write_show_markdown(out: &mut impl Write, message: &Message) -> io::Result<()
         put(out, "")?;
         put(out, "## Body")?;
         put(out, "")?;
-        quote(out, &message.body)?;
+        quote(out, &message.body, html)?;
     }
 
     if !message.questions.is_empty() {
@@ -469,7 +503,7 @@ fn write_show_markdown(out: &mut impl Write, message: &Message) -> io::Result<()
         )?;
         if let Some(context) = &question.context {
             put(out, "")?;
-            quote(out, context)?;
+            quote(out, context, html)?;
         }
         let answer = message
             .answers
@@ -659,6 +693,7 @@ mod tests {
             "id": "msg_x", "version": 2, "status": "done", "resolution": "answered",
             "source": "cli", "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
             "subscribers": [{ "kind": "user" }], "labels": ["ops"],
+            "url": "https://ci.example/1?a=<b>",
             "title": "Deploy *failed*", "body": "It **broke**.\n",
             "questions": [{ "id": "q1", "prompt": "Roll back?", "context": "See `log`.",
                             "choices": ["Roll back", "Wait"], "recommended": "Roll back" }],
@@ -679,6 +714,7 @@ mod tests {
             "# Deploy \\*failed\\*\n\n- **ID:** `msg_x`\n- **Version:** 2\n",
             "- **Status:** done (answered)\n",
             "- **From:** hc:t12 (fix-login)\n",
+            "- **URL:** [https://ci.example/1?a=\\<b\\>](<https://ci.example/1?a=\\<b\\>>)\n",
             "- **Labels:** `ops`\n",
             "## Body\n\n> It **broke**.\n",
             "### q1: Roll back?\n\n> See `log`.\n\n- [ ] Roll back _(recommended)_\n- [x] Wait\n",
@@ -820,10 +856,43 @@ mod tests {
         }
     }
 
+    fn render(message: &Message) -> (String, String) {
+        let mut out = Vec::new();
+        show_markdown(&mut out, message).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, Parser::new_ext(&text, Options::ENABLE_TABLES));
+        (text, html)
+    }
+
+    #[test]
+    fn many_unclosed_html_blocks_take_a_bounded_number_of_parses() {
+        let few = "`<b>`\n\n".to_string() + &"<!--\n\n".repeat(HTML_PASSES - 1);
+        let many = "`<b>`\n\n".to_string() + &"<!--\n\n".repeat(10_000);
+        for (body, html_as_text) in [(few, false), (many, true)] {
+            let mut message = hostile();
+            message.body = body;
+            let mut document = Vec::new();
+            write_show_markdown(&mut document, &message, Html::Kept).unwrap();
+            let document = String::from_utf8(document).unwrap();
+            assert_eq!(without_raw_html(&document).is_none(), html_as_text);
+
+            let (text, html) = render(&message);
+            assert!(!html.contains("<!--"), "{html}");
+            assert!(html.contains("<h2>History</h2>"), "{html}");
+            let code = if html_as_text {
+                "> `&lt;b>`\n"
+            } else {
+                "> `<b>`\n"
+            };
+            assert!(text.contains(code), "{text}");
+        }
+    }
+
     #[test]
     fn markdown_in_a_message_keeps_its_code_and_autolinks() {
         assert_eq!(
-            without_raw_html("`<b>` <https://x.y> **<i>a</i>**\n\n```\n<!--\n```\n"),
+            without_raw_html("`<b>` <https://x.y> **<i>a</i>**\n\n```\n<!--\n```\n").unwrap(),
             "`<b>` <https://x.y> **&lt;i>a&lt;/i>**\n\n```\n<!--\n```\n"
         );
     }

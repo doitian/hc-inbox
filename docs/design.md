@@ -386,7 +386,8 @@ hc-inbox-cli --skill                                (prints the embedded SKILL.m
 
 Every command has `--json`. `list` and `show` also take `--markdown`, which prints the list as a table and the
 message as a Markdown document, with its body and each question's context as block quotes so they can't take in the
-sections after them, and their raw HTML written as text; it can't be combined with `--json`. The `update` flags map one-to-one to PATCH operations and send `if_version`
+sections after them, and their raw HTML written as text (every `<` in them, when finding the HTML takes more than a few
+parses); it can't be combined with `--json`. The `update` flags map one-to-one to PATCH operations and send `if_version`
 automatically, retrying once on a conflict after showing what changed.
 
 `triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
