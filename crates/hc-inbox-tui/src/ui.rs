@@ -2,16 +2,38 @@ use hc_inbox_proto::{Address, Message, ReviewRequest, Status, json};
 use jiff::tz::TimeZone;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{
-    App, Connection, Focus, Mode, Outgoing, current_question, mention, title as chat_title,
-};
+use crate::app::{App, Connection, Mode, Outgoing, current_question, mention, title as chat_title};
 use crate::pretty;
 use crate::worker::Agent;
+
+mod answer;
+
+fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().dark_gray())
+        .title(title.into().cyan().bold())
+}
+
+/// Leave out whole shortcuts when the terminal is narrow.
+fn shortcuts(keys: &[(&'static str, &'static str)], width: u16) -> Line<'static> {
+    let mut line = Line::default();
+    for &(key, action) in keys {
+        let gap = if line.spans.is_empty() { "" } else { "  " };
+        let key = Span::styled(format!("{gap}{key}"), Style::new().cyan().bold());
+        let label = Span::raw(format!(" {action}"));
+        if line.width() + key.width() + label.width() <= usize::from(width) {
+            line.push_span(key);
+            line.push_span(label);
+        }
+    }
+    line
+}
 
 const HELP: &[(&str, &str)] = &[
     ("j/k ctrl-j/ctrl-k", "move"),
@@ -94,6 +116,11 @@ pub fn render(frame: &mut Frame, app: &App) {
         Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)]).areas(main);
     render_list(frame, app, list);
     render_detail(frame, app, detail);
+    if app.mode != Mode::Normal {
+        frame
+            .buffer_mut()
+            .set_style(main, Style::new().dim().not_reversed());
+    }
     render_footer(frame, app, footer);
     match &app.mode {
         Mode::Normal => {}
@@ -148,7 +175,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default().with_selected(app.selected_position());
     let empty = items.is_empty();
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(title))
+        .block(panel(title))
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     frame.render_stateful_widget(list, area, &mut state);
     if empty {
@@ -284,11 +311,13 @@ fn detail_lines(
             if let Some(other) = &answer.other {
                 parts.push(clean(other));
             }
-            let mut text = format!("    answered: {}", parts.join(", "));
+            out.push(Line::from(format!("    answered: {}", parts.join(", "))).green());
             if let Some(note) = &answer.note {
-                text.push_str(&format!("  (note: {})", clean(note)));
+                out.push(Line::from(vec![
+                    Span::raw("    Note: ").cyan(),
+                    Span::raw(clean(note)),
+                ]));
             }
-            out.push(Line::styled(text, Style::new().fg(Color::Green)));
         }
     }
     out
@@ -337,7 +366,7 @@ fn describe_review(review: &ReviewRequest) -> String {
 }
 
 fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::default().borders(Borders::ALL);
+    let block = panel(" Message ");
     let Some(message) = app.selected() else {
         frame.render_widget(block, area);
         return;
@@ -390,11 +419,32 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             format!("Not connected: {}; retrying", clean(reason)),
             Style::new().fg(Color::Red),
         ),
-        (None, _) => (
-            "enter answer  r review  f forward  c chat  d done  x dismiss  p payload  a all  ? help  q quit"
-                .into(),
-            Style::new().fg(Color::DarkGray),
-        ),
+        (None, _) if app.mode == Mode::Help => ("Press any key to close".into(), Style::new()),
+        (None, _) if app.mode != Mode::Normal => return,
+        (None, _) => {
+            let keys = [
+                ("enter", "answer"),
+                ("?", "help"),
+                ("j/k", "move"),
+                ("r", "review"),
+                ("f", "forward"),
+                ("c", "chat"),
+                ("d", "done"),
+                ("x", "dismiss"),
+                (
+                    "p",
+                    if app.selected().is_some_and(|m| app.shows_payload(&m.id)) {
+                        "body"
+                    } else {
+                        "payload"
+                    },
+                ),
+                ("a", if app.show_all { "pending" } else { "all" }),
+                ("q", "quit"),
+            ];
+            frame.render_widget(shortcuts(&keys, area.width), area);
+            return;
+        }
     };
     frame.render_widget(Paragraph::new(text).style(style), area);
 }
@@ -404,7 +454,7 @@ fn popup(area: Rect, height: u16) -> Rect {
     let height = height.min(area.height);
     Rect {
         x: area.x + (area.width - width) / 2,
-        y: area.y + area.height.saturating_sub(height + 2),
+        y: area.y + area.height.saturating_sub(height.saturating_add(2)),
         width,
         height,
     }
@@ -422,10 +472,7 @@ fn render_help(frame: &mut Frame) {
         .collect();
     let area = popup(frame.area(), lines.len() as u16 + 2);
     frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Keys ")),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).block(panel(" Keys ")), area);
 }
 
 /// The most rows the chat box gives the agents to pick from, and its recipients.
@@ -482,82 +529,12 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
     let dim = Style::new().fg(Color::DarkGray);
     let mut head: Vec<Line> = Vec::new();
     let mut items: Vec<Line> = Vec::new();
-    let mut tail: Vec<Line> = Vec::new();
     let mut cursor = None;
     let mut prewrapped = false;
     let screen = frame.area();
     let max_height = screen.height.saturating_sub(2).max(3);
     let (title, hint) = match mode {
-        Mode::Answer(form) => {
-            let question = form.question();
-            let entry = form.entry();
-            let several = form.questions.len() > 1;
-            if several {
-                let tabs: Vec<Span> = (0..form.questions.len())
-                    .map(|index| {
-                        let mark = if form.answered[index] { "✓" } else { "" };
-                        let tab = format!(" {}{mark} ", index + 1);
-                        if index == form.current {
-                            Span::styled(tab, reversed)
-                        } else {
-                            Span::raw(tab)
-                        }
-                    })
-                    .collect();
-                head.push(Line::from(tabs));
-            }
-            let typing = |text: &str, focused: bool| {
-                format!("{}{}", clean(text), if focused { "▏" } else { "" })
-            };
-            if question.choices.is_empty() {
-                head.push(Line::raw(typing(&entry.other, true)));
-            } else {
-                for (index, choice) in question.choices.iter().enumerate() {
-                    let box_ = match (question.multi, entry.picked[index]) {
-                        (false, _) => "",
-                        (true, true) => "[x] ",
-                        (true, false) => "[ ] ",
-                    };
-                    items.push(Line::raw(format!("{box_}{}", clean(choice))));
-                }
-                let other = form.focus == Focus::Other;
-                items.push(Line::raw(if other || !entry.other.is_empty() {
-                    format!("Other: {}", typing(&entry.other, other))
-                } else {
-                    "Other…".to_string()
-                }));
-                cursor = Some(entry.cursor);
-                let note = form.focus == Focus::Note;
-                tail.push(Line::styled(
-                    format!("Note: {}", typing(&entry.note, note)),
-                    if note { Style::new() } else { dim },
-                ));
-            }
-            let arrows = if several { "  ←/→ question" } else { "" };
-            let hint = match form.focus {
-                _ if form.sending.is_some() => "sending…  esc close".to_string(),
-                Focus::Choices if question.multi => {
-                    format!("space pick  enter send  tab note{arrows}  esc cancel")
-                }
-                Focus::Choices => format!("enter send  tab note{arrows}  esc cancel"),
-                Focus::Note => format!("enter send  tab choices{arrows}  esc back"),
-                Focus::Other if question.choices.is_empty() => {
-                    format!("enter send{arrows}  esc cancel")
-                }
-                Focus::Other => format!("enter send  tab note{arrows}  esc back"),
-            };
-            let title = if several {
-                format!(
-                    "{}/{} {}",
-                    form.current + 1,
-                    form.questions.len(),
-                    clean(&question.prompt)
-                )
-            } else {
-                clean(&question.prompt)
-            };
-            (title, hint)
-        }
+        Mode::Answer(form) => return answer::render(frame, form),
         Mode::Forward(forward) => {
             head.push(Line::raw(format!("to: {}▏", clean(&forward.query))));
             match &forward.agents {
@@ -636,7 +613,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
         }
         Mode::Normal | Mode::Help => return,
     };
-    let fixed = (head.len() + tail.len()) as u16 + 3;
+    let fixed = (head.len()) as u16 + 3;
     let rows = usize::from(max_height.saturating_sub(fixed).max(1));
     let mut body = head;
     if !items.is_empty() {
@@ -651,13 +628,10 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
             }
         }
     }
-    body.extend(tail);
     body.push(Line::styled(hint, dim));
     let area = popup(screen, (body.len() as u16 + 2).min(max_height));
     frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" {title} "));
+    let block = panel(format!(" {title} "));
     let paragraph = Paragraph::new(body).block(block);
     let paragraph = if cursor.is_none() && !prewrapped {
         paragraph.wrap(Wrap { trim: false })

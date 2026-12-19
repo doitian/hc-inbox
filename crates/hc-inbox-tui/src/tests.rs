@@ -587,16 +587,101 @@ fn a_multi_select_question_takes_every_choice_picked() {
 #[test]
 fn the_answer_form_shows_the_questions_choices_and_note() {
     let mut app = app_with(vec![rollback()]);
-    press(&mut app, "\n\tsoon");
+    press(&mut app, "\n");
     let shown = screen(&app);
-    assert!(shown.contains("1/2 Roll back?"), "{shown}");
+    assert!(shown.contains("Answer 1/2"), "{shown}");
     assert!(shown.contains(" 1  2 "), "{shown}");
-    assert!(shown.contains("Other…"), "{shown}");
-    assert!(shown.contains("Note: soon▏"), "{shown}");
+    assert!(shown.contains("│ Roll back?"), "{shown}");
+    assert!(shown.contains("› ● Wait  (recommended)"), "{shown}");
+    assert!(shown.contains("○ Other…"), "{shown}");
+    assert!(shown.contains("Tab to add a note"), "{shown}");
+    assert!(!shown.contains("enter answer"), "{shown}");
+
+    press(&mut app, "\tsoon");
+    let shown = screen(&app);
+    assert!(shown.contains("● Wait"), "{shown}");
+    assert!(!shown.contains("›"), "{shown}");
+    let (_, note) = shown.split_once("─ Note (optional) ─").unwrap();
+    assert!(note.contains("soon▏"), "{shown}");
     assert!(
         shown.contains("enter send  tab choices  ←/→ question"),
         "{shown}"
     );
+}
+
+#[test]
+fn only_the_focused_answer_section_is_emphasized() {
+    use ratatui::style::Modifier;
+    let mut app = app_with(vec![rollback()]);
+    for (keys, focused, inactive) in [
+        ("\n", "Choose one", "Note (optional)"),
+        ("\t", "Note (optional)", "Choose one"),
+        ("\t", "Choose one", "Note (optional)"),
+    ] {
+        press(&mut app, keys);
+        let bold = styled_rows(&app, 80, 24, Modifier::BOLD).join("\n");
+        assert!(bold.contains(focused), "{bold}");
+        assert!(!bold.contains(inactive), "{bold}");
+    }
+}
+
+#[test]
+fn multi_choice_marks_are_distinct_from_the_cursor_and_note() {
+    let mut message = rollback();
+    message.questions[0].multi = true;
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n k");
+    let shown = screen(&app);
+    assert!(shown.contains("› [ ] Roll back"), "{shown}");
+    assert!(shown.contains("[x] Wait"), "{shown}");
+    assert!(shown.contains("space pick"), "{shown}");
+    press(&mut app, "jj");
+    assert!(screen(&app).contains("enter edit"));
+    press(&mut app, " later\ttomorrow");
+    let shown = screen(&app);
+    assert!(shown.contains("Other: later"), "{shown}");
+    assert!(shown.contains("tomorrow▏"), "{shown}");
+    assert!(!shown.contains("space pick"), "{shown}");
+}
+
+#[test]
+fn narrow_answers_keep_the_choice_and_the_end_of_the_editor_in_view() {
+    let mut message = rollback();
+    message.questions[0]
+        .choices
+        .extend((1..=20).map(|n| format!("Choice {n}")));
+    let mut app = app_with(vec![message]);
+    press(&mut app, "\n");
+    press(&mut app, &"j".repeat(20));
+    press(&mut app, "\t");
+    let long = "字".repeat(300);
+    press(&mut app, &long);
+    for height in [8, 12, 24] {
+        let shown = screen_sized(&app, 36, height);
+        assert!(shown.contains("● Choice 20"), "{shown}");
+        assert!(shown.contains("Note (optional)"), "{shown}");
+        assert!(shown.contains('▏'), "{shown}");
+    }
+    press(&mut app, "\tj ");
+    press(&mut app, &long);
+    assert!(screen_sized(&app, 36, 10).contains('▏'));
+
+    app.handle_key(key(KeyCode::Right));
+    press(&mut app, &long);
+    let shown = screen_sized(&app, 36, 10);
+    assert!(shown.contains("Your answer"), "{shown}");
+    assert!(!shown.contains("Note (optional)"), "{shown}");
+    assert!(shown.contains('▏'), "{shown}");
+}
+
+#[test]
+fn the_inbox_footer_shows_whole_shortcuts_and_the_next_toggle_action() {
+    let mut app = app_with(vec![rollback()]);
+    let shown = screen_sized(&app, 23, 15);
+    assert_eq!(shown.lines().last().unwrap(), "enter answer  ? help");
+    press(&mut app, "ap");
+    let shown = screen_sized(&app, 120, 24);
+    assert!(shown.contains("p body  a pending"), "{shown}");
 }
 
 #[test]
@@ -713,6 +798,15 @@ fn f_forwards_to_the_agent_picked_or_the_address_typed() {
 
 /// The text of each row drawn reversed, on a `width` x `height` screen.
 fn highlighted(app: &App, width: u16, height: u16) -> Vec<String> {
+    styled_rows(app, width, height, ratatui::style::Modifier::REVERSED)
+}
+
+fn styled_rows(
+    app: &App,
+    width: u16,
+    height: u16,
+    modifier: ratatui::style::Modifier,
+) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| crate::ui::render(frame, app))
@@ -721,11 +815,7 @@ fn highlighted(app: &App, width: u16, height: u16) -> Vec<String> {
     (0..height)
         .filter_map(|y| {
             let row: String = (0..width)
-                .filter(|x| {
-                    buffer[(*x, y)]
-                        .modifier
-                        .contains(ratatui::style::Modifier::REVERSED)
-                })
+                .filter(|x| buffer[(*x, y)].modifier.contains(modifier))
                 .map(|x| buffer[(x, y)].symbol())
                 .collect();
             (!row.trim().is_empty()).then(|| row.trim().to_string())
