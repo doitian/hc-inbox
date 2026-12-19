@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use hc_inbox_proto::{Address, HistoryEntry, HistoryEvent, Message, ReviewRequest};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use pulldown_cmark::{Event, Options, Parser};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 
 fn when(at: Timestamp) -> String {
     at.to_zoned_datetime(TimeZone::system())
@@ -328,25 +328,24 @@ fn md(text: &str) -> String {
 }
 
 /// Writes Markdown from a message as a block quote, so a block it leaves open, such as a
-/// code fence, ends with the quote instead of taking in what follows. Its raw HTML is
-/// written as text: an unclosed `<!--` would hide the rest of the rendered page.
+/// code fence, ends with the quote instead of taking in what follows.
 fn quote(out: &mut impl Write, markdown: &str) -> io::Result<()> {
-    put_lines(out, "> ", &without_raw_html(markdown))
+    put_lines(out, "> ", markdown)
 }
 
-/// Writes each `<` of the raw HTML in `markdown` as `&lt;`. Turning an HTML block into text
-/// can change how the lines after it parse, so it parses again until no raw HTML is left.
+/// Writes the `<` that opens each piece of raw HTML in `markdown` as `&lt;`, as an unclosed
+/// `<!--` would hide the rest of the rendered page. What follows an HTML block's opening line
+/// may parse as something else once the block is text, so it parses again until no raw HTML
+/// is left.
 fn without_raw_html(markdown: &str) -> String {
     let mut text = markdown.to_string();
     loop {
         let html_at: Vec<usize> = Parser::new_ext(&text, Options::ENABLE_TABLES)
             .into_offset_iter()
-            .filter(|(event, _)| matches!(event, Event::Html(_) | Event::InlineHtml(_)))
-            .flat_map(|(_, range)| {
-                text[range.clone()]
-                    .match_indices('<')
-                    .map(move |(at, _)| range.start + at)
+            .filter(|(event, _)| {
+                matches!(event, Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_))
             })
+            .filter_map(|(_, range)| text[range.clone()].find('<').map(|at| range.start + at))
             .collect();
         if html_at.is_empty() {
             return text;
@@ -406,7 +405,16 @@ pub fn list_markdown(out: &mut impl Write, messages: &[Message]) -> io::Result<(
     Ok(())
 }
 
+/// The message as a Markdown document. Raw HTML from its body and context is found in the
+/// whole document as written, quotes and escapes included, so it parses as it will render.
 pub fn show_markdown(out: &mut impl Write, message: &Message) -> io::Result<()> {
+    let mut document = Vec::new();
+    write_show_markdown(&mut document, message)?;
+    let document = String::from_utf8(document).expect("rendered from strings");
+    out.write_all(without_raw_html(&document).as_bytes())
+}
+
+fn write_show_markdown(out: &mut impl Write, message: &Message) -> io::Result<()> {
     put(out, format_args!("# {}", md(&message.title)))?;
     put(out, "")?;
     put(out, format_args!("- **ID:** {}", code(&message.id)))?;
@@ -790,7 +798,7 @@ mod tests {
         for body in bodies {
             let mut message = hostile();
             message.body = body.to_string();
-            message.questions[0].context = Some("<!--".to_string());
+            message.questions[0].context = Some(format!("Context\n\n\t{body}"));
             let mut out = Vec::new();
             show_markdown(&mut out, &message).unwrap();
             let text = String::from_utf8(out).unwrap();
