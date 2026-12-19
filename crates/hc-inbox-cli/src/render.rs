@@ -294,20 +294,39 @@ fn history_detail(entry: &HistoryEntry) -> String {
     }
 }
 
-/// Backslash-escapes the characters that would make plain text from a message into Markdown
-/// markup, such as emphasis, links or HTML. `|` is left to [`cell`].
+/// Escapes plain text from a message so it stays one run of inline text in Markdown: no
+/// emphasis, links or HTML, and, where a line starts with it, no list item, rule, heading or
+/// code block. `|` is left to [`row`].
 fn md(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(
-            c,
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '~' | '&' | '!'
-        ) {
+    let rest = text.trim_start_matches([' ', '\t']);
+    let mut escaped: String = text[..text.len() - rest.len()]
+        .chars()
+        .map(|c| format!("&#{};", u32::from(c)))
+        .collect();
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let marker = match rest[digits..].chars().next() {
+        Some('.' | ')') if digits > 0 => Some(digits),
+        Some('-' | '+' | '=') if digits == 0 => Some(0),
+        _ => None,
+    };
+    for (at, c) in rest.char_indices() {
+        if Some(at) == marker
+            || matches!(
+                c,
+                '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '~' | '&' | '!'
+            )
+        {
             escaped.push('\\');
         }
         escaped.push(c);
     }
     escaped
+}
+
+/// Writes Markdown from a message as a block quote, so whatever it leaves open, such as a
+/// code fence or an HTML comment, ends with the quote instead of taking in what follows.
+fn quote(out: &mut impl Write, markdown: &str) -> io::Result<()> {
+    put_lines(out, "> ", markdown)
 }
 
 /// A table row, with each `|` in the cells escaped so it can't end a cell early.
@@ -398,7 +417,7 @@ pub fn show_markdown(out: &mut impl Write, message: &Message) -> io::Result<()> 
         put(out, "")?;
         put(out, "## Body")?;
         put(out, "")?;
-        put_lines(out, "", &message.body)?;
+        quote(out, &message.body)?;
     }
 
     if !message.questions.is_empty() {
@@ -414,7 +433,7 @@ pub fn show_markdown(out: &mut impl Write, message: &Message) -> io::Result<()> 
         )?;
         if let Some(context) = &question.context {
             put(out, "")?;
-            put_lines(out, "", context)?;
+            quote(out, context)?;
         }
         let answer = message
             .answers
@@ -621,14 +640,109 @@ mod tests {
             "- **Status:** done (answered)\n",
             "- **From:** hc:t12 (fix-login)\n",
             "- **Labels:** `ops`\n",
-            "## Body\n\nIt **broke**.\n",
-            "### q1: Roll back?\n\nSee `log`.\n\n- [ ] Roll back _(recommended)_\n- [x] Wait\n",
+            "## Body\n\n> It **broke**.\n",
+            "### q1: Roll back?\n\n> See `log`.\n\n- [ ] Roll back _(recommended)_\n- [x] Wait\n",
             "**Note:** after 5pm\n",
             "## Payload\n\n````json\n{\"s\":\"``` x\"}\n````\n",
             "| v1 | 2026-01-0",
             " | updated | {\"set\\_status\":\"pending\"} |\n",
         ] {
             assert!(text.contains(expected), "{expected:?} not in:\n{text}");
+        }
+    }
+
+    /// The top-level blocks of `markdown` as GitHub would parse them, each as its kind and its
+    /// text; the items of a top-level list count as blocks.
+    fn blocks(markdown: &str) -> Vec<(&'static str, String)> {
+        use pulldown_cmark::{Event, Options, Parser, Tag};
+        let mut blocks = Vec::new();
+        let mut depth = 0;
+        let mut in_list = false;
+        for event in Parser::new_ext(markdown, Options::ENABLE_TABLES) {
+            match event {
+                Event::Start(tag) => {
+                    let kind = match tag {
+                        Tag::Heading { .. } => "heading",
+                        Tag::Paragraph => "paragraph",
+                        Tag::BlockQuote(_) => "quote",
+                        Tag::CodeBlock(_) => "code",
+                        Tag::HtmlBlock => "html",
+                        Tag::Table(_) => "table",
+                        Tag::List(_) => "list",
+                        Tag::Item => "item",
+                        _ => "inline",
+                    };
+                    if depth == 0 && kind == "list" {
+                        in_list = true;
+                    } else if depth == 0 || (depth == 1 && in_list && kind == "item") {
+                        blocks.push((kind, String::new()));
+                    }
+                    depth += 1;
+                }
+                Event::End(_) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        in_list = false;
+                    }
+                }
+                Event::Rule if depth == 0 => blocks.push(("rule", String::new())),
+                Event::Text(text) | Event::Code(text) | Event::Html(text) => {
+                    if let Some(block) = blocks.last_mut() {
+                        block.1.push_str(&text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        blocks
+    }
+
+    #[test]
+    fn markdown_from_a_message_cannot_swallow_or_restyle_what_follows() {
+        let choices = [
+            "---",
+            "+ Another",
+            "1. First",
+            "2) Second",
+            "  indented",
+            "===",
+        ];
+        for body in [
+            "Notes <!--",
+            "```\nunclosed",
+            "<div>\n\nstill html",
+            "- a\n\n  b",
+        ] {
+            let mut message = hostile();
+            message.body = body.to_string();
+            message.questions[0].prompt = "Pick".to_string();
+            message.questions[0].context = Some("~~~\n<!--".to_string());
+            message.questions[0].choices = choices.map(String::from).to_vec();
+            message.answers.clear();
+            let mut out = Vec::new();
+            show_markdown(&mut out, &message).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let blocks = blocks(&text);
+            let kinds: Vec<_> = blocks.iter().map(|block| block.0).collect();
+            let headings: Vec<_> = blocks
+                .iter()
+                .filter(|block| block.0 == "heading")
+                .map(|block| block.1.as_str())
+                .skip(1)
+                .collect();
+            assert_eq!(
+                headings,
+                ["Body", "Questions", "q1: Pick", "Payload", "History"],
+                "{body:?}: {kinds:?}\n{text}"
+            );
+            let items: Vec<_> = blocks
+                .iter()
+                .filter(|block| block.0 == "item")
+                .map(|block| block.1.as_str())
+                .collect();
+            assert!(items.ends_with(&choices), "{body:?}: {items:?}\n{text}");
+            assert!(!kinds.contains(&"rule"), "{body:?}: {kinds:?}\n{text}");
+            assert_eq!(kinds.last(), Some(&"table"), "{body:?}: {kinds:?}\n{text}");
         }
     }
 

@@ -449,7 +449,7 @@ async fn markdown_output_for_list_and_show() {
 
     let show = server.ok(&["show", &id, "--markdown"]).await;
     assert!(show.starts_with("# Deploy | failed\n"), "{show}");
-    assert!(show.contains("## Body\n\nIt **broke**.\n"), "{show}");
+    assert!(show.contains("## Body\n\n> It **broke**.\n"), "{show}");
 
     let output = server.run(&["--json", "show", &id, "--markdown"]).await;
     assert_eq!(output.status.code(), Some(1));
