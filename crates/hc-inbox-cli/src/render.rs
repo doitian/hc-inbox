@@ -239,7 +239,19 @@ fn review_line(review: &ReviewRequest) -> String {
 }
 
 fn history_line(entry: &HistoryEntry) -> String {
-    let detail = match &entry.event {
+    format!(
+        "v{:<3} {}  {:9} {}",
+        entry.version,
+        when(entry.at),
+        entry.event.name(),
+        history_detail(entry)
+    )
+    .trim_end()
+    .to_string()
+}
+
+fn history_detail(entry: &HistoryEntry) -> String {
+    match &entry.event {
         HistoryEvent::Created => String::new(),
         HistoryEvent::Updated { ops } => ops.iter().map(json).collect::<Vec<_>>().join(" "),
         HistoryEvent::Forwarded { to, rule } => match rule {
@@ -279,15 +291,192 @@ fn history_line(entry: &HistoryEntry) -> String {
             }
             line
         }
+    }
+}
+
+/// Backslash-escapes the characters that would make plain text from a message into Markdown
+/// markup, such as emphasis, links or HTML. `|` is left to [`cell`].
+fn md(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '~' | '&' | '!'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// A table row, with each `|` in the cells escaped so it can't end a cell early.
+fn row(cells: &[String]) -> String {
+    let cells: Vec<_> = cells.iter().map(|cell| cell.replace('|', "\\|")).collect();
+    format!("| {} |", cells.join(" | "))
+}
+
+/// A run of backticks longer than any in `text`, at least `min` long, to fence it with.
+fn backticks(text: &str, min: usize) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    "`".repeat(min.max(longest + 1))
+}
+
+fn code(text: &str) -> String {
+    let ticks = backticks(text, 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
     };
-    format!(
-        "v{:<3} {}  {:9} {detail}",
-        entry.version,
-        when(entry.at),
-        entry.event.name()
-    )
-    .trim_end()
-    .to_string()
+    format!("{ticks}{pad}{text}{pad}{ticks}")
+}
+
+/// The messages as a Markdown table, with the same columns as [`list`].
+pub fn list_markdown(out: &mut impl Write, messages: &[Message]) -> io::Result<()> {
+    if messages.is_empty() {
+        return put(out, "_No messages._");
+    }
+    put(out, "| ID | Status | Updated | Source | Title |")?;
+    put(out, "| --- | --- | --- | --- | --- |")?;
+    for message in messages {
+        put(
+            out,
+            row(&[
+                code(&message.id),
+                md(&status(message)),
+                when(message.updated),
+                md(&message.source),
+                md(&message.title),
+            ]),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn show_markdown(out: &mut impl Write, message: &Message) -> io::Result<()> {
+    put(out, format_args!("# {}", md(&message.title)))?;
+    put(out, "")?;
+    put(out, format_args!("- **ID:** {}", code(&message.id)))?;
+    put(out, format_args!("- **Version:** {}", message.version))?;
+    put(out, format_args!("- **Status:** {}", md(&status(message))))?;
+    put(out, format_args!("- **Source:** {}", md(&message.source)))?;
+    if let Some(sender) = &message.sender {
+        put(out, format_args!("- **From:** {}", md(&address(sender))))?;
+    }
+    if !message.subscribers.is_empty() {
+        put(
+            out,
+            format_args!("- **To:** {}", md(&addresses(&message.subscribers))),
+        )?;
+    }
+    if !message.labels.is_empty() {
+        let labels: Vec<_> = message.labels.iter().map(|label| code(label)).collect();
+        put(out, format_args!("- **Labels:** {}", labels.join(", ")))?;
+    }
+    if let Some(review) = &message.review {
+        put(
+            out,
+            format_args!("- **Review:** {}", md(&review_line(review))),
+        )?;
+    }
+    put(
+        out,
+        format_args!("- **Created:** {}", when(message.created)),
+    )?;
+    put(
+        out,
+        format_args!("- **Updated:** {}", when(message.updated)),
+    )?;
+
+    if !message.body.trim().is_empty() {
+        put(out, "")?;
+        put(out, "## Body")?;
+        put(out, "")?;
+        put_lines(out, "", &message.body)?;
+    }
+
+    if !message.questions.is_empty() {
+        put(out, "")?;
+        put(out, "## Questions")?;
+    }
+    for question in &message.questions {
+        let multi = if question.multi { " _(several)_" } else { "" };
+        put(out, "")?;
+        put(
+            out,
+            format_args!("### {}: {}{multi}", md(&question.id), md(&question.prompt)),
+        )?;
+        if let Some(context) = &question.context {
+            put(out, "")?;
+            put_lines(out, "", context)?;
+        }
+        let answer = message
+            .answers
+            .iter()
+            .find(|answer| answer.question == question.id);
+        if !question.choices.is_empty() {
+            put(out, "")?;
+        }
+        for choice in &question.choices {
+            let mark = if question.recommended.as_ref() == Some(choice) {
+                " _(recommended)_"
+            } else {
+                ""
+            };
+            let check = match answer {
+                Some(answer) if answer.selected.contains(choice) => "[x] ",
+                Some(_) => "[ ] ",
+                None => "",
+            };
+            put(out, format_args!("- {check}{}{mark}", md(choice)))?;
+        }
+        if let Some(answer) = answer {
+            if let Some(other) = &answer.other {
+                put(out, "")?;
+                put(out, format_args!("**Other:** {}", md(other)))?;
+            }
+            if let Some(note) = &answer.note {
+                put(out, "")?;
+                put(out, format_args!("**Note:** {}", md(note)))?;
+            }
+        }
+    }
+
+    if let Some(payload) = &message.payload {
+        let fence = backticks(payload.get(), 3);
+        put(out, "")?;
+        put(out, "## Payload")?;
+        put(out, "")?;
+        put(out, format_args!("{fence}json"))?;
+        put_lines(out, "", payload.get())?;
+        put(out, fence)?;
+    }
+
+    if !message.history.is_empty() {
+        put(out, "")?;
+        put(out, "## History")?;
+        put(out, "")?;
+        put(out, "| Version | At | Event | Detail |")?;
+        put(out, "| --- | --- | --- | --- |")?;
+    }
+    for entry in &message.history {
+        put(
+            out,
+            row(&[
+                format!("v{}", entry.version),
+                when(entry.at),
+                entry.event.name().to_string(),
+                md(&history_detail(entry)),
+            ]),
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -381,6 +570,86 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert_inert(&text);
         assert!(text.contains(&format!("\none {ESCAPED}\ntwo\n")), "{text}");
+        assert!(!text.contains("\nInjected"), "{text}");
+    }
+
+    #[test]
+    fn markdown_list_is_a_table_that_untrusted_text_cannot_break() {
+        let mut message = hostile();
+        message.title = "a | b `c` *d*\nnext".to_string();
+        let mut out = Vec::new();
+        list_markdown(&mut out, &[message]).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[0], "| ID | Status | Updated | Source | Title |");
+        assert!(lines[2].starts_with("| `msg_x` | pending | "), "{text}");
+        assert!(
+            lines[2].ends_with(" | a \\| b \\`c\\` \\*d\\*\\u{a}next |"),
+            "{text}"
+        );
+
+        let mut out = Vec::new();
+        list_markdown(&mut out, &[]).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "_No messages._\n");
+    }
+
+    #[test]
+    fn markdown_show_is_a_document() {
+        let message: Message = serde_json::from_value(json!({
+            "id": "msg_x", "version": 2, "status": "done", "resolution": "answered",
+            "source": "cli", "sender": { "kind": "hc", "address": "t12", "name": "fix-login" },
+            "subscribers": [{ "kind": "user" }], "labels": ["ops"],
+            "title": "Deploy *failed*", "body": "It **broke**.\n",
+            "questions": [{ "id": "q1", "prompt": "Roll back?", "context": "See `log`.",
+                            "choices": ["Roll back", "Wait"], "recommended": "Roll back" }],
+            "answers": [{ "question": "q1", "selected": ["Wait"], "note": "after 5pm" }],
+            "payload": { "s": "``` x" },
+            "history": [
+                { "at": "2026-01-02T03:04:05Z", "version": 1, "event": "created" },
+                { "at": "2026-01-02T03:04:06Z", "version": 2, "event": "updated",
+                  "ops": [{ "set_status": "pending" }] }
+            ],
+            "created": "2026-01-02T03:04:05Z", "updated": "2026-01-02T03:04:06Z"
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        show_markdown(&mut out, &message).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for expected in [
+            "# Deploy \\*failed\\*\n\n- **ID:** `msg_x`\n- **Version:** 2\n",
+            "- **Status:** done (answered)\n",
+            "- **From:** hc:t12 (fix-login)\n",
+            "- **Labels:** `ops`\n",
+            "## Body\n\nIt **broke**.\n",
+            "### q1: Roll back?\n\nSee `log`.\n\n- [ ] Roll back _(recommended)_\n- [x] Wait\n",
+            "**Note:** after 5pm\n",
+            "## Payload\n\n````json\n{\"s\":\"``` x\"}\n````\n",
+            "| v1 | 2026-01-0",
+            " | updated | {\"set\\_status\":\"pending\"} |\n",
+        ] {
+            assert!(text.contains(expected), "{expected:?} not in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn markdown_escapes_control_characters() {
+        let message = hostile();
+        let md_escaped = ESCAPED.replace('[', "\\[");
+        let mut out = Vec::new();
+        list_markdown(&mut out, std::slice::from_ref(&message)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert!(text.contains(&md_escaped), "{text}");
+
+        let mut out = Vec::new();
+        show_markdown(&mut out, &message).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_inert(&text);
+        assert!(text.contains(&md_escaped), "{text}");
         assert!(!text.contains("\nInjected"), "{text}");
     }
 
