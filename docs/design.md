@@ -60,8 +60,8 @@ stream.
 | `GET /v1/messages?status=&subscriber=&source=&limit=` | List                                             |
 | `GET /v1/messages/{id}`          | One message with its history                                           |
 | `PATCH /v1/messages/{id}`        | Update (below). Requires `if_version`; a stale version gets 409.       |
-| `POST /v1/messages/{id}/answers` | Answer questions, optionally finishing the message                     |
-| `POST /v1/messages/{id}/replies` | Add a reply to the thread, delivered to the subscribers                |
+| `POST /v1/messages/{id}/answers` | Answer questions, optionally finishing the message, or dismiss it      |
+| `POST /v1/messages/{id}/replies` | Add a reply to the thread, delivered to the sender and the subscribers |
 | `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
 | `GET /v1/health`                 | Version and counts                                                     |
 
@@ -124,7 +124,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
 ```
 new ──forward rule──▶ triage ──bot: needs the user──▶ pending ──user answers──▶ done
  │                      └──bot: nothing to do──────────────────────────────────▶ done (dismissed)
- └──no rule matches──▶ pending
+ └──no rule matches──▶ pending ──user dismisses────────────────────────────────▶ done (dismissed)
 ```
 
 **Updates.** `PATCH` takes a list of operations, applied together or not at all, so a bot can do the whole hand-off in
@@ -148,19 +148,48 @@ Adding a subscriber doesn't deliver to it, so a bot can add itself to hear the a
 resolution `forwarded` is a forward, such as the TUI's `f`: the message, as that `PATCH` leaves it, is delivered to
 each subscriber it adds.
 
-**Replies carry the sender.** When the user answers and finishes a message, the server builds a reply and delivers it
-to every subscriber except the user:
+**Answers.** `POST /answers` is what the user decides about a message: `{"if_version": 3, "answers": [ … ], "done":
+true}`. Answers replace earlier answers to the same questions. `done` finishes the message as `done`, resolution
+`answered`; `"dismiss": true` finishes it as `dismissed` instead, for a message the user won't answer, and is what the
+TUI's `x` sends. `if_version` is optional. The history keeps it as an `answered` entry with the answers it gave,
+`done`, and `dismissed` when it dismissed. A `PATCH` can also close a message (a triage bot dismisses one that way), but
+it names nobody who closed it and sends no reply.
+
+**The sender hears the answer.** An agent that asks the user something shouldn't have to subscribe to its own message
+or keep a command running to learn the answer: the message's `sender` is part of its thread. When the user finishes a
+message, answered or dismissed, the server builds a reply and delivers it to the sender and to every subscriber
+except the user:
 
 ```json
 { "in_reply_to": "msg_01J…", "from": { "kind": "user" }, "original_sender": { "kind": "hc", "address": "t12" },
-  "answers": [ … ], "text": "…", "reply_to": "hc-inbox-cli reply msg_01J… --text …" }
+  "resolution": "answered", "answers": [ … ], "reply_to": "hc-inbox-cli reply msg_01J… --text …" }
 ```
 
-So a bot that added itself as a subscriber learns the answer and who first wrote, and can continue the conversation:
-it replies through the server (`POST /replies`), and the server delivers to the original sender. A reply from the user
-goes to every subscriber except the user; a reply from anyone else goes to the original sender and every subscriber,
-except the user and whoever wrote it, so no one is sent their own reply. `answers` holds all of the message's answers.
-Deliveries are retried with backoff and recorded in the message history (see [Deliveries](#deliveries)).
+`answers` holds all of the message's answers, so one reply carries the whole decision, sent once: answers that leave
+the message open send nothing. `resolution` says how the reply finished the message, `answered` or `dismissed`; a
+reply that leaves it open (`POST /replies`) has none and carries `text`. So the whole exchange of an agent with the
+user is: publish the questions `--to user`, from an address the server can deliver to (the CLI's default,
+`hc:$HC_TERMINAL_ID`); end the turn or keep working; receive the reply as an inbox line. `hc-inbox-cli watch` on the
+message still works, for a publisher without an address (a script, or `--on` another machine) and for one that must
+block; an agent that watches is also sent the reply.
+
+Every reply goes to the sender and every subscriber, except the user and whoever wrote it, so no one is sent their own
+reply and an address that is both is sent it once. A bot that added itself as a subscriber learns the answer and who
+first wrote, and can continue the conversation: it replies through the server (`POST /replies`), and that reaches the
+sender too.
+
+The sender is left out of one kind of reply, the one that tells it nothing: a reply without text or answers that
+finishes a message it isn't waiting on. A sender waits on a message that has questions or a review request. So a
+notice the user marks done or dismisses sends its sender nothing, since a line would only wake an agent to no
+purpose, while a question closed without an answer, a file review approved without notes and a dismissed review
+request each send a reply with only the `resolution`. One exception: a review request with a `terminal` (below) is marked done as soon as
+the review opens, and plannotator-tui sends the feedback to that terminal itself, so of its finishing replies only a
+dismissal goes to the sender. Subscribers asked to hear of the message, and are sent every reply.
+
+What the sender isn't told: a forward. The user forwarding a question to another agent (`f`) is a `PATCH`, and the
+agent it went to gets the message with its `sender` and answers with a reply, which reaches the sender. Deliveries
+are retried with backoff and recorded in the message history (see [Deliveries](#deliveries)); one to a terminal that
+no longer exists fails for good and stays in the history.
 
 ## Questions and plannotator-tui
 
@@ -183,8 +212,10 @@ program in that terminal, so without one there is nothing to review. `diff`'s `r
 may leave `terminal` out. The TUI passes it as
 `--terminal`, so plannotator-tui delivers the feedback straight to that agent, and the server only records that the
 review happened and marks the message done. Without a `terminal`, the result (approval and annotations) becomes the
-answer: approved → done, with the annotations sent first as a reply; changes requested → a reply to the subscribers with
-the annotations, and the message stays pending until they publish a new version.
+answer: approved → done, with the annotations sent first as a reply; changes requested → a reply with the annotations,
+and the message stays pending until its sender publishes a new version. Both replies are the user's, so they reach the
+sender and the subscribers: the agent that asked for the review is sent the annotations, then the reply that finishes
+the message.
 
 An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md`,
 `--review-diff [--base main | --commit SHA | --pr N | --staged | --unstaged]` or `--review-last`. The last two fill in
@@ -414,7 +445,7 @@ hc-inbox-cli publish --title T [--body - | --file F] [--url U] [--to bot:triage 
                       | --review-last]
 hc-inbox-cli list [--status pending] [--json | --markdown]   hc-inbox-cli show <id> [--json | --markdown]
 hc-inbox-cli update <id> --status pending --add-subscriber bot:me --add-question …
-hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done]
+hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done | --dismiss]
 hc-inbox-cli reply <id> --text …                    hc-inbox-cli watch [--status triage]  (NDJSON event stream)
 hc-inbox-cli triage [--subscriber bot:triage]        (interactive: next triage message, act on it)
 hc-inbox-cli --skill                                (prints the embedded SKILL.md: how an agent uses the inbox)
@@ -489,7 +520,8 @@ followed, else the first machine. A chat goes to its recipients' machine and is 
 ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
 the first open question, or on the first one when all are answered, of a message that is not done; `r` opens the message's review request in plannotator-tui; `f` forwards to another
-hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses; `p` shows the message's raw payload,
+hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses, as the user's answer (`POST /answers` with
+`dismiss`), so whoever waits on the message is told; `p` shows the message's raw payload,
 pretty-printed with every digit kept (compact instead when indenting would make it more than eight times longer, as
 deep nesting does), in place of its body, until pressed again or the selection moves to another message, however it
 moves; coming back shows the body. A payload that is a JSON string holding a JSON object or array, as when a publisher
@@ -581,8 +613,9 @@ kept.
 
 ## Deliveries
 
-The server delivers to every subscriber except the user. What is delivered is JSON: the message (without its history)
-when it is published to the subscriber or forwarded to it, or a reply (above).
+The server delivers a message to every subscriber except the user, and a reply to the message's sender and those
+subscribers (see [Message model](#message-model)). What is delivered is JSON: the message (without its
+history) when it is published to the subscriber or forwarded to it, or a reply.
 
 | Kind   | How                                                                                                     |
 | ------ | ------------------------------------------------------------------------------------------------------- |
@@ -593,8 +626,8 @@ when it is published to the subscriber or forwarded to it, or a reply (above).
 An inbox line typed into a terminal (`hc` and `bot`) is kept to 16 KiB, measured as typed, since a program argument
 is limited (128 KiB on Linux) and an agent can read the rest with `hc-inbox-cli show`. A longer one is marked
 `"truncated": true`: first it loses its `payload`, and `body` and `text` keep their first 2000 characters; if it is
-still too long (a long title, question or answer), only `id`, `version`, `status`, `in_reply_to` and `reply_to` are
-left. The message's id (`in_reply_to` for a reply) is always kept, even when the payload holds JSON only kept raw. An `http` delivery always carries the whole JSON.
+still too long (a long title, question or answer), only `id`, `version`, `status`, `resolution`, `in_reply_to` and
+`reply_to` are left. The message's id (`in_reply_to` for a reply) is always kept, even when the payload holds JSON only kept raw. An `http` delivery always carries the whole JSON.
 
 The programs are the config's `hc` (default `$HC_INBOX_HC`, else `hc` on `PATH`) and `hc_bot` (default `hc-bot`
 on `PATH`); a configured `hc` is passed on to hc-bot as `HC_INBOX_HC`. An `http` delivery carries

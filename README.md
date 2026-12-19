@@ -145,7 +145,9 @@ set_status = "triage"                           # the default
 
 The server delivers each message to its subscribers other than the user: `hc` addresses with `hc send`, `bot`
 addresses with `hc-bot send`, and `http` addresses with a POST signed by HMAC-SHA256. When the user finishes a message,
-a reply with their answers goes to the same subscribers, and a bot's reply goes back to the message's original sender.
+answered or dismissed, a reply with their answers goes to the message's sender and to the same subscribers, so an agent
+that asks a question gets the answer typed into its terminal; a bot's reply reaches the sender too. A notice without
+questions or a review request tells its sender nothing when it is marked done.
 Failed deliveries are retried with backoff, and every attempt is in the message's history. See
 [Forward rules](docs/design.md#forward-rules) and [Deliveries](docs/design.md#deliveries).
 
@@ -253,7 +255,7 @@ id=$(hc-inbox-cli publish --to user --status pending --title "Roll back?" \
 hc-inbox-cli list --status pending
 hc-inbox-cli show $id
 hc-inbox-cli update $id --add-label ci --status triage
-hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done
+hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done   # or: answer $id --dismiss
 hc-inbox-cli reply $id --text "Rolling back at 5pm."
 hc-inbox-cli watch --status pending        # one JSON event per line
 hc-inbox-cli triage                        # work through the triage messages yourself
@@ -276,8 +278,8 @@ code; `hc-inbox-cli --on d7l watch` shows each event as it happens. Paths, revie
 that machine's; stdin goes along for a `-` value and for `triage`. See
 [Other machines](docs/design.md#other-machines).
 
-`hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,
-triage and reply. Install it as a skill, or point an agent at the command.
+`hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, take the answers that
+come back, triage and reply. Install it as a skill, or point an agent at the command.
 
 ## Bots
 
@@ -365,7 +367,7 @@ follows the server's event stream, so changes made elsewhere appear at once.
 | `enter`                     | Answer the first open question: a choice and an optional note, or text   |
 | `r`                         | Open the review request in plannotator-tui (again: stop waiting for it)  |
 | `f`                         | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
-| `d` / `x`                   | Mark done / dismiss                                                      |
+| `d` / `x`                   | Mark done / dismiss; either tells an agent waiting on the message        |
 | `space` / `b`               | Scroll the message                                                       |
 | `?` / `q`                   | Keys / quit                                                              |
 
