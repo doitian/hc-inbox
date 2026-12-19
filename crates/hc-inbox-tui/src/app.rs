@@ -319,6 +319,8 @@ pub struct App {
     reviews: HashMap<String, Waiting>,
     next_token: u64,
     pub detail_scroll: u16,
+    /// The selected message, when it shows its raw payload in place of its body.
+    payload_shown: Option<String>,
     /// The recipients of the chat box when it was last closed, for when it opens again.
     chat_recipients: Vec<Address>,
     /// Chat messages the server hasn't confirmed yet, by token.
@@ -343,6 +345,7 @@ impl App {
             reviews: HashMap::new(),
             next_token: 0,
             detail_scroll: 0,
+            payload_shown: None,
             chat_recipients: Vec::new(),
             sending: HashMap::new(),
             held: None,
@@ -376,6 +379,19 @@ impl App {
 
     pub fn message(&self, id: &str) -> Option<&Message> {
         self.messages.iter().find(|message| message.id == id)
+    }
+
+    /// The payload view lasts while its message stays selected, however the selection moves.
+    fn drop_payload_view_unless_selected(&mut self) {
+        if self.payload_shown.is_some()
+            && self.selected().map(|message| &message.id) != self.payload_shown.as_ref()
+        {
+            self.payload_shown = None;
+        }
+    }
+
+    pub fn shows_payload(&self, id: &str) -> bool {
+        self.payload_shown.as_deref() == Some(id)
     }
 
     pub fn is_reviewing(&self, id: &str) -> bool {
@@ -438,6 +454,12 @@ impl App {
     }
 
     pub fn update(&mut self, update: Update) -> Option<Effect> {
+        let effect = self.apply(update);
+        self.drop_payload_view_unless_selected();
+        effect
+    }
+
+    fn apply(&mut self, update: Update) -> Option<Effect> {
         match update {
             Update::Connected(messages) => {
                 self.pin_selection();
@@ -599,6 +621,12 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        let effect = self.on_key(key);
+        self.drop_payload_view_unless_selected();
+        effect
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Effect::Quit);
         }
@@ -631,6 +659,11 @@ impl App {
             }
             KeyCode::PageUp | KeyCode::Char('b') => {
                 self.detail_scroll = self.detail_scroll.saturating_sub(10)
+            }
+            KeyCode::Char('p') => {
+                let id = self.selected()?.id.clone();
+                self.payload_shown = (self.payload_shown.as_ref() != Some(&id)).then_some(id);
+                self.detail_scroll = 0;
             }
             KeyCode::Esc => self.notice = None,
             KeyCode::Enter => return self.start_answer(),

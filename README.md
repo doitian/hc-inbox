@@ -107,6 +107,8 @@ transport = "websocket"           # websocket, sse, ndjson or raw
 token_file = "~/.config/hc-inbox/github-token"
 title = "/title"                  # JSON pointers into the item
 body = "/body"
+title_lines = "first"             # or "join": what a title of several lines keeps
+url_template = "{{ html_url }}"   # minijinja; title_template and body_template too
 
 [[feed]]
 name = "builds"

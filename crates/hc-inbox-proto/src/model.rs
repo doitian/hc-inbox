@@ -405,6 +405,9 @@ pub struct Message {
     pub title: String,
     #[serde(default)]
     pub body: String,
+    /// A link to what the message is about, such as the feed item's web page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// The raw feed event, untouched.
     #[serde(default)]
     pub payload: Option<Payload>,
