@@ -28,8 +28,9 @@ pub fn split(address: &Address, machines: &[String]) -> (Option<String>, Address
 }
 
 /// The machine `job` goes to and the job with its addresses as that machine names them.
-/// `machine_of` gives a message's machine and `home` is where a new message goes when no
-/// recipient names one. A recipient on another machine than the rest is refused.
+/// `machine_of` gives a message's machine. A change to a message goes to its machine, where an
+/// address without one is; a chat goes to its recipients' machine, where one without a machine
+/// is on `home`. A recipient on another machine than the rest is refused.
 pub fn route(
     mut job: Job,
     machines: &[String],
@@ -38,9 +39,10 @@ pub fn route(
 ) -> Result<(String, Job), String> {
     let fixed = (!job.id.is_empty()).then(|| machine_of(&job.id));
     let mut named = BTreeSet::new();
+    let unqualified = if fixed.is_some() { None } else { Some(home) };
     let mut strip = |address: &mut Address| {
         let (machine, bare) = split(address, machines);
-        if let Some(machine) = machine {
+        if let Some(machine) = machine.or_else(|| unqualified.map(str::to_string)) {
             named.insert(machine);
         }
         *address = bare;
@@ -139,6 +141,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("d7l and vps"), "{err}");
+        let err = route(send(&["hc:t3", "hc:d7l/t4"]), &machines(), "local", home).unwrap_err();
+        assert!(err.contains("d7l and local"), "{err}");
     }
 
     #[test]

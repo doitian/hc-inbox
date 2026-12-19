@@ -107,8 +107,8 @@ impl Agent {
 
 #[derive(Debug)]
 pub enum Update {
-    /// `update` (connected, an event or disconnected) from the server of `machine`; the others
-    /// are from the first machine.
+    /// `update` from the server of `machine`; the others, when not wrapped, are from the first
+    /// machine.
     On {
         machine: String,
         update: Box<Update>,

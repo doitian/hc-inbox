@@ -86,6 +86,21 @@ enum Command {
     Api(ApiCommand),
 }
 
+impl Command {
+    /// Whether it reads stdin: a `-` that stands for it, triage's actions or an API body.
+    fn reads_stdin(&self) -> bool {
+        let dash = |value: Option<&String>| value.is_some_and(|value| value == "-");
+        match self {
+            Command::Publish(args) => dash(args.body.body.as_ref()) || dash(args.payload.as_ref()),
+            Command::Update(args) => dash(args.body.body.as_ref()),
+            Command::Reply(args) => dash(Some(&args.text)),
+            Command::Triage(_) => true,
+            Command::Api(ApiCommand::Call { input, .. }) => *input,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum ApiCommand {
     /// Make one request and print its status and body as JSON, whatever the status
@@ -324,13 +339,12 @@ fn main() -> ExitCode {
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     if let Some(on) = &cli.on {
         let triage = matches!(cli.command, Some(Command::Triage(_)));
-        let forwarded = forward::target(on).and_then(|machine| {
-            let Some(machine) = machine else {
+        let forwarded = forward::without_on(std::env::args_os().skip(1)).and_then(|args| {
+            let Some(machine) = forward::target(on)? else {
                 return Ok(None);
             };
             forward::check_triage(triage)?;
-            let args = forward::without_on(std::env::args_os().skip(1));
-            let stdin = forward::reads_stdin(&args, triage);
+            let stdin = cli.command.as_ref().is_some_and(Command::reads_stdin);
             forward::run(&machine, &args, stdin).map(Some)
         });
         match forwarded {

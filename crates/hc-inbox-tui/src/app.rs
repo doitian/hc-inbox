@@ -538,7 +538,24 @@ impl App {
                     self.upsert(event.message);
                 }
                 Update::Disconnected(reason) => self.link(&machine, Connection::Lost(reason)),
-                other => return self.apply(other),
+                other => {
+                    let brought = match &other {
+                        Update::Saved { message, .. } => Some(&message.id),
+                        Update::Rejected {
+                            current: Some(message),
+                            ..
+                        } => Some(&message.id),
+                        Update::Sent {
+                            result: Ok(message),
+                            ..
+                        } => Some(&message.id),
+                        _ => None,
+                    };
+                    if let Some(id) = brought.cloned() {
+                        self.set_origin(&id, &machine);
+                    }
+                    return self.apply(other);
+                }
             },
             update @ (Update::Connected(_) | Update::Event(_) | Update::Disconnected(_)) => {
                 return self.apply(Update::On {

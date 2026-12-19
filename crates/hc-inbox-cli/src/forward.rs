@@ -28,24 +28,33 @@ pub fn target(on: &str) -> Result<Option<String>> {
     }
 }
 
-/// `args` (without the program) with each `--on VALUE` and `--on=VALUE` taken out. clap has
-/// parsed them already, so every `--on` among them is the flag.
-pub fn without_on(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+/// `args` (without the program) with the one `--on VALUE` or `--on=VALUE` taken out; what
+/// follows `--` is left alone, as it is no option. clap has parsed them already and takes no
+/// value that starts with `--`, so every `--on` before `--` is the flag, and a second one,
+/// even after the subcommand, is refused rather than left to override the first.
+pub fn without_on(args: impl IntoIterator<Item = OsString>) -> Result<Vec<OsString>> {
     let mut kept = Vec::new();
+    let mut found = 0;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        if arg == "--" {
+            kept.push(arg);
+            kept.extend(args);
+            break;
+        }
         if arg == "--on" {
+            found += 1;
             args.next();
-        } else if !arg.to_str().is_some_and(|arg| arg.starts_with("--on=")) {
+        } else if arg.to_str().is_some_and(|arg| arg.starts_with("--on=")) {
+            found += 1;
+        } else {
             kept.push(arg);
         }
     }
-    kept
-}
-
-/// Whether the command reads stdin: a `-` value, or `triage`'s actions.
-pub fn reads_stdin(args: &[OsString], triage: bool) -> bool {
-    triage || args.iter().any(|arg| arg == "-")
+    if found > 1 {
+        bail!("--on takes one machine, and it is given {found} times");
+    }
+    Ok(kept)
 }
 
 /// Runs `args` on `machine` and passes on what it wrote, feeding it stdin when `stdin` is set
@@ -104,11 +113,22 @@ mod tests {
     }
 
     #[test]
-    fn without_on_drops_each_on_and_its_value() {
+    fn without_on_drops_the_one_on_and_its_value() {
         assert_eq!(
-            without_on(args(&["--on", "d7l", "list", "--on=d7l", "--json"])),
+            without_on(args(&["--on", "d7l", "list", "--json"])).unwrap(),
             args(&["list", "--json"])
         );
+        assert_eq!(
+            without_on(args(&["show", "--on=d7l", "--", "--on=literal", "--on"])).unwrap(),
+            args(&["show", "--", "--on=literal", "--on"])
+        );
+        for twice in [
+            &["--on", "d7l", "list", "--on", "other"][..],
+            &["--on=d7l", "list", "--on=d7l"][..],
+        ] {
+            let err = without_on(args(twice)).unwrap_err();
+            assert!(err.to_string().contains("given 2 times"), "{err}");
+        }
     }
 
     #[test]
@@ -117,12 +137,5 @@ mod tests {
             assert!(target(on).is_err(), "{on}");
         }
         assert_eq!(target("local").unwrap(), None);
-    }
-
-    #[test]
-    fn stdin_goes_along_for_a_dash_or_triage() {
-        assert!(reads_stdin(&args(&["reply", "x", "--text", "-"]), false));
-        assert!(reads_stdin(&args(&["triage"]), true));
-        assert!(!reads_stdin(&args(&["list"]), false));
     }
 }

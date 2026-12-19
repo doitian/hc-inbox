@@ -45,8 +45,22 @@ pub fn run(options: Options) -> Result<()> {
             std::thread::spawn(move || worker::follow(machine, endpoint, updates));
         }
         let endpoint = endpoint.clone();
+        let (answers, answered) = mpsc::channel();
+        std::thread::spawn(move || worker::serve_jobs(endpoint, queued, answers));
+        let machine = machine.clone();
         let updates = updates.clone();
-        std::thread::spawn(move || worker::serve_jobs(endpoint, queued, updates));
+        // A job's answer names its machine, so a message it brings in is placed there.
+        std::thread::spawn(move || {
+            for update in answered {
+                let update = Update::On {
+                    machine: machine.clone(),
+                    update: Box::new(update),
+                };
+                if updates.send(update).is_err() {
+                    return;
+                }
+            }
+        });
     }
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &options, &received, &updates, &jobs);

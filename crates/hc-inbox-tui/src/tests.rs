@@ -1326,3 +1326,28 @@ fn another_machines_review_is_not_opened_here() {
     let notice = app.notice.clone().unwrap();
     assert!(notice.error && notice.text.contains("on d7l"), "{notice:?}");
 }
+
+#[test]
+fn a_chat_sent_on_another_machine_is_placed_there_before_its_event() {
+    let mut app = two_machines();
+    press(&mut app, "c");
+    app.update(Update::Agents(Ok(serde_json::from_value(json!([
+        { "address": "d7l/t4", "name": "there-agent", "status": "idle" }
+    ]))
+    .unwrap())));
+    press(&mut app, "@there\t");
+    let token = sent(press(&mut app, "hello\n")).token;
+    let published = message(
+        "chat",
+        "2026-01-02T03:09:00Z",
+        json!({ "status": "done", "source": "tui" }),
+    );
+    app.update(on(
+        "d7l",
+        Update::Sent {
+            token,
+            result: Ok(Box::new(published)),
+        },
+    ));
+    assert_eq!(app.machine_of("chat"), "d7l");
+}

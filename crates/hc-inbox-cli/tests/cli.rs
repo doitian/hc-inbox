@@ -649,13 +649,14 @@ exec)
   machine=$2
   shift 2
   [ "$1" = --timeout ] && shift 2
-  if [ "$1" = -i ]; then shift; else exec < /dev/null; fi
+  input=
+  if [ "$1" = -i ]; then shift; input='-i '; else exec < /dev/null; fi
   [ "$1" = -- ] && shift
   if [ "$machine" != d7l ]; then
     echo '{{"error":{{"hint":"","kind":"unreachable","message":"cannot reach '"$machine"'"}}}}' >&2
     exit 4
   fi
-  echo "$@" >> '{log}'
+  echo "$input$@" >> '{log}'
   PATH='{cli_dir}':/usr/bin:/bin HC_INBOX_SOCKET='{remote}' HC_TERMINAL_ID= exec "$@"
   ;;
 *) exit 9 ;;
@@ -795,6 +796,52 @@ async fn on_another_machine_the_command_runs_there() {
     let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("404"), "its own error comes back: {stderr}");
 
+    for (args, input) in [
+        (&["publish", "--title", "b", "--body=-"][..], "a body"),
+        (
+            &["publish", "--title", "p", "--payload=-"][..],
+            r#"{"n":1}"#,
+        ),
+        (&["reply", &id, "--from", "user", "--text=-"][..], "a reply"),
+    ] {
+        let output = machines
+            .run(&[&["--on", "d7l"][..], args].concat(), Some(input))
+            .await;
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let last = machines.calls().lines().last().unwrap().to_string();
+        assert!(last.starts_with("-i hc-inbox-cli"), "{args:?}: {last}");
+    }
+    let replied = machines.remote.client().get(&id).await.unwrap();
+    assert!(
+        serde_json::to_string(&replied.history)
+            .unwrap()
+            .contains("a reply"),
+        "{replied:?}"
+    );
+    machines
+        .ok(&[
+            "--on",
+            "d7l",
+            "publish",
+            "--title",
+            "-",
+            "--body",
+            "dash title",
+        ])
+        .await;
+    let last = machines.calls().lines().last().unwrap().to_string();
+    assert!(last.starts_with("hc-inbox-cli publish --title -"), "{last}");
+
+    machines
+        .fails(&["--on", "d7l", "show", "--", "--on=literal"])
+        .await;
+    let last = machines.calls().lines().last().unwrap().to_string();
+    assert_eq!(last, "hc-inbox-cli show -- --on=literal");
+
     let triage = machines.run(&["--on", "d7l", "triage"], Some("x\n")).await;
     assert!(
         triage.status.success(),
@@ -806,6 +853,10 @@ async fn on_another_machine_the_command_runs_there() {
 #[tokio::test(flavor = "multi_thread")]
 async fn on_takes_one_reachable_machine() {
     let machines = TwoMachines::start().await;
+    let twice = machines
+        .fails(&["--on", "d7l", "list", "--on", "other"])
+        .await;
+    assert!(twice.contains("given 2 times"), "{twice}");
     for (on, error) in [
         ("local,d7l", "--on takes one machine"),
         ("!local", "--on takes one machine"),
