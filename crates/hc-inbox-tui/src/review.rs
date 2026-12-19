@@ -17,6 +17,8 @@ use hc_inbox_proto::{Message, ReviewRequest};
 use serde::Deserialize;
 use tempfile::TempDir;
 
+use crate::pretty;
+
 const RESULT_POLL: Duration = Duration::from_millis(250);
 
 /// How to start one review.
@@ -91,7 +93,7 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
 }
 
 /// A review ready to start: the launch, and the folder holding its result file and, for a
-/// message without a request, the body it reviews. The folder goes when the review is dropped.
+/// message without a request, the body and payload it reviews. The folder goes when the review is dropped.
 #[derive(Debug)]
 pub struct Review {
     pub id: String,
@@ -101,7 +103,7 @@ pub struct Review {
     _dir: TempDir,
 }
 
-/// The message's review request, or a file review of its body when it has none.
+/// The message's review request, or a file review of its body and payload when it has none.
 pub fn prepare(message: &Message, token: u64) -> io::Result<Review> {
     let dir = tempfile::Builder::new()
         .prefix("hc-inbox-review")
@@ -137,12 +139,44 @@ fn file_stem(id: &str) -> String {
         .collect()
 }
 
+/// The title on one line, the payload, and last the body, fenced as JSON when it is a JSON
+/// object or array. A prose body may leave Markdown open at its end, such as a code fence
+/// closed by the end of the file, so nothing generated follows it.
 fn body_document(message: &Message) -> String {
-    format!(
-        "# {}\n\n{}\n",
-        message.title.trim(),
-        message.body.trim_end()
-    )
+    let title: Vec<&str> = message
+        .title
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut document = format!("# {}\n", title.join(" "));
+    let body = message.body.trim_end();
+    let has_body = !body.trim().is_empty();
+    if let Some(payload) = &message.payload {
+        document.push_str("\n## Payload\n\n");
+        document.push_str(&fenced_json(&pretty::payload(payload.get())));
+        if has_body {
+            document.push_str("\n## Body\n");
+        }
+    }
+    if has_body {
+        document.push('\n');
+        match pretty::json_text(body) {
+            Some(json) => document.push_str(&fenced_json(&json)),
+            None => {
+                document.push_str(body);
+                document.push('\n');
+            }
+        }
+    }
+    document
+}
+
+/// A fence longer than any run of backticks in the JSON's strings, so none of them closes it.
+fn fenced_json(json: &str) -> String {
+    let longest = json.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}json\n{json}\n{fence}\n")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -390,6 +424,47 @@ mod tests {
         assert!(!result.exists() && result.parent().unwrap().is_dir());
         drop(review);
         assert!(!path.exists(), "the folder goes with the review");
+    }
+
+    #[test]
+    fn the_review_document_adds_the_payload_before_an_indented_json_body() {
+        let message: Message = serde_json::from_str(
+            r#"{"id":"msg_1","version":1,"status":"pending","source":"api","title":"Run",
+                "body":"{\"ok\":false}",
+                "payload":"{\"n\":18446744073709551617,\"s\":\"```\"}",
+                "created":"2026-01-02T03:04:05Z","updated":"2026-01-02T03:04:05Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            body_document(&message),
+            "# Run\n\n## Payload\n\n\
+             ````json\n{\n  \"n\": 18446744073709551617,\n  \"s\": \"```\"\n}\n````\n\n\
+             ## Body\n\n```json\n{\n  \"ok\": false\n}\n```\n"
+        );
+
+        let mut open_fence = message.clone();
+        open_fence.title = "Build\n```".into();
+        open_fence.body = "```text\npartial log".into();
+        assert_eq!(
+            body_document(&open_fence),
+            "# Build ```\n\n## Payload\n\n\
+             ````json\n{\n  \"n\": 18446744073709551617,\n  \"s\": \"```\"\n}\n````\n\n\
+             ## Body\n\n```text\npartial log\n",
+            "a fence the body leaves open, or a title of several lines, can't take in the payload"
+        );
+
+        let mut prose = message.clone();
+        prose.body = "Step one".into();
+        prose.payload = None;
+        assert_eq!(body_document(&prose), "# Run\n\nStep one\n");
+
+        let mut payload_only = message;
+        payload_only.body = String::new();
+        payload_only.payload = Some(hc_inbox_proto::Payload::from_json("[1]").unwrap());
+        assert_eq!(
+            body_document(&payload_only),
+            "# Run\n\n## Payload\n\n```json\n[\n  1\n]\n```\n"
+        );
     }
 
     #[test]

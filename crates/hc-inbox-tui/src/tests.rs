@@ -77,7 +77,11 @@ fn answer_request(effect: Option<Effect>) -> AnswerRequest {
 }
 
 fn screen(app: &App) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    screen_sized(app, 100, 30)
+}
+
+fn screen_sized(app: &App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| crate::ui::render(frame, app))
         .unwrap();
@@ -768,6 +772,69 @@ fn p_shows_the_raw_payload_in_place_of_the_body_until_the_selection_moves() {
         screen(&app).contains("││the body"),
         "nor does the first when it shows again"
     );
+}
+
+#[test]
+fn a_json_body_and_a_string_payload_holding_json_show_indented() {
+    let mut app = app_with(vec![message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "body": "{\"ok\":false}",
+            "payload": "{\"n\":1,\"s\":\"x\"}",
+        }),
+    )]);
+    let shown = screen(&app);
+    assert!(shown.contains("││  \"ok\": false"), "{shown}");
+
+    press(&mut app, "p");
+    let shown = screen(&app);
+    assert!(shown.contains("  \"n\": 1,"), "{shown}");
+    assert!(!shown.contains("\\\""), "{shown}");
+}
+
+/// The first row of the body in a detail pane ten columns wide.
+fn first_body_row(extra: serde_json::Value, keys: &str) -> String {
+    let mut app = app_with(vec![message("m1", "2026-01-02T03:04:00Z", extra)]);
+    press(&mut app, keys);
+    let shown = screen_sized(&app, 20, 40);
+    let row = shown
+        .lines()
+        .map(|row| row.chars().skip(8).collect::<String>())
+        .find(|row| row.starts_with("│[") || row.starts_with("│\"["))
+        .unwrap_or_else(|| panic!("{shown}"));
+    row.trim_matches('│').trim_end().to_string()
+}
+
+#[test]
+fn json_that_would_wrap_past_the_scroll_range_shows_as_written() {
+    let strings = |count: usize| {
+        let item = format!("\"{}\"", "x".repeat(57));
+        format!("[{}]", vec![item; count].join(","))
+    };
+    assert_eq!(first_body_row(json!({ "body": strings(100) }), ""), "[");
+
+    // 9,502 indented lines of 62 characters wrap to 66,502 rows at ten columns, past the
+    // u16 scroll offset, where the array as written wraps to 57,001.
+    let long = strings(9_500);
+    assert_eq!(first_body_row(json!({ "body": long }), ""), "[\"xxxxxxxx");
+    assert_eq!(
+        first_body_row(json!({ "payload": long }), "p"),
+        "\"[\\\"xxxxxx"
+    );
+
+    let zeros = format!("[{}]", vec!["0"; 70_000].join(", "));
+    assert_eq!(first_body_row(json!({ "body": zeros }), ""), "[0, 0, 0,");
+}
+
+#[test]
+fn r_reviews_a_message_with_only_a_payload() {
+    let mut app = app_with(vec![message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({ "payload": { "n": 1 } }),
+    )]);
+    assert!(matches!(press(&mut app, "r"), Some(Effect::Review { .. })));
 }
 
 #[test]

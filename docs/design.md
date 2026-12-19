@@ -189,7 +189,10 @@ the annotations, and the message stays pending until they publish a new version.
 An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md`,
 `--review-diff [--base main | --commit SHA | --pr N | --staged | --unstaged]` or `--review-last`. The last two fill in
 `terminal` from `$HC_TERMINAL_ID` and fail without it; `--review-diff` also records the folder as `repo`. A bare `--review-diff` asks for the
-`uncommitted` scope, what plannotator-tui reviews when given none. A long body with no request opens as a `file` review of the body.
+`uncommitted` scope, what plannotator-tui reviews when given none. A message with no request opens as a `file` review of its body and payload: a markdown file of the title on one line, a
+`Payload` section and then the body (under `Body` when a payload comes first), with the payload and a body that is a
+JSON object or array each pretty-printed in a `json` code block. The body comes last, so Markdown it leaves open, such
+as a code fence the end of the file closes, can't take in the payload.
 
 What the launchers return (checked on plannotator-tui 0.24): `hc open`, `hc review` and `hc last` start the review in
 a terminal of its own (`hc run --bg --rm`), show it, and exit 0 with nothing on stdout as soon as it is on screen,
@@ -405,7 +408,10 @@ question (choices, then an optional note, or free text); `r` opens the message's
 hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses; `p` shows the message's raw payload,
 pretty-printed with every digit kept (compact instead when indenting would make it more than eight times longer, as
 deep nesting does), in place of its body, until pressed again or the selection moves to another message, however it
-moves; coming back shows the body. The detail shows the message's URL under its sender. A title of several lines (split
+moves; coming back shows the body. A payload that is a JSON string holding a JSON object or array, as when a publisher
+quoted the JSON, shows that JSON pretty-printed instead, and so does a body that is a JSON object or array. When the
+indented form, wrapped to the pane's current width, would run past the 65,535 rows the pane can scroll, the body shows
+as written and the payload compact instead. The detail shows the message's URL under its sender. A title of several lines (split
 at LF, CRLF or a lone CR) shows its first line, marked `…`, in the list, and every line in the detail. It follows `/v1/events`, so changes from bots
 appear without a refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message
 becomes pending.

@@ -1,6 +1,7 @@
 //! hc-inbox-tui: works through pending messages, following the server's event stream.
 
 pub mod app;
+pub mod pretty;
 pub mod review;
 pub mod ui;
 pub mod worker;
