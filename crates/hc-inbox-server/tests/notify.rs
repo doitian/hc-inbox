@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use hc_inbox_proto::{Client, Endpoint, Op, PatchRequest, PublishRequest, Status};
-use hc_inbox_server::{Config, Server};
+use hc_inbox_server::{Config, Server, notify};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -299,4 +299,38 @@ async fn a_server_with_an_incomplete_method_does_not_start() {
         format!("{err:#}").contains("pushover needs token_file"),
         "{err:#}"
     );
+}
+
+#[tokio::test]
+async fn a_slow_notifier_neither_holds_up_publishes_nor_runs_without_limit() {
+    let inbox = Inbox::start(
+        r#"
+        [[notify]]
+        name = "slow"
+        command = ["/bin/sh", "-c", "echo started >> DIR/slow.log; exec sleep 10"]
+        "#,
+    )
+    .await;
+    let client = inbox.client();
+    let started = Instant::now();
+    let count = notify::QUEUE + notify::MAX_SENDS + 50;
+    for n in 0..count {
+        client.publish(&publish(&format!("m{n}"))).await.unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{count} publishes took {:?}",
+        started.elapsed()
+    );
+    let running = || {
+        std::fs::read_to_string(inbox.dir.path().join("slow.log"))
+            .map(|log| log.lines().count())
+            .unwrap_or(0)
+    };
+    until("the first notifications", || running() >= notify::MAX_SENDS).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(running(), notify::MAX_SENDS);
+    let stopping = Instant::now();
+    inbox.stop().await;
+    assert!(stopping.elapsed() < Duration::from_secs(5));
 }

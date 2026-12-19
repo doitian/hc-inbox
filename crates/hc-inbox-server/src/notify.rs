@@ -345,37 +345,59 @@ pub(crate) fn becomes_pending(old: Option<&Message>, new: &Message) -> bool {
         && old.is_none_or(|old| old.status != hc_inbox_proto::Status::Pending)
 }
 
-/// Sends the notifications for each message `waiting` yields until it closes or `stopped` turns true; then the ones
-/// still in progress are dropped.
+/// Messages waiting to be notified of; a message that becomes pending while the queue is full is not notified of.
+pub const QUEUE: usize = 64;
+/// Notifications in progress at once.
+pub const MAX_SENDS: usize = 8;
+
+/// The queue the store hands messages that become pending to, and [`run`] reads.
+pub(crate) fn queue() -> (mpsc::Sender<Message>, mpsc::Receiver<Message>) {
+    mpsc::channel(QUEUE)
+}
+
+/// Sends the notifications for each message `waiting` yields, at most [`MAX_SENDS`] at once, until it closes or
+/// `stopped` turns true; then the ones still in progress are dropped.
 pub(crate) async fn run(
     notifiers: Vec<Arc<Notifier>>,
-    mut waiting: mpsc::UnboundedReceiver<Message>,
+    mut waiting: mpsc::Receiver<Message>,
     mut stopped: watch::Receiver<bool>,
 ) {
     let mut sends = JoinSet::new();
-    loop {
+    'messages: loop {
         tokio::select! {
-            message = waiting.recv() => {
+            message = waiting.recv(), if sends.len() < MAX_SENDS => {
                 let Some(message) = message else { break };
                 let message = Arc::new(message);
                 for notifier in notifiers.iter().filter(|notifier| notifier.when.matches(&message)) {
-                    let notifier = notifier.clone();
-                    let message = message.clone();
-                    sends.spawn(async move {
-                        let result = tokio::time::timeout(TIMEOUT, notifier.send(&message)).await;
-                        match result {
-                            Ok(Ok(())) => tracing::info!(message = message.id, notify = notifier.name, "notified"),
-                            Ok(Err(err)) => tracing::warn!(message = message.id, notify = notifier.name, "notification failed: {err:#}"),
-                            Err(_) => tracing::warn!(message = message.id, notify = notifier.name, "notification failed: no answer in {TIMEOUT:?}"),
+                    while sends.len() >= MAX_SENDS {
+                        tokio::select! {
+                            _ = sends.join_next() => {}
+                            _ = async { let _ = stopped.wait_for(|stop| *stop).await; } => break 'messages,
                         }
-                    });
+                    }
+                    sends.spawn(send(notifier.clone(), message.clone()));
                 }
             }
             Some(_) = sends.join_next(), if !sends.is_empty() => {}
-            _ = stopped.wait_for(|stop| *stop) => break,
+            _ = async { let _ = stopped.wait_for(|stop| *stop).await; } => break,
         }
     }
     sends.shutdown().await;
+}
+
+async fn send(notifier: Arc<Notifier>, message: Arc<Message>) {
+    let (id, name) = (&message.id, &notifier.name);
+    match tokio::time::timeout(TIMEOUT, notifier.send(&message)).await {
+        Ok(Ok(())) => tracing::info!(message = id, notify = name, "notified"),
+        Ok(Err(err)) => {
+            tracing::warn!(message = id, notify = name, "notification failed: {err:#}")
+        }
+        Err(_) => tracing::warn!(
+            message = id,
+            notify = name,
+            "notification failed: no answer in {TIMEOUT:?}"
+        ),
+    }
 }
 
 #[cfg(test)]

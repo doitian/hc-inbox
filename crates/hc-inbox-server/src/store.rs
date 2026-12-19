@@ -127,7 +127,7 @@ pub struct Store {
     last_seq: watch::Sender<u64>,
     now: fn() -> Timestamp,
     rules: Vec<Rule>,
-    waiting: Option<mpsc::UnboundedSender<Message>>,
+    waiting: Option<mpsc::Sender<Message>>,
 }
 
 impl Store {
@@ -168,16 +168,20 @@ impl Store {
     }
 
     /// Where each message that starts waiting for the user (becomes `pending`) is sent, without its history, once
-    /// the change is committed.
-    pub fn set_waiting(&mut self, waiting: mpsc::UnboundedSender<Message>) {
+    /// the change is committed. A full queue never holds up a change: the message is left out, with a warning.
+    pub fn set_waiting(&mut self, waiting: mpsc::Sender<Message>) {
         self.waiting = Some(waiting);
     }
 
     fn tell_if_waiting(&self, old: Option<&Message>, message: &Message) {
         if let Some(waiting) = &self.waiting
             && crate::notify::becomes_pending(old, message)
+            && let Err(mpsc::error::TrySendError::Full(_)) = waiting.try_send(message.summary())
         {
-            let _ = waiting.send(message.summary());
+            tracing::warn!(
+                message = message.id,
+                "too many notifications are waiting: not notifying of this message"
+            );
         }
     }
 

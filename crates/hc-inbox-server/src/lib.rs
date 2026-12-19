@@ -50,7 +50,7 @@ pub struct Server {
     feed_timing: FeedTiming,
     deliverer: deliver::Deliverer,
     notifiers: Vec<Arc<notify::Notifier>>,
-    waiting: Option<tokio::sync::mpsc::UnboundedReceiver<hc_inbox_proto::Message>>,
+    waiting: Option<tokio::sync::mpsc::Receiver<hc_inbox_proto::Message>>,
 }
 
 impl Server {
@@ -76,7 +76,7 @@ impl Server {
         let mut store = tokio::task::spawn_blocking(move || Store::open(&db_path)).await??;
         store.set_rules(rules);
         let waiting = (!notifiers.is_empty()).then(|| {
-            let (tell, waiting) = tokio::sync::mpsc::unbounded_channel();
+            let (tell, waiting) = notify::queue();
             store.set_waiting(tell);
             waiting
         });
