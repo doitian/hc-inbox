@@ -4,7 +4,8 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -117,7 +118,9 @@ impl HerdrApp {
                 )));
             }
         };
-        // herdr-app prints a line or two, which fits in the pipes, so it can finish before they are read.
+        // On threads, so a process that herdr-app leaves holding a pipe can't keep naming past the deadline.
+        let stdout = read_on_thread(child.stdout.take());
+        let stderr = read_on_thread(child.stderr.take());
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -138,27 +141,28 @@ impl HerdrApp {
                 }
             }
         };
-        Ok((
-            status.success(),
-            read_all(&mut child, true),
-            read_all(&mut child, false),
-        ))
+        if status.success() {
+            return Ok((true, String::new(), String::new()));
+        }
+        let collect = |output: Receiver<Vec<u8>>| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            String::from_utf8_lossy(&output.recv_timeout(left).unwrap_or_default()).into_owned()
+        };
+        Ok((false, collect(stdout), collect(stderr)))
     }
 }
 
-fn read_all(child: &mut Child, stdout: bool) -> String {
-    let mut bytes = Vec::new();
-    let _ = match stdout {
-        true => child
-            .stdout
-            .take()
-            .map(|mut pipe| pipe.read_to_end(&mut bytes)),
-        false => child
-            .stderr
-            .take()
-            .map(|mut pipe| pipe.read_to_end(&mut bytes)),
-    };
-    String::from_utf8_lossy(&bytes).into_owned()
+/// Everything `pipe` gives until it ends, sent once it does.
+fn read_on_thread(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
+    let (send, receive) = mpsc::channel();
+    if let Some(mut pipe) = pipe {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = send.send(bytes);
+        });
+    }
+    receive
 }
 
 fn beside_hc(hc: OsString) -> Option<OsString> {

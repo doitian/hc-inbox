@@ -49,7 +49,7 @@ esac
 "#;
 
 /// Records its arguments like the fake `hc`. It answers that the space is not there yet as many times as
-/// `herdr-notyet` has lines, never with `herdr.hang`, and `herdr.err` or `herdr.stderr` as a failure.
+/// `herdr-notyet` has lines, never with `herdr.hang`, leaves a process holding its output with `herdr.linger`, and `herdr.err` or `herdr.stderr` as a failure.
 const FAKE_HERDR_APP: &str = r#"#!/bin/sh
 dir=$FAKE_HC
 n=$(ls "$dir/herdr" | wc -l | tr -d ' ')
@@ -58,6 +58,11 @@ if [ -f "$dir/herdr-notyet" ] && [ "$n" -lt "$(wc -l < "$dir/herdr-notyet")" ]; 
   echo '{"error":"no space \"hc-bots\""}'; exit 1
 fi
 if [ -f "$dir/herdr.hang" ]; then exec sleep 30; fi
+if [ -f "$dir/herdr.linger" ]; then
+  sleep 12 &
+  echo $! > "$dir/linger.pid"
+  echo '{"error":"names can'"'"'t be that long"}'; exit 1
+fi
 if [ -f "$dir/herdr.err" ]; then cat "$dir/herdr.err"; exit 1; fi
 if [ -f "$dir/herdr.stderr" ]; then cat "$dir/herdr.stderr" >&2; exit 2; fi
 echo '{"ok":true}'
@@ -1054,4 +1059,21 @@ fn a_herdr_app_that_never_answers_is_ended_and_the_message_still_delivered() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("gave no answer"), "{stderr}");
     assert_eq!(env.herdr_calls().len(), 1);
+}
+
+#[test]
+fn a_process_herdr_app_leaves_holding_its_output_does_not_hold_up_delivery() {
+    let env = Env::new();
+    env.new_bot("triage", "Triage.\n");
+    env.fixture("herdr.linger", "");
+    let started = Instant::now();
+    let output = env.run(&["send", "triage", "hi"]);
+    let elapsed = started.elapsed();
+    if let Ok(pid) = fs::read_to_string(env.path("fake/linger.pid")) {
+        let _ = Command::new("kill").arg(pid.trim()).status();
+    }
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("warning: cannot name hc-bots"), "{stderr}");
 }
