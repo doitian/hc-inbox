@@ -34,15 +34,11 @@ pub struct MatchConfig {
     pub title: Option<String>,
 }
 
-/// A rule ready to match: its address parsed and its regex compiled.
+/// A rule ready to match: its address parsed and its conditions compiled.
 #[derive(Debug, Clone)]
 pub struct Rule {
     name: String,
-    source: Option<String>,
-    status: Option<Status>,
-    label: Option<String>,
-    sender: Option<AddressKind>,
-    title: Option<Regex>,
+    when: Matcher,
     to: Address,
     set_status: Status,
 }
@@ -60,22 +56,43 @@ impl Rule {
         if set_status == Status::New {
             bail!("set_status can't be new: the rule decides where a new message goes");
         }
+        Ok(Self {
+            name: config.name.clone(),
+            when: Matcher::new(&config.when)?,
+            to,
+            set_status,
+        })
+    }
+
+    pub fn matches(&self, message: &Message) -> bool {
+        self.when.matches(message)
+    }
+}
+
+/// A `match` table ready to test messages: its title regex compiled.
+#[derive(Debug, Clone)]
+pub struct Matcher {
+    source: Option<String>,
+    status: Option<Status>,
+    label: Option<String>,
+    sender: Option<AddressKind>,
+    title: Option<Regex>,
+}
+
+impl Matcher {
+    pub fn new(config: &MatchConfig) -> Result<Self> {
         let title = config
-            .when
             .title
             .as_deref()
             .map(Regex::new)
             .transpose()
             .context("match.title is not a valid regular expression")?;
         Ok(Self {
-            name: config.name.clone(),
-            source: config.when.source.clone(),
-            status: config.when.status,
-            label: config.when.label.clone(),
-            sender: config.when.sender,
+            source: config.source.clone(),
+            status: config.status,
+            label: config.label.clone(),
+            sender: config.sender,
             title,
-            to,
-            set_status,
         })
     }
 

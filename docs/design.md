@@ -523,6 +523,56 @@ Every attempt adds a `delivered` entry to the message's history: `to`, `reply` (
 message: it keeps the message's version and its `updated` time, so a bot that reads the message it was just sent and
 updates it with `--if-version` gets no conflict from the record of that delivery. Each entry still goes out as an event.
 
+## Notifications
+
+Each `[[notify]]` table is a way to tell the user that a message is waiting for them. A message waits for the user
+from the moment it becomes `pending`: published as pending, routed there because no forward rule matched, or moved
+there by a bot or a patch. A change that leaves a pending message pending (a new title, a `set_status: pending` it
+already had) or only records a delivery notifies no one.
+
+```toml
+[[notify]]
+name = "desktop"
+command = ["/opt/homebrew/bin/terminal-notifier", "-title", "hc-inbox", "-group", "{{ id }}"]
+stdin = "{{ source }}: {{ title }}"
+
+[[notify]]
+name = "phone"
+match = { label = "urgent" }
+pushover = { token_file = "~/.config/hc-inbox/pushover-token", user_env = "PUSHOVER_USER", priority = 1 }
+```
+
+| Key        | Meaning                                                                                         |
+| ---------- | ----------------------------------------------------------------------------------------------- |
+| `name`     | Required, unique. Named in the server log                                                        |
+| `match`    | The forward rules' `match` keys except `status`, which is always `pending`; none matches all    |
+| `command`  | A program and its arguments, run without a shell; each argument is a template                   |
+| `stdin`    | `command` only: a template written to its stdin. Defaults to the message (no history) as JSON   |
+| `pushover` | A table: `token_file` or `token_env`, `user_file` or `user_env`, `title`, `message`, `priority`, `sound`, `device`, `api_url` |
+
+A table sets `command` or `pushover`, not both. Templates are minijinja, with the variables `id`, `title`, `body`,
+`url`, `source`, `status`, `labels`, `sender` (its string form, such as `hc:t12`) and `message`, the whole message;
+an unknown variable renders empty. A rendered argument or stdin is cut to 8192 characters.
+
+Pushover gets a form POST to `https://api.pushover.net/1/messages.json` (`api_url` overrides it) with `token`,
+`user`, `message` (the `message` template, else the message's title), and when set `title` (a template), `url` (the
+message's), `priority` (-2 to 1; emergency priority 2, which needs acknowledging, is not supported), `sound` and
+`device`, each cut to Pushover's limits. The application token comes from `token_file`, else the variable named by
+`token_env` (default `HC_INBOX_PUSHOVER_TOKEN`); the user or group key from `user_file`, else `user_env` (default
+`HC_INBOX_PUSHOVER_USER`). The server refuses to start when either is missing, as it does for a table that is
+incomplete or names a status.
+
+Notifications are best effort, unlike deliveries: the store hands each message that becomes pending to a notifier
+task after the change commits, each matching method is tried once with a 30-second limit, and a failure is logged.
+They aren't queued in the database, so one not yet sent when the server stops is not sent after it starts again.
+The work is bounded so a slow method can't use up the server's memory, files or processes: the hand-off never waits,
+and while 64 messages already wait to be notified of, a message that becomes pending is skipped with a warning; at
+most 8 notifications run at once. A command's stdin is written while its output is read, and a command that closes
+its stdin without reading it is judged by its exit status alone.
+The service's `PATH` is minimal and it copies no secrets from the environment, so a service config names a command
+by its absolute path and reads Pushover's secrets from files; `service install` refuses relative `command`,
+`token_file` and `user_file` paths as it does the others.
+
 ## Service
 
 `hc-inbox-server service install|uninstall|start|stop|status|log`: a launchd agent on macOS and a systemd user unit on
@@ -609,7 +659,13 @@ its scripts builds and packages the binaries without releasing them.
   glob that a one-letter file such as `h` turns into a command name.
 - `http` deliveries are signed with HMAC-SHA256 over the timestamp and the body, so a receiver can check they came from
   this server and are fresh.
-- Secrets come from the environment or files named in the config, never from the config itself.
+- Secrets come from the environment or files named in the config, never from the config itself. That includes
+  Pushover's application token and user key.
+- A notification command runs without a shell and gets each templated argument as one argument, so a title can't
+  add arguments or commands. A program that reads options from its arguments may still take a value starting with
+  `-` for one, and terminal-notifier looks for some options anywhere in its arguments. Publishers choose a message's
+  title, source, labels and body, so the examples pass them on stdin (terminal-notifier reads its message there)
+  and keep only the server's own `id` in the arguments.
 
 ## Steps
 
@@ -626,10 +682,12 @@ Each step is one PR to `main`, with tests and docs for what it adds.
 | 6 | Forward rules and reply delivery (hc, bot, http), retries, `hc-inbox-cli triage` | 2, 5 |
 | 7 | `hc-inbox-tui`, with plannotator-tui file, diff and last reviews | 2 |
 | 8 | Service install, release workflow (binaries, cargo-binstall), end-to-end test with a fake bot | 6, 7 |
+| 9 | Notifications: `[[notify]]` commands and Pushover when a message becomes pending | 8 |
 
 After step 1, steps 2, 3 and 5 can run in parallel; 4 follows 3 and 7 follows 2.
 
 ## Left out
 
-Integrations with particular services live in bots (a SOUL.md plus the agent's MCP servers), not in server code.
+Integrations with particular services live in bots (a SOUL.md plus the agent's MCP servers), not in server code. The
+exceptions are the [notifications](#notifications) that tell the user something waits for them: a command, or Pushover.
 Multiple users and remote servers are out of scope: one person, one machine (feeds may be remote).
