@@ -577,11 +577,16 @@ Pushover gets a form POST to `https://api.pushover.net/1/messages.json` (`api_ur
 `HC_INBOX_PUSHOVER_USER`). The server refuses to start when either is missing, as it does for a table that is
 incomplete or names a status.
 
-Notifications are best effort, unlike deliveries. A notifier task follows the store's event log, as the event stream
-does, so it sees every change into and out of `pending` and never holds up a commit; it keeps the pending messages,
-when each began to wait and what each method told of in memory, and wakes at the next time a message becomes due or a
-method may send again. When the server starts, the messages already pending wait from their `updated` time, and
-since what was told before is not kept, those that have waited long enough are told of again. Each notification is
+Notifications are best effort, unlike deliveries. Before the server accepts a request, it reads the pending messages
+and the last event's sequence number from one database snapshot; a notifier task then follows the event log after
+that number, as the event stream does, so it sees every change into and out of `pending` and never holds up a commit.
+It keeps, in memory, only each pending message's id, when it began to wait and which methods match it, plus what each
+method told of; the at most 3 listed messages are read from the database when a notification is sent. A message's
+wait is measured on the wall clock, since it may have begun before the server started; a method's interval is
+measured on the monotonic clock, so a clock change neither shortens nor stretches it. The task wakes at the next time
+a message becomes due or a method may send again, and stops reading the log or starting notifications once the
+server stops. The messages already pending when the server starts wait from their `updated` time, and since what was
+told before is not kept, those that have waited long enough are told of again. Each notification is
 tried once with a 30-second limit, and a failure is logged; a method doesn't start one while its last is still
 running, so a slow command never piles up. A command's stdin is written while its output is read, and
 a command that closes its stdin without reading it is judged by its exit status alone.

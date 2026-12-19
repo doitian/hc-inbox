@@ -522,20 +522,24 @@ impl Store {
         Ok(found)
     }
 
-    /// Every message with `status`, without its history, in no particular order.
-    pub fn with_status(&self, status: Status) -> Result<Vec<Message>> {
+    /// Hands each message with `status` to `each`, in no particular order, and returns the sequence number of the
+    /// last event, all from one snapshot: the events after it are the changes `each` didn't see.
+    pub fn scan_status(&self, status: Status, mut each: impl FnMut(Message)) -> Result<u64> {
         let txn = self.db.begin_read()?;
+        let last_seq = txn
+            .open_table(EVENTS)?
+            .last()?
+            .map_or(0, |(key, _)| key.value());
         let index = txn.open_table(BY_STATUS)?;
         let messages = txn.open_table(MESSAGES)?;
         let range = (status.as_str(), i128::MIN, "")..(status.as_str(), i128::MAX, "");
-        let mut found = Vec::new();
         for entry in index.range(range)? {
             let (key, _) = entry?;
             if let Some(message) = read_message(&messages, key.value().2)? {
-                found.push(message.summary());
+                each(message);
             }
         }
-        Ok(found)
+        Ok(last_seq)
     }
 
     pub fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>> {

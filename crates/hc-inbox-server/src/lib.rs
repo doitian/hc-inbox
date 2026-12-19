@@ -50,7 +50,7 @@ pub struct Server {
     feed_timing: FeedTiming,
     deliverer: deliver::Deliverer,
     notifiers: Vec<Arc<notify::Notifier>>,
-    notify_timing: notify::Timing,
+    notify_start: Option<notify::Start>,
 }
 
 impl Server {
@@ -75,6 +75,17 @@ impl Server {
         let db_path = config.db_path()?;
         let mut store = tokio::task::spawn_blocking(move || Store::open(&db_path)).await??;
         store.set_rules(rules);
+        let store = Arc::new(store);
+        let notify_start = if notifiers.is_empty() {
+            None
+        } else {
+            let (notifiers, timing, store) =
+                (notifiers.clone(), config.notify_timing(), store.clone());
+            Some(
+                tokio::task::spawn_blocking(move || notify::start(&notifiers, timing, &store))
+                    .await??,
+            )
+        };
 
         let socket_path = config.socket_path()?;
         let (unix, socket_lock) = bind_unix(&socket_path).await?;
@@ -90,7 +101,7 @@ impl Server {
         };
 
         Ok(Self {
-            store: Arc::new(store),
+            store,
             socket_path,
             socket_lock,
             unix,
@@ -101,7 +112,7 @@ impl Server {
             feed_timing: FeedTiming::default(),
             deliverer,
             notifiers,
-            notify_timing: config.notify_timing(),
+            notify_start,
         })
     }
 
@@ -147,10 +158,10 @@ impl Server {
             self.store.clone(),
             stopped.clone(),
         ));
-        let notifications = (!self.notifiers.is_empty()).then(|| {
+        let notifications = self.notify_start.map(|start| {
             tokio::spawn(notify::run(
                 self.notifiers,
-                self.notify_timing,
+                start,
                 self.store.clone(),
                 stopped.clone(),
             ))
