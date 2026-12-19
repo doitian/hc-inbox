@@ -95,7 +95,9 @@ hc-inbox-cli publish --to user --status pending --title "Review my last turn" --
 `--review-diff` reviews the uncommitted changes of the repository your terminal
 (`$HC_TERMINAL_ID`) is working in; follow it with `--base REF`, `--commit SHA`, `--pr N`,
 `--staged` or `--unstaged` to review something else. Diff and last-turn reviews need
-`$HC_TERMINAL_ID`, and their feedback is sent straight to that terminal.
+`$HC_TERMINAL_ID`, and their feedback is sent straight to that terminal. The inbox sends
+you nothing more for them, except a reply with `resolution` `dismissed` when the person
+dismisses the request instead of reviewing.
 
 A file review's result comes back to you as reply lines, like an answer. A request for
 changes is a reply with the annotations in `text` and no `resolution`: the message stays

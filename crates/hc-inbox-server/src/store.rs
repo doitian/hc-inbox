@@ -116,7 +116,11 @@ enum Send {
     Nothing,
     /// The message as the change leaves it, to these subscribers.
     Message(Vec<Address>),
-    Reply(Reply),
+    Reply {
+        reply: Reply,
+        /// Whether the message's sender is sent it, as its subscribers are.
+        to_sender: bool,
+    },
 }
 
 /// The message database. Every change is one write transaction that stores the message, its
@@ -360,15 +364,19 @@ impl Store {
                     Resolution::Dismissed => Vec::new(),
                     _ => message.answers.clone(),
                 };
-                Send::Reply(Reply {
-                    in_reply_to: message.id.clone(),
-                    from: Address::user(),
-                    original_sender: message.sender.clone(),
-                    resolution: finish,
-                    answers,
-                    text: None,
-                    reply_to: reply_command(&message.id),
-                })
+                Send::Reply {
+                    to_sender: message.sender_awaits()
+                        && !may_only_open_a_review(message, &request),
+                    reply: Reply {
+                        in_reply_to: message.id.clone(),
+                        from: Address::user(),
+                        original_sender: message.sender.clone(),
+                        resolution: finish,
+                        answers,
+                        text: None,
+                        reply_to: reply_command(&message.id),
+                    },
+                }
             } else {
                 Send::Nothing
             };
@@ -404,7 +412,10 @@ impl Store {
                 event: HistoryEvent::Replied {
                     reply: reply.clone(),
                 },
-                send: Send::Reply(reply),
+                send: Send::Reply {
+                    reply,
+                    to_sender: true,
+                },
             }))
         })
     }
@@ -623,7 +634,7 @@ impl Store {
         let deliveries = match &change.send {
             Send::Nothing => Vec::new(),
             Send::Message(to) => message_deliveries(&next, to)?,
-            Send::Reply(reply) => reply_deliveries(&next, reply)?,
+            Send::Reply { reply, to_sender } => reply_deliveries(&next, reply, *to_sender)?,
         };
         self.commit(txn, Some(&current), &next, vec![entry], deliveries)?;
         Ok(next)
@@ -744,14 +755,23 @@ fn message_deliveries(message: &Message, to: &[Address]) -> Result<Vec<Delivery>
         .collect())
 }
 
-/// A reply goes to the message's sender and its subscribers, except the user and whoever wrote it, so whoever asked
-/// the user hears the answer without subscribing. The sender is left out of a reply that tells it nothing: one
-/// without text or answers that finishes a message it doesn't wait on, such as a notice the user marks done.
-fn reply_deliveries(message: &Message, reply: &Reply) -> Result<Vec<Delivery>> {
-    let tells_sender = reply.text.is_some()
-        || !reply.answers.is_empty()
-        || (reply.resolution.is_some() && message.sender_awaits());
-    let sender = message.sender.iter().filter(|_| tells_sender);
+/// Whether `request` may come from a TUI that only opened the message's review, not from the user finishing the
+/// message. A TUI from before it closed such a message with a `PATCH` sends an answer that answers nothing and
+/// finishes the message, as soon as a review that plannotator-tui answers in a terminal itself is open. Marking that
+/// message done by hand sends the same request, so neither tells the sender it was answered; a dismissal does.
+fn may_only_open_a_review(message: &Message, request: &AnswerRequest) -> bool {
+    request.answers.is_empty()
+        && !request.dismiss
+        && message
+            .review
+            .as_ref()
+            .is_some_and(|review| review.terminal().is_some())
+}
+
+/// A reply goes to the message's subscribers and, with `to_sender`, to its sender, except the user and whoever wrote
+/// it. So whoever asked the user hears the answer without subscribing.
+fn reply_deliveries(message: &Message, reply: &Reply, to_sender: bool) -> Result<Vec<Delivery>> {
+    let sender = message.sender.iter().filter(|_| to_sender);
     let mut targets: Vec<&Address> = Vec::new();
     for target in sender.chain(&message.subscribers) {
         if target.kind != AddressKind::User
@@ -1573,10 +1593,10 @@ mod tests {
                 to_sender(Resolution::Dismissed),
             ),
             (
-                "a diff review the user marks done",
+                "a diff review finished without an answer, as a TUI from before did when it opened",
                 Some(diff.clone()),
                 false,
-                to_sender(Resolution::Answered),
+                vec![],
             ),
             (
                 "a dismissed diff review",
@@ -1651,25 +1671,47 @@ mod tests {
         }
     }
 
-    /// The TUI closes a message whose review plannotator-tui answers itself with a `PATCH`, as soon as the review
-    /// opens: the user has decided nothing yet.
+    /// A message with a question and a review plannotator-tui answers itself, also sent to a bot.
+    fn question_and_direct_review(store: &Store) -> Message {
+        let message = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                sender: Some(Address::new(AddressKind::Hc, "t12")),
+                subscribers: vec![Address::new(AddressKind::Bot, "triage"), Address::user()],
+                status: Some(Status::Pending),
+                questions: vec![question()],
+                review: Some(ReviewRequest::Last {
+                    terminal: "t12".into(),
+                    session: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        for delivery in store.deliveries().unwrap() {
+            assert!(!delivery.reply);
+            store
+                .record_attempt(delivery.seq, Outcome::Delivered)
+                .unwrap();
+        }
+        message
+    }
+
+    fn no() -> Answer {
+        Answer {
+            question: "q1".into(),
+            selected: vec!["No".into()],
+            other: None,
+            note: None,
+        }
+    }
+
+    /// The TUI closes a message as a review plannotator-tui answers itself opens, before the user has decided
+    /// anything: with a `PATCH` now, with an answer that answers nothing before.
     #[test]
-    fn closing_a_message_as_its_review_opens_tells_nobody_but_an_answer_does() {
+    fn a_review_opening_never_tells_the_sender_its_message_was_answered() {
         let (_dir, store) = store();
-        let asked = || {
-            from_agent(
-                &store,
-                PublishRequest {
-                    questions: vec![question()],
-                    review: Some(ReviewRequest::Last {
-                        terminal: "t12".into(),
-                        session: None,
-                    }),
-                    ..Default::default()
-                },
-            )
-        };
-        let opened = asked();
+        let opened = question_and_direct_review(&store);
         let closed = store
             .patch(
                 &opened.id,
@@ -1681,28 +1723,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(closed.resolution, Some(Resolution::Answered));
-        assert!(targets(&store).is_empty());
+        assert!(replies(&store).is_empty(), "the PATCH tells nobody");
 
-        let answered = asked();
+        let to_bot = [("bot:triage".to_string(), Some(Resolution::Answered))];
+        let opened = question_and_direct_review(&store);
+        finish(&store, &opened.id, false);
+        assert_eq!(
+            replies(&store),
+            to_bot,
+            "an older TUI's close reaches the subscribers, as it did, and not the sender"
+        );
+
+        let opened = question_and_direct_review(&store);
+        store
+            .answer(
+                &opened.id,
+                AnswerRequest {
+                    answers: vec![no()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        finish(&store, &opened.id, false);
+        assert_eq!(
+            replies(&store),
+            to_bot,
+            "nor when a question was answered before the review opened"
+        );
+    }
+
+    #[test]
+    fn an_answer_or_a_dismissal_of_a_message_with_a_direct_review_tells_the_sender() {
+        let (_dir, store) = store();
+        let both = |resolution| {
+            [
+                ("hc:t12".to_string(), Some(resolution)),
+                ("bot:triage".to_string(), Some(resolution)),
+            ]
+        };
+        let answered = question_and_direct_review(&store);
         store
             .answer(
                 &answered.id,
                 AnswerRequest {
-                    answers: vec![Answer {
-                        question: "q1".into(),
-                        selected: vec!["No".into()],
-                        other: None,
-                        note: None,
-                    }],
+                    answers: vec![no()],
                     done: true,
                     ..Default::default()
                 },
             )
             .unwrap();
-        assert_eq!(
-            replies(&store),
-            [("hc:t12".into(), Some(Resolution::Answered))]
-        );
+        assert_eq!(replies(&store), both(Resolution::Answered));
+
+        let dismissed = question_and_direct_review(&store);
+        finish(&store, &dismissed.id, true);
+        assert_eq!(replies(&store), both(Resolution::Dismissed));
     }
 
     #[test]

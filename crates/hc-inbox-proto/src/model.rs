@@ -265,6 +265,16 @@ pub enum ReviewRequest {
 }
 
 impl ReviewRequest {
+    /// The terminal plannotator-tui sends the review's feedback to itself, if the request names one.
+    pub fn terminal(&self) -> Option<&str> {
+        match self {
+            ReviewRequest::File { terminal, .. } | ReviewRequest::Diff { terminal, .. } => {
+                terminal.as_deref()
+            }
+            ReviewRequest::Last { terminal, .. } => Some(terminal),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
             ReviewRequest::File { path, .. } if path.is_empty() => {

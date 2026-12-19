@@ -15,7 +15,7 @@ use axum::routing::post;
 use hc_inbox_proto::terminal::INBOX_PREFIX;
 use hc_inbox_proto::{
     Address, AddressKind, Answer, AnswerRequest, Client, Endpoint, HistoryEvent, Message,
-    PublishRequest, Question, Reply, ReplyRequest, Resolution, Status,
+    PublishRequest, Question, Reply, ReplyRequest, Resolution, ReviewRequest, Status,
 };
 use hc_inbox_server::{Config, DeliveryTiming, Server, signature};
 use tokio::net::TcpListener;
@@ -387,6 +387,87 @@ async fn the_users_answer_and_a_dismissal_are_typed_to_the_agent_that_asked() {
     assert!(
         reply.answers.is_empty(),
         "an answer given before dismissing stays on the message and out of the reply"
+    );
+
+    inbox.stop().await;
+}
+
+/// A TUI from before this change, such as one left running across an upgrade, finishes a message with an answer
+/// that answers nothing as soon as a diff or last review opens, before the user has reviewed anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_tuis_close_as_a_review_opens_types_nothing_to_the_agent() {
+    let inbox = Inbox::start("").await;
+    let client = inbox.client();
+    let review = client
+        .publish(&PublishRequest {
+            title: "Review my change".into(),
+            source: Some("cli".into()),
+            sender: Some(Address::new(AddressKind::Hc, "t12")),
+            subscribers: vec![Address::user()],
+            status: Some(Status::Pending),
+            review: Some(ReviewRequest::Diff {
+                repo: None,
+                base: None,
+                commit: None,
+                pr: None,
+                staged: false,
+                unstaged: false,
+                uncommitted: true,
+                terminal: Some("t12".into()),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let legacy = AnswerRequest {
+        if_version: Some(review.version),
+        done: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&legacy).unwrap(),
+        r#"{"if_version":1,"answers":[],"done":true}"#,
+        "what the released TUI sends"
+    );
+    let closed = client.answer(&review.id, &legacy).await.unwrap();
+    assert_eq!(closed.resolution, Some(Resolution::Answered));
+
+    let dismissed = client
+        .publish(&PublishRequest {
+            title: "Review this too".into(),
+            sender: review.sender.clone(),
+            subscribers: vec![Address::user()],
+            status: Some(Status::Pending),
+            review: review.review.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    client
+        .answer(
+            &dismissed.id,
+            &AnswerRequest {
+                dismiss: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let calls = inbox.wait_for_calls("hc", 1).await;
+    let reply = typed_reply(&calls[0], "t12");
+    assert_eq!(
+        reply.in_reply_to, dismissed.id,
+        "deliveries to one terminal keep their order, so the close sent none"
+    );
+    assert_eq!(reply.resolution, Some(Resolution::Dismissed));
+    let closed = client.get(&review.id).await.unwrap();
+    assert!(
+        !closed
+            .history
+            .iter()
+            .any(|entry| entry.event.name() == "delivered"),
+        "{:?}",
+        closed.history
     );
 
     inbox.stop().await;

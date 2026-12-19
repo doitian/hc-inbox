@@ -192,6 +192,11 @@ Only what the user decides is an answer. The TUI marks a message done on its own
 review's agent itself (a review request with a `terminal`, below), and for a diff or last review it does so as soon as
 the review opens, before the user has decided anything. It closes those with a `PATCH` (`done`, `answered`), so nobody
 is sent a reply that would read as the user's answer, and a question on the same message isn't reported answered.
+A TUI from before that sent an answer in its place, one that answers nothing and has `done`, and a TUI left running
+across an upgrade still does. So the server never sends the sender the reply to that request when the message's
+review has a `terminal`, whether or not it has questions or earlier answers; subscribers get it, as they did. Marking
+such a message done by hand (`d`) is the same request and tells its sender nothing either: dismissing it (`x`) is how
+the user says the review won't happen, and answering its questions tells the sender as for any message.
 
 What the sender isn't told: a forward. The user forwarding a question to another agent (`f`) is a `PATCH`, and the
 agent it went to gets the message with its `sender` and answers with a reply, which reaches the sender. Deliveries

@@ -367,7 +367,7 @@ follows the server's event stream, so changes made elsewhere appear at once.
 | `enter`                     | Answer the first open question: a choice and an optional note, or text   |
 | `r`                         | Open the review request in plannotator-tui (again: stop waiting for it)  |
 | `f`                         | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
-| `d` / `x`                   | Mark done / dismiss; either tells an agent waiting on the message        |
+| `d` / `x`                   | Mark done / dismiss; an agent waiting on an answer is told               |
 | `space` / `b`               | Scroll the message                                                       |
 | `?` / `q`                   | Keys / quit                                                              |
 
