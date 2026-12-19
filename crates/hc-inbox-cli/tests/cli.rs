@@ -634,7 +634,9 @@ async fn a_bot_triages_a_forwarded_message_and_the_answer_comes_back() {
 /// stub `ssh` in `dir` at `you@d7l-host:2222`), box (the same, through a `--via` command), off
 /// (connected, but its hc can't run anything) and down (unreachable). The `ssh` runs the line
 /// here, as the real one would run it there: without this terminal's id, and with a shell's
-/// settings that point at no server. hc's own environment there holds [`FAKE_TOKEN`]. Each
+/// settings that point at no server and at another hc core. d7l's hc is the core of session
+/// `work`, box's the default one: hc run there without --on answers only when the command
+/// picks that core. hc's own environment there holds [`FAKE_TOKEN`]. Each
 /// `--on` run's arguments go to `calls`, after `-i ` when stdin came along, and so does what a
 /// shell script it runs prints.
 const FAKE_TOKEN: &str = "fake-token-6b1d0c";
@@ -656,7 +658,7 @@ fn stub_hc(dir: &Path, remote: &Path) -> PathBuf {
         r#"#!/bin/sh
 case "$1" in
 machine)
-  printf '%s\n' '{{"machines":[{{"name":"d7l","state":"connected","target":"you@d7l-host:2222","via":false}},{{"name":"box","state":"connected","target":"{ssh} -T via-host","via":true}},{{"name":"off","state":"connected","target":"off","via":false}},{{"name":"down","state":"unreachable","why":"ssh timed out","target":"down","via":false}}]}}'
+  printf '%s\n' '{{"machines":[{{"name":"d7l","state":"connected","target":"you@d7l-host:2222","via":false,"session":"work"}},{{"name":"box","state":"connected","target":"{ssh} -T via-host","via":true}},{{"name":"off","state":"connected","target":"off","via":false}},{{"name":"down","state":"unreachable","why":"ssh timed out","target":"down","via":false}}]}}'
   ;;
 exec)
   shift
@@ -671,7 +673,13 @@ exec)
     exit 4
   fi
   unset HC_INBOX_URL
-  [ "$machine" ] || {env} exec "$@"
+  if [ -z "$machine" ]; then
+    if [ "${{HC_SESSION-}}" != "$STUB_CORE" ] || [ "${{HC_SOCKET+set}}" ]; then
+      echo '{{"error":{{"hint":"","kind":"unavailable","message":"no core at '"${{HC_SOCKET:-${{HC_SESSION:-default}}.sock}}"'"}}}}' >&2
+      exit 3
+    fi
+    {env} exec "$@"
+  fi
   echo "$input$@" >> '{log}'
   if [ "$1" = sh ]; then
     out=$({env} "$@") || exit $?
@@ -691,12 +699,20 @@ esac
     let ssh_script = format!(
         r#"#!/bin/sh
 echo "ssh $*" >> '{log}'
+case "$*" in *d7l-host*) STUB_CORE=work ;; *) STUB_CORE= ;; esac
+export STUB_CORE
 for line; do :; done
 case "$line" in *HC_INBOX_ENDS_WITH_STDIN=1*) input= ;; *) input='-i ' ;; esac
 eval "set -- $line"
 skip=0
+unset=
 for word; do
-  case "$word" in env | *=*) skip=$((skip + 1)) ;; *) break ;; esac
+  if [ "$unset" ]; then unset=; skip=$((skip + 1)); continue; fi
+  case "$word" in
+  env | *=*) skip=$((skip + 1)) ;;
+  -u) unset=1; skip=$((skip + 1)) ;;
+  *) break ;;
+  esac
 done
 i=0
 shown=
@@ -707,7 +723,8 @@ for word; do
 done
 echo "$input$shown" >> '{log}'
 PATH='{cli_dir}':/usr/bin:/bin HC_TERMINAL_ID= HC_INBOX_URL=http://127.0.0.1:9 \
-  HC_INBOX_SOCKET=/nonexistent/server.sock exec perl -e \
+  HC_INBOX_SOCKET=/nonexistent/server.sock HC_SESSION=other HC_SOCKET=/nonexistent/hc.sock \
+  exec perl -e \
   'setpgrp(0, 0); open my $f, ">", shift or die; print $f $$; close $f; exec @ARGV or die' \
   '{pid}' "$@"
 "#,

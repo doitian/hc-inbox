@@ -25,6 +25,9 @@ pub const SSH_ENV: &str = "HC_INBOX_SSH";
 /// the ssh from here goes away, so it doesn't outlive the command here.
 pub const ENDS_WITH_STDIN_ENV: &str = "HC_INBOX_ENDS_WITH_STDIN";
 
+const HC_SESSION_ENV: &str = "HC_SESSION";
+const HC_SOCKET_ENV: &str = "HC_SOCKET";
+
 /// The hc there, set on the command run there: it reaches the server that `hc exec` there,
 /// and so the TUI, would.
 pub const ENDPOINT_FROM_HC_ENV: &str = "HC_INBOX_ENDPOINT_FROM_HC";
@@ -138,10 +141,11 @@ fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-/// The shell line that runs `program` with `env` set and `args` there.
-fn line(program: &str, env: &[String], args: &[OsString]) -> Result<String> {
+/// The shell line that runs `program` under `env` with `env_args` (unsets and settings) and
+/// `args` there.
+fn line(program: &str, env_args: &[String], args: &[OsString]) -> Result<String> {
     let mut words = vec![quote("env")];
-    words.extend(env.iter().map(|var| quote(var)));
+    words.extend(env_args.iter().map(|word| quote(word)));
     words.push(quote(program));
     for arg in args {
         let arg = arg
@@ -207,10 +211,27 @@ fn program(machine: &str) -> Result<(String, String)> {
     bail!("cannot find {PROGRAM} on {machine}: {stderr}")
 }
 
+/// `env` arguments that point hc there at the core this hc reaches, the machine's session (or
+/// the default one), whatever the shell from ssh sets: hc gives a program it runs neither
+/// variable, and reaches that core as `hc connect --session SESSION` would.
+fn core_selector(machine: &Machine) -> Vec<String> {
+    let mut words = vec!["-u".to_string(), HC_SOCKET_ENV.to_string()];
+    match machine
+        .session
+        .as_deref()
+        .filter(|session| !session.is_empty())
+    {
+        Some(session) => words.push(format!("{HC_SESSION_ENV}={session}")),
+        None => words.extend(["-u".to_string(), HC_SESSION_ENV.to_string()]),
+    }
+    words
+}
+
 /// Runs `args` on `machine` and exits as it does, passing stdin on when `stdin` is set.
 pub fn run(machine: &Machine, args: &[OsString], stdin: bool) -> Result<ExitCode> {
     let (program, hc) = program(&machine.name)?;
-    let mut env = vec![format!("{ENDPOINT_FROM_HC_ENV}={hc}")];
+    let mut env = core_selector(machine);
+    env.push(format!("{ENDPOINT_FROM_HC_ENV}={hc}"));
     if !stdin {
         env.push(format!("{ENDS_WITH_STDIN_ENV}=1"));
     }
@@ -303,6 +324,27 @@ mod tests {
             let back: Resolved = serde_json::from_str(&json).unwrap();
             assert_eq!(back.endpoint().unwrap(), endpoint, "{json}");
         }
+    }
+
+    #[test]
+    fn hc_there_is_bound_to_the_machines_core() {
+        let mut machine = Machine {
+            name: "d7l".into(),
+            state: "connected".into(),
+            why: None,
+            target: Some("d7l".into()),
+            via: false,
+            session: Some("work".into()),
+        };
+        assert_eq!(
+            core_selector(&machine),
+            ["-u", "HC_SOCKET", "HC_SESSION=work"]
+        );
+        machine.session = None;
+        assert_eq!(
+            core_selector(&machine),
+            ["-u", "HC_SOCKET", "-u", "HC_SESSION"]
+        );
     }
 
     #[test]

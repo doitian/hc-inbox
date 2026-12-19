@@ -414,7 +414,8 @@ when the command ends, and hc streams only terminals, so the command goes the wa
 machine ls --json` records it: `ssh -T [-p PORT] TARGET LINE` for an ssh target (`$HC_INBOX_SSH`, else `ssh`), or the
 `--via` command with the line as its last argument. The line is the quoted command for the `hc-inbox-cli` that
 `hc exec --on d7l -- sh -c 'command -v hc-inbox-cli && command -v hc'` finds there, with only
-`HC_INBOX_ENDPOINT_FROM_HC=<that hc>` set; an error of hc's own, such as a machine hc can't run anything on, is shown as
+`HC_INBOX_ENDPOINT_FROM_HC=<that hc>` set, and hc's core selectors bound to the core this hc reaches there: `HC_SOCKET`
+unset and `HC_SESSION` set to the machine's `session` from `hc machine ls --json`, or unset for the default core; an error of hc's own, such as a machine hc can't run anything on, is shown as
 `cannot find hc-inbox-cli on d7l: …`. With that variable, the command there asks its hc for its server: it runs `hc
 exec -- hc-inbox-cli api endpoint` (hidden), which prints the server hc's environment names (`HC_INBOX_URL` with its
 token, else `HC_INBOX_SOCKET`, else the default socket) to the pipe it reads. So it reaches the server that `hc exec`

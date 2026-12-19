@@ -54,6 +54,9 @@ pub struct Machine {
     pub target: Option<String>,
     #[serde(default)]
     pub via: bool,
+    /// The hc session there that hc reaches (none: its default).
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -220,6 +223,7 @@ mod tests {
             why: (state != "connected").then(|| "ssh timed out".into()),
             target: Some(name.into()),
             via: false,
+            session: None,
         }
     }
 
