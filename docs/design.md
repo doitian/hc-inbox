@@ -358,7 +358,7 @@ posts the reply the user picks through a Slack MCP server.
 hc-inbox-cli publish --title T [--body - | --file F] [--to bot:triage [--rules]] [--question "…" --choice A --choice B]
                      [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]
                       | --review-last]
-hc-inbox-cli list [--status pending] [--json]       hc-inbox-cli show <id> [--json]
+hc-inbox-cli list [--status pending] [--json | --markdown]   hc-inbox-cli show <id> [--json | --markdown]
 hc-inbox-cli update <id> --status pending --add-subscriber bot:me --add-question …
 hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done]
 hc-inbox-cli reply <id> --text …                    hc-inbox-cli watch [--status triage]  (NDJSON event stream)
@@ -366,7 +366,8 @@ hc-inbox-cli triage [--subscriber bot:triage]        (interactive: next triage m
 hc-inbox-cli --skill                                (prints the embedded SKILL.md: how an agent uses the inbox)
 ```
 
-Every command has `--json`. The `update` flags map one-to-one to PATCH operations and send `if_version`
+Every command has `--json`. `list` and `show` also take `--markdown`, which prints the list as a table and the
+message as a Markdown document; it can't be combined with `--json`. The `update` flags map one-to-one to PATCH operations and send `if_version`
 automatically, retrying once on a conflict after showing what changed.
 
 `triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
