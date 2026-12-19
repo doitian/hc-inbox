@@ -1,25 +1,30 @@
-//! Notifications: tells the user, by running a command or through Pushover, that a message is waiting for them.
+//! Notifications: tells the user, by running a command or through Pushover, that messages are waiting for them.
 //!
 //! A message waits for the user once it becomes `pending`: published as pending, routed there because no forward rule
-//! matched, or moved there by a bot. Notifications are best effort: each method is tried once, a failure is logged,
-//! and one that the server had not sent when it stopped is not sent later.
+//! matched, or moved there by a bot. Once one has waited for [`Timing::after`], each method that matches it sends a
+//! notification with the number of messages waiting and the newest of those no earlier notification told of, at most
+//! one per [`Timing::interval`]. Notifications are best effort: each is tried once, a failure is logged, and what was
+//! told before is not kept across a restart.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use hc_inbox_proto::Message;
+use hc_inbox_proto::{Message, Status};
+use jiff::{SignedDuration, Timestamp};
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::config::{env_var, expand_home, read_secret};
 use crate::forward::{MatchConfig, Matcher};
+use crate::store::Store;
 
 /// The variable holding the Pushover application token, unless `token_env` names another.
 pub const PUSHOVER_TOKEN_ENV: &str = "HC_INBOX_PUSHOVER_TOKEN";
@@ -216,7 +221,7 @@ impl Notifier {
         })
     }
 
-    /// The template `name` rendered for `message`, cut to `limit` characters; `None` when there is no such template.
+    /// The template `name` rendered with `vars`, cut to `limit` characters; `None` when there is no such template.
     fn render(&self, name: &str, vars: &Value, limit: usize) -> Result<Option<String>> {
         let Ok(template) = self.templates.get_template(name) else {
             return Ok(None);
@@ -227,8 +232,8 @@ impl Notifier {
         Ok(Some(cut(text, limit)))
     }
 
-    async fn send(&self, message: &Message) -> Result<()> {
-        let vars = variables(message);
+    async fn send(&self, digest: &Digest) -> Result<()> {
+        let vars = variables(digest);
         match &self.method {
             Method::Command { program, args } => {
                 let mut command = Command::new(program);
@@ -240,7 +245,7 @@ impl Notifier {
                 }
                 let stdin = match self.render(STDIN, &vars, MAX_COMMAND_TEXT)? {
                     Some(stdin) => stdin,
-                    None => serde_json::to_string(message)?,
+                    None => serde_json::to_string(&vars)?,
                 };
                 crate::deliver::run(command, Some(&stdin))
                     .await
@@ -259,7 +264,7 @@ impl Notifier {
                 let text = self
                     .render(MESSAGE, &vars, PUSHOVER_MESSAGE)?
                     .filter(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| cut(message.title.clone(), PUSHOVER_MESSAGE));
+                    .unwrap_or_else(|| cut(default_text(digest), PUSHOVER_MESSAGE));
                 let mut form: Vec<(&str, String)> = vec![
                     ("token", token.clone()),
                     ("user", user.clone()),
@@ -271,9 +276,10 @@ impl Notifier {
                 {
                     form.push(("title", title));
                 }
-                if let Some(link) = message
-                    .url
-                    .as_ref()
+                if let Some(link) = digest
+                    .messages
+                    .first()
+                    .and_then(|message| message.url.as_ref())
                     .filter(|link| link.chars().count() <= PUSHOVER_URL)
                 {
                     form.push(("url", link.clone()));
@@ -312,19 +318,30 @@ impl Notifier {
     }
 }
 
-/// The template variables: the message's fields, and the whole message as `message`.
-fn variables(message: &Message) -> Value {
+/// The template variables: `count`, `new` and `messages`, each message without its history.
+fn variables(digest: &Digest) -> Value {
     json!({
-        "id": message.id,
-        "title": message.title,
-        "body": message.body,
-        "url": message.url,
-        "source": message.source,
-        "status": message.status.to_string(),
-        "labels": message.labels,
-        "sender": message.sender.as_ref().map(ToString::to_string),
-        "message": message,
+        "count": digest.count,
+        "new": digest.new,
+        "messages": digest.messages,
     })
+}
+
+/// Pushover's text when the `message` template is unset or renders blank: the count, then a line per listed title.
+fn default_text(digest: &Digest) -> String {
+    let mut text = match digest.count {
+        1 => "1 message waits for you".to_owned(),
+        count => format!("{count} messages wait for you"),
+    };
+    for message in &digest.messages {
+        text.push_str("\n- ");
+        text.push_str(&message.title);
+    }
+    let unlisted = digest.new.saturating_sub(digest.messages.len());
+    if unlisted > 0 {
+        text.push_str(&format!("\n- and {unlisted} more"));
+    }
+    text
 }
 
 fn cut(mut text: String, limit: usize) -> String {
@@ -339,61 +356,237 @@ fn cut(mut text: String, limit: usize) -> String {
     text
 }
 
-/// Whether a change from `old` (none for a new message) to `new` makes the message wait for the user.
-pub(crate) fn becomes_pending(old: Option<&Message>, new: &Message) -> bool {
-    new.status == hc_inbox_proto::Status::Pending
-        && old.is_none_or(|old| old.status != hc_inbox_proto::Status::Pending)
+/// When notifications go out: a message is notified of once it has been pending for `after`, and each method sends
+/// at most one notification per `interval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    pub after: SignedDuration,
+    pub interval: SignedDuration,
 }
 
-/// Messages waiting to be notified of; a message that becomes pending while the queue is full is not notified of.
-pub const QUEUE: usize = 64;
-/// Notifications in progress at once.
-pub const MAX_SENDS: usize = 8;
-
-/// The queue the store hands messages that become pending to, and [`run`] reads.
-pub(crate) fn queue() -> (mpsc::Sender<Message>, mpsc::Receiver<Message>) {
-    mpsc::channel(QUEUE)
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            after: SignedDuration::from_mins(15),
+            interval: SignedDuration::from_mins(5),
+        }
+    }
 }
 
-/// Sends the notifications for each message `waiting` yields, at most [`MAX_SENDS`] at once, until it closes or
-/// `stopped` turns true; then the ones still in progress are dropped.
-pub(crate) async fn run(
-    notifiers: Vec<Arc<Notifier>>,
-    mut waiting: mpsc::Receiver<Message>,
-    mut stopped: watch::Receiver<bool>,
-) {
-    let mut sends = JoinSet::new();
-    'messages: loop {
-        tokio::select! {
-            message = waiting.recv(), if sends.len() < MAX_SENDS => {
-                let Some(message) = message else { break };
-                let message = Arc::new(message);
-                for notifier in notifiers.iter().filter(|notifier| notifier.when.matches(&message)) {
-                    while sends.len() >= MAX_SENDS {
-                        tokio::select! {
-                            _ = sends.join_next() => {}
-                            _ = async { let _ = stopped.wait_for(|stop| *stop).await; } => break 'messages,
-                        }
-                    }
-                    sends.spawn(send(notifier.clone(), message.clone()));
+/// A notification lists at most this many of the messages it is the first to tell of, the most recent first.
+pub const LISTED: usize = 3;
+/// Events read from the store at once.
+const EVENT_BATCH: usize = 256;
+
+/// One notification: how many messages wait, and the newest of those it is the first to tell of.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Digest {
+    /// The pending messages the method matches.
+    count: usize,
+    /// The messages that have waited for `after` and that no earlier notification told of.
+    new: usize,
+    /// The most recent [`LISTED`] of the new ones, the most recent first.
+    messages: Vec<Message>,
+}
+
+struct Waiting {
+    /// When the message became pending.
+    since: Timestamp,
+    message: Message,
+}
+
+#[derive(Default)]
+struct Sent {
+    /// The pending messages a notification of this method has told of.
+    told: HashSet<String>,
+    last: Option<Timestamp>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Next {
+    Send(Digest),
+    /// Nothing to send now; look again at this time, or after the next change when `None`.
+    Wait(Option<Timestamp>),
+}
+
+/// The pending messages, and what each method has told the user of them.
+struct Tracker {
+    timing: Timing,
+    pending: HashMap<String, Waiting>,
+    sent: Vec<Sent>,
+}
+
+impl Tracker {
+    fn new(methods: usize, timing: Timing) -> Self {
+        Self {
+            timing,
+            pending: HashMap::new(),
+            sent: (0..methods).map(|_| Sent::default()).collect(),
+        }
+    }
+
+    /// Records the message as a change at `at` leaves it. A message that becomes pending starts waiting at `at`; one
+    /// that stops being pending is forgotten, so it waits afresh if it becomes pending again.
+    fn apply(&mut self, message: Message, at: Timestamp) {
+        if message.status == Status::Pending {
+            match self.pending.get_mut(&message.id) {
+                Some(waiting) => waiting.message = message,
+                None => {
+                    self.pending
+                        .insert(message.id.clone(), Waiting { since: at, message });
                 }
             }
+        } else if self.pending.remove(&message.id).is_some() {
+            for sent in &mut self.sent {
+                sent.told.remove(&message.id);
+            }
+        }
+    }
+
+    /// What method `index`, which notifies of the messages `when` matches, does at `now`. A notification it sends is
+    /// recorded as sent.
+    fn next(&mut self, index: usize, when: &Matcher, now: Timestamp) -> Next {
+        let Timing { after, interval } = self.timing;
+        let sent = &mut self.sent[index];
+        let mut count = 0;
+        let mut new: Vec<&Waiting> = Vec::new();
+        let mut first_due: Option<Timestamp> = None;
+        for waiting in self.pending.values() {
+            if !when.matches(&waiting.message) {
+                continue;
+            }
+            count += 1;
+            if sent.told.contains(&waiting.message.id) {
+                continue;
+            }
+            let due = waiting
+                .since
+                .saturating_add(after)
+                .unwrap_or(Timestamp::MAX);
+            if due <= now {
+                new.push(waiting);
+            } else {
+                first_due = Some(first_due.map_or(due, |first| first.min(due)));
+            }
+        }
+        if new.is_empty() {
+            return Next::Wait(first_due);
+        }
+        if let Some(last) = sent.last {
+            let allowed = last.saturating_add(interval).unwrap_or(Timestamp::MAX);
+            if allowed > now {
+                return Next::Wait(Some(allowed));
+            }
+        }
+        new.sort_by(|a, b| (b.since, &b.message.id).cmp(&(a.since, &a.message.id)));
+        sent.told
+            .extend(new.iter().map(|waiting| waiting.message.id.clone()));
+        sent.last = Some(now);
+        Next::Send(Digest {
+            count,
+            new: new.len(),
+            messages: new
+                .iter()
+                .take(LISTED)
+                .map(|waiting| waiting.message.clone())
+                .collect(),
+        })
+    }
+}
+
+/// Follows the store's changes and sends each method's notifications until `stopped` turns true; then the ones still
+/// in progress are dropped. The messages already pending when it starts wait from their last update, and since what
+/// was told before is not kept, those that have waited long enough are told of again.
+pub(crate) async fn run(
+    notifiers: Vec<Arc<Notifier>>,
+    timing: Timing,
+    store: Arc<Store>,
+    mut stopped: watch::Receiver<bool>,
+) {
+    let mut committed = store.subscribe();
+    let mut seq = *committed.borrow_and_update();
+    let mut tracker = Tracker::new(notifiers.len(), timing);
+    let reader = store.clone();
+    match tokio::task::spawn_blocking(move || reader.with_status(Status::Pending)).await {
+        Ok(Ok(messages)) => {
+            for message in messages {
+                let since = message.updated;
+                tracker.apply(message, since);
+            }
+        }
+        Ok(Err(err)) => tracing::error!("read the pending messages: {err}"),
+        Err(err) => tracing::error!("pending messages task failed: {err}"),
+    }
+    let mut sends = JoinSet::new();
+    loop {
+        loop {
+            let reader = store.clone();
+            let after = seq;
+            let batch =
+                match tokio::task::spawn_blocking(move || reader.events_after(after, EVENT_BATCH))
+                    .await
+                {
+                    Ok(Ok(batch)) => batch,
+                    Ok(Err(err)) => {
+                        tracing::error!("notifications stopped: read events: {err}");
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::error!("notifications stopped: event task failed: {err}");
+                        return;
+                    }
+                };
+            let caught_up = batch.len() < EVENT_BATCH;
+            for event in batch {
+                seq = event.seq;
+                tracker.apply(event.message, event.change.at);
+            }
+            if caught_up {
+                break;
+            }
+        }
+
+        let now = Timestamp::now();
+        let mut wake: Option<Timestamp> = None;
+        for (index, notifier) in notifiers.iter().enumerate() {
+            let next = match tracker.next(index, &notifier.when, now) {
+                Next::Send(digest) => {
+                    sends.spawn(send(notifier.clone(), digest));
+                    tracker.next(index, &notifier.when, now)
+                }
+                wait => wait,
+            };
+            if let Next::Wait(Some(at)) = next {
+                wake = Some(wake.map_or(at, |wake| wake.min(at)));
+            }
+        }
+
+        let target = seq;
+        let sleep = async {
+            match wake {
+                Some(at) => {
+                    let wait = Timestamp::now().duration_until(at);
+                    tokio::time::sleep(wait.try_into().unwrap_or_default()).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            changed = committed.wait_for(|last| *last > target) => if changed.is_err() { break },
+            () = sleep => {}
             Some(_) = sends.join_next(), if !sends.is_empty() => {}
-            _ = async { let _ = stopped.wait_for(|stop| *stop).await; } => break,
+            _ = stopped.wait_for(|stop| *stop) => break,
         }
     }
     sends.shutdown().await;
 }
 
-async fn send(notifier: Arc<Notifier>, message: Arc<Message>) {
-    let (id, name) = (&message.id, &notifier.name);
-    match tokio::time::timeout(TIMEOUT, notifier.send(&message)).await {
-        Ok(Ok(())) => tracing::info!(message = id, notify = name, "notified"),
-        Ok(Err(err)) => {
-            tracing::warn!(message = id, notify = name, "notification failed: {err:#}")
-        }
+async fn send(notifier: Arc<Notifier>, digest: Digest) {
+    let (name, count) = (&notifier.name, digest.count);
+    match tokio::time::timeout(TIMEOUT, notifier.send(&digest)).await {
+        Ok(Ok(())) => tracing::info!(notify = name, count, new = digest.new, "notified"),
+        Ok(Err(err)) => tracing::warn!(notify = name, "notification failed: {err:#}"),
         Err(_) => tracing::warn!(
-            message = id,
             notify = name,
             "notification failed: no answer in {TIMEOUT:?}"
         ),
@@ -471,27 +664,54 @@ mod tests {
         assert_eq!((token.as_str(), user.as_str()), ("tok", "from-file"));
     }
 
-    #[test]
-    fn templates_render_the_message_fields() {
-        let notifier = notifier(
-            "[[notify]]\nname = \"a\"\ncommand = [\"echo\", \"{{ source }}: {{ title }} {{ labels | join(',') }} {{ missing.deep }}\"]",
-        )
-        .unwrap();
-        let message: Message = serde_json::from_value(json!({
-            "id": "msg_x", "version": 1, "status": "pending", "source": "feed:ci", "title": "Build failed",
+    fn message(id: &str, status: &str) -> Message {
+        serde_json::from_value(json!({
+            "id": id, "version": 1, "status": status, "source": "feed:ci", "title": format!("title {id}"),
             "labels": ["ci", "main"], "created": "2026-01-02T03:04:05Z", "updated": "2026-01-02T03:04:05Z"
         }))
+        .unwrap()
+    }
+
+    #[test]
+    fn templates_render_the_count_and_the_messages() {
+        let notifier = notifier(
+            "[[notify]]\nname = \"a\"\ncommand = [\"echo\", \"{{ count }} {{ new }} {% for m in messages %}{{ m.source }}: {{ m.title }} {{ m.labels | join(',') }};{% endfor %}{{ missing.deep }}\"]",
+        )
         .unwrap();
+        let digest = Digest {
+            count: 4,
+            new: 2,
+            messages: vec![message("msg_x", "pending")],
+        };
         assert_eq!(
             notifier
-                .render("0", &variables(&message), MAX_COMMAND_TEXT)
+                .render("0", &variables(&digest), MAX_COMMAND_TEXT)
                 .unwrap()
                 .as_deref(),
-            Some("feed:ci: Build failed ci,main ")
+            Some("4 2 feed:ci: title msg_x ci,main;")
         );
         assert_eq!(
-            notifier.render(STDIN, &variables(&message), 10).unwrap(),
+            notifier.render(STDIN, &variables(&digest), 10).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn the_default_text_counts_and_lists() {
+        let mut digest = Digest {
+            count: 1,
+            new: 1,
+            messages: vec![message("msg_a", "pending")],
+        };
+        assert_eq!(
+            default_text(&digest),
+            "1 message waits for you\n- title msg_a"
+        );
+        digest.count = 7;
+        digest.new = 5;
+        assert_eq!(
+            default_text(&digest),
+            "7 messages wait for you\n- title msg_a\n- and 4 more"
         );
     }
 
@@ -502,29 +722,122 @@ mod tests {
         assert_eq!(cut("ééééé".into(), 3).chars().count(), 3);
     }
 
-    #[test]
-    fn only_a_change_into_pending_notifies() {
-        let message = |status: &str| -> Message {
-            serde_json::from_value(json!({
-                "id": "msg_x", "version": 1, "status": status, "source": "api", "title": "t",
-                "created": "2026-01-02T03:04:05Z", "updated": "2026-01-02T03:04:05Z"
-            }))
+    fn at(minutes: i64) -> Timestamp {
+        "2026-01-02T00:00:00Z"
+            .parse::<Timestamp>()
             .unwrap()
+            .checked_add(SignedDuration::from_mins(minutes))
+            .unwrap()
+    }
+
+    fn tracker(methods: usize) -> Tracker {
+        Tracker::new(methods, Timing::default())
+    }
+
+    fn all() -> Matcher {
+        Matcher::new(&MatchConfig::default()).unwrap()
+    }
+
+    fn sent(next: Next) -> (usize, usize, Vec<String>) {
+        let Next::Send(digest) = next else {
+            panic!("nothing sent: {next:?}");
         };
-        assert!(becomes_pending(None, &message("pending")));
-        assert!(!becomes_pending(None, &message("triage")));
-        assert!(becomes_pending(
-            Some(&message("triage")),
-            &message("pending")
-        ));
-        assert!(becomes_pending(Some(&message("done")), &message("pending")));
-        assert!(!becomes_pending(
-            Some(&message("pending")),
-            &message("pending")
-        ));
-        assert!(!becomes_pending(
-            Some(&message("pending")),
-            &message("done")
-        ));
+        let ids = digest.messages.into_iter().map(|m| m.id).collect();
+        (digest.count, digest.new, ids)
+    }
+
+    #[test]
+    fn a_message_is_told_of_once_it_has_waited_long_enough() {
+        let mut tracker = tracker(1);
+        assert_eq!(tracker.next(0, &all(), at(0)), Next::Wait(None));
+        tracker.apply(message("msg_a", "pending"), at(0));
+        tracker.apply(message("msg_a", "pending"), at(3));
+        assert_eq!(tracker.next(0, &all(), at(14)), Next::Wait(Some(at(15))));
+        assert_eq!(
+            sent(tracker.next(0, &all(), at(15))),
+            (1, 1, vec!["msg_a".into()])
+        );
+        assert_eq!(tracker.next(0, &all(), at(60)), Next::Wait(None));
+    }
+
+    #[test]
+    fn a_message_handled_in_time_is_not_told_of() {
+        let mut tracker = tracker(1);
+        tracker.apply(message("msg_a", "pending"), at(0));
+        tracker.apply(message("msg_a", "done"), at(10));
+        assert_eq!(tracker.next(0, &all(), at(20)), Next::Wait(None));
+    }
+
+    #[test]
+    fn notifications_are_throttled_and_list_the_newest_untold() {
+        let mut tracker = tracker(1);
+        tracker.apply(message("msg_a", "pending"), at(0));
+        tracker.apply(message("msg_b", "pending"), at(1));
+        assert_eq!(
+            sent(tracker.next(0, &all(), at(15))),
+            (2, 1, vec!["msg_a".into()])
+        );
+        assert_eq!(tracker.next(0, &all(), at(16)), Next::Wait(Some(at(20))));
+        for (n, id) in ["msg_c", "msg_d", "msg_e", "msg_f"].into_iter().enumerate() {
+            tracker.apply(message(id, "pending"), at(2 + n as i64));
+        }
+        assert_eq!(tracker.next(0, &all(), at(19)), Next::Wait(Some(at(20))));
+        assert_eq!(
+            sent(tracker.next(0, &all(), at(20))),
+            (6, 5, vec!["msg_f".into(), "msg_e".into(), "msg_d".into()])
+        );
+        assert_eq!(tracker.next(0, &all(), at(30)), Next::Wait(None));
+    }
+
+    #[test]
+    fn a_message_pending_again_waits_afresh() {
+        let mut tracker = tracker(1);
+        tracker.apply(message("msg_a", "pending"), at(0));
+        sent(tracker.next(0, &all(), at(15)));
+        tracker.apply(message("msg_a", "triage"), at(16));
+        tracker.apply(message("msg_a", "pending"), at(17));
+        assert_eq!(tracker.next(0, &all(), at(20)), Next::Wait(Some(at(32))));
+        assert_eq!(
+            sent(tracker.next(0, &all(), at(32))),
+            (1, 1, vec!["msg_a".into()])
+        );
+    }
+
+    #[test]
+    fn each_method_counts_and_tells_of_the_messages_it_matches() {
+        let mut tracker = tracker(2);
+        let urgent = Matcher::new(&MatchConfig {
+            label: Some("urgent".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut flagged = message("msg_b", "pending");
+        flagged.labels.push("urgent".into());
+        tracker.apply(message("msg_a", "pending"), at(0));
+        tracker.apply(flagged, at(1));
+        assert_eq!(
+            sent(tracker.next(0, &all(), at(16))),
+            (2, 2, vec!["msg_b".into(), "msg_a".into()])
+        );
+        assert_eq!(
+            sent(tracker.next(1, &urgent, at(16))),
+            (1, 1, vec!["msg_b".into()])
+        );
+    }
+
+    #[test]
+    fn the_timing_is_configurable() {
+        let config: crate::Config =
+            toml::from_str("notify_after = \"90s\"\nnotify_interval = \"1h 30m\"").unwrap();
+        assert_eq!(
+            config.notify_timing(),
+            Timing {
+                after: SignedDuration::from_secs(90),
+                interval: SignedDuration::from_mins(90),
+            }
+        );
+        assert_eq!(crate::Config::default().notify_timing(), Timing::default());
+        assert!(toml::from_str::<crate::Config>("notify_after = \"-5m\"").is_err());
+        assert!(toml::from_str::<crate::Config>("notify_after = \"soon\"").is_err());
     }
 }

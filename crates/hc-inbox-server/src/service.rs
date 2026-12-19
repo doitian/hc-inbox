@@ -1664,7 +1664,7 @@ token_file = "secrets/ci"
 
 [[notify]]
 name = "desktop"
-command = ["bin/notify", "{{ title }}"]
+command = ["bin/notify", "{{ count }}"]
 
 [[notify]]
 name = "phone"

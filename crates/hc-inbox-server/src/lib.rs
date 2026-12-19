@@ -50,7 +50,7 @@ pub struct Server {
     feed_timing: FeedTiming,
     deliverer: deliver::Deliverer,
     notifiers: Vec<Arc<notify::Notifier>>,
-    waiting: Option<tokio::sync::mpsc::Receiver<hc_inbox_proto::Message>>,
+    notify_timing: notify::Timing,
 }
 
 impl Server {
@@ -75,11 +75,6 @@ impl Server {
         let db_path = config.db_path()?;
         let mut store = tokio::task::spawn_blocking(move || Store::open(&db_path)).await??;
         store.set_rules(rules);
-        let waiting = (!notifiers.is_empty()).then(|| {
-            let (tell, waiting) = notify::queue();
-            store.set_waiting(tell);
-            waiting
-        });
 
         let socket_path = config.socket_path()?;
         let (unix, socket_lock) = bind_unix(&socket_path).await?;
@@ -106,7 +101,7 @@ impl Server {
             feed_timing: FeedTiming::default(),
             deliverer,
             notifiers,
-            waiting,
+            notify_timing: config.notify_timing(),
         })
     }
 
@@ -152,9 +147,14 @@ impl Server {
             self.store.clone(),
             stopped.clone(),
         ));
-        let notifications = self
-            .waiting
-            .map(|waiting| tokio::spawn(notify::run(self.notifiers, waiting, stopped.clone())));
+        let notifications = (!self.notifiers.is_empty()).then(|| {
+            tokio::spawn(notify::run(
+                self.notifiers,
+                self.notify_timing,
+                self.store.clone(),
+                stopped.clone(),
+            ))
+        });
         let app = http::router(http::AppState {
             store: self.store,
             shutdown: stopped.clone(),

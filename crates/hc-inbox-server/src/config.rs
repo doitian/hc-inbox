@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use hc_inbox_proto::endpoint;
+use jiff::SignedDuration;
 use serde::Deserialize;
 
 pub use crate::forward::{ForwardConfig, MatchConfig};
@@ -37,6 +38,12 @@ pub struct Config {
     /// The `[[notify]]` methods that tell the user a message is waiting for them.
     #[serde(rename = "notify")]
     pub notifies: Vec<NotifyConfig>,
+    /// How long a message is pending before a notification tells of it, such as `15m` (the default) or `1h 30m`.
+    #[serde(deserialize_with = "duration")]
+    pub notify_after: Option<SignedDuration>,
+    /// The least time between two notifications of one method. Defaults to `5m`.
+    #[serde(deserialize_with = "duration")]
+    pub notify_interval: Option<SignedDuration>,
     /// The hc program that delivers to `hc` addresses. Defaults to `$HC_INBOX_HC`, else `hc` on the `PATH`.
     pub hc: Option<PathBuf>,
     /// The hc-bot program that delivers to `bot` addresses. Defaults to `hc-bot` on the `PATH`.
@@ -118,6 +125,15 @@ pub enum Split {
 }
 
 impl Config {
+    /// `notify_after` and `notify_interval`, with their defaults.
+    pub fn notify_timing(&self) -> crate::notify::Timing {
+        let default = crate::notify::Timing::default();
+        crate::notify::Timing {
+            after: self.notify_after.unwrap_or(default.after),
+            interval: self.notify_interval.unwrap_or(default.interval),
+        }
+    }
+
     pub fn default_path() -> Result<PathBuf> {
         Ok(endpoint::config_dir()?.join("server.toml"))
     }
@@ -293,6 +309,20 @@ impl FeedConfig {
             }
         })
     }
+}
+
+/// A duration such as `15m`, `90s` or `PT1H`, not negative.
+fn duration<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<SignedDuration>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    let duration: SignedDuration = text
+        .parse()
+        .map_err(|err| serde::de::Error::custom(format!("{text:?} is not a duration: {err}")))?;
+    if duration.is_negative() {
+        return Err(serde::de::Error::custom(format!("{text:?} is negative")));
+    }
+    Ok(Some(duration))
 }
 
 pub(crate) fn env_var(name: &str) -> Option<String> {

@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use hc_inbox_proto::{Client, Endpoint, Op, PatchRequest, PublishRequest, Status};
-use hc_inbox_server::{Config, Server, notify};
+use hc_inbox_server::{Config, Server};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -34,7 +34,21 @@ struct Inbox {
 impl Inbox {
     /// `config` may use `NOTIFY` for the fake command and `DIR` for the test's folder.
     async fn start(config: &str) -> Self {
-        let dir = tempfile::Builder::new().prefix("hcn").tempdir().unwrap();
+        Self::start_in(
+            tempfile::Builder::new().prefix("hcn").tempdir().unwrap(),
+            config,
+        )
+        .await
+    }
+
+    /// Stops the server and starts another on the same database.
+    async fn restart(self, config: &str) -> Self {
+        let _ = self.stop.send(());
+        self.task.await.unwrap().unwrap();
+        Self::start_in(self.dir, config).await
+    }
+
+    async fn start_in(dir: tempfile::TempDir, config: &str) -> Self {
         let notify = dir.path().join("notify");
         std::fs::write(
             &notify,
@@ -111,55 +125,74 @@ fn publish(title: &str) -> PublishRequest {
     }
 }
 
+const TIMING: &str = r#"
+notify_after = "400ms"
+notify_interval = "1500ms"
+"#;
+
+fn digest(stdin: &str) -> (u64, u64, Vec<String>) {
+    let digest: serde_json::Value = serde_json::from_str(stdin).unwrap();
+    let titles = digest["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["title"].as_str().unwrap().to_owned())
+        .collect();
+    (
+        digest["count"].as_u64().unwrap(),
+        digest["new"].as_u64().unwrap(),
+        titles,
+    )
+}
+
 #[tokio::test]
-async fn a_command_runs_once_each_time_a_message_starts_waiting_for_the_user() {
-    let inbox = Inbox::start(
-        r#"
+async fn messages_pending_long_enough_are_told_of_together_at_most_once_an_interval() {
+    let inbox = Inbox::start(&format!(
+        r#"{TIMING}
         [[notify]]
         name = "desktop"
-        command = ["NOTIFY", "-title", "{{ source }}", "-message", "{{ title }}"]
+        command = ["NOTIFY", "desktop", "{{{{ count }}}}"]
 
         [[notify]]
         name = "urgent"
-        command = ["NOTIFY", "urgent", "{{ id }}"]
-        stdin = "{{ body }}"
-        match = { label = "urgent" }
-        "#,
-    )
+        command = ["NOTIFY", "urgent"]
+        stdin = "{{{{ count }}}}:{{% for m in messages %}}{{{{ m.id }}}};{{% endfor %}}"
+        match = {{ label = "urgent" }}
+        "#
+    ))
     .await;
     let client = inbox.client();
 
-    let waiting = client.publish(&publish("Roll back?")).await.unwrap();
-    assert_eq!(waiting.status, Status::Pending);
-    let calls = inbox.wait_for_calls(1).await;
-    assert_eq!(calls[0].0, ["-title", "api", "-message", "Roll back?"]);
-    let sent: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
-    assert_eq!(sent["id"], waiting.id.as_str());
-
+    let started = Instant::now();
+    let first = client.publish(&publish("Roll back?")).await.unwrap();
+    assert_eq!(first.status, Status::Pending);
+    let handled = client.publish(&publish("Answered in time")).await.unwrap();
+    client
+        .patch(
+            &handled.id,
+            &PatchRequest {
+                if_version: handled.version,
+                ops: vec![Op::SetStatus(Status::Done)],
+            },
+        )
+        .await
+        .unwrap();
     let triaged = client
         .publish(&PublishRequest {
             subscribers: vec!["bot:triage".parse().unwrap()],
             labels: vec!["urgent".into()],
-            body: "the deploy failed".into(),
             ..publish("Deploy failed")
         })
         .await
         .unwrap();
     assert_eq!(triaged.status, Status::Triage);
-    let still_pending = client
-        .patch(
-            &waiting.id,
-            &PatchRequest {
-                if_version: waiting.version,
-                ops: vec![
-                    Op::SetStatus(Status::Pending),
-                    Op::SetTitle("Roll back now?".into()),
-                ],
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(still_pending.status, Status::Pending);
+
+    let calls = inbox.wait_for_calls(1).await;
+    let sent_first = Instant::now();
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert_eq!(calls[0].0, ["desktop", "1"]);
+    assert_eq!(digest(&calls[0].1), (1, 1, vec!["Roll back?".to_owned()]));
+
     client
         .patch(
             &triaged.id,
@@ -170,22 +203,50 @@ async fn a_command_runs_once_each_time_a_message_starts_waiting_for_the_user() {
         )
         .await
         .unwrap();
+    client.publish(&publish("Merge?")).await.unwrap();
 
     let calls = inbox.wait_for_calls(3).await;
-    sleep(Duration::from_millis(300)).await;
-    let calls_after = inbox.calls();
-    assert_eq!(calls_after.len(), 3, "{calls_after:?}");
-    let mut titles: Vec<&[String]> = calls[1..].iter().map(|(args, _)| &args[..]).collect();
-    titles.sort();
-    assert_eq!(
-        titles,
-        [
-            &["-title", "api", "-message", "Deploy failed"].map(String::from)[..],
-            &["urgent", &triaged.id].map(String::from)[..],
-        ]
+    assert!(
+        sent_first.elapsed() >= Duration::from_millis(1000),
+        "{:?}",
+        sent_first.elapsed()
     );
+    let desktop = calls[1..]
+        .iter()
+        .find(|(args, _)| args[0] == "desktop")
+        .unwrap();
+    assert_eq!(desktop.0, ["desktop", "3"]);
+    let (count, new, mut titles) = digest(&desktop.1);
+    titles.sort();
+    assert_eq!((count, new), (3, 2));
+    assert_eq!(titles, ["Deploy failed", "Merge?"]);
     let urgent = calls.iter().find(|(args, _)| args[0] == "urgent").unwrap();
-    assert_eq!(urgent.1, "the deploy failed");
+    assert_eq!(urgent.1, format!("1:{};", triaged.id));
+
+    sleep(Duration::from_millis(2000)).await;
+    assert_eq!(inbox.calls().len(), 3, "{:?}", inbox.calls());
+    inbox.stop().await;
+}
+
+#[tokio::test]
+async fn messages_still_pending_after_a_restart_are_told_of_again() {
+    let config = format!(
+        r#"{TIMING}
+        [[notify]]
+        name = "desktop"
+        command = ["NOTIFY"]
+        "#
+    );
+    let inbox = Inbox::start(&config).await;
+    inbox
+        .client()
+        .publish(&publish("Roll back?"))
+        .await
+        .unwrap();
+    inbox.wait_for_calls(1).await;
+    let inbox = inbox.restart(&config).await;
+    let calls = inbox.wait_for_calls(2).await;
+    assert_eq!(digest(&calls[1].1), (1, 1, vec!["Roll back?".to_owned()]));
     inbox.stop().await;
 }
 
@@ -227,10 +288,10 @@ async fn pushover_gets_the_secrets_and_the_rendered_fields() {
     std::fs::write(dir.path().join("user"), "user-key").unwrap();
     std::fs::write(dir.path().join("bad"), "bad").unwrap();
     let inbox = Inbox::start(&format!(
-        r#"
+        r#"{TIMING}
         [[notify]]
         name = "phone"
-        pushover = {{ token_file = "{dir}/token", user_file = "{dir}/user", api_url = "http://{addr}/1/messages.json", title = "hc-inbox: {{{{ source }}}}", priority = 1, sound = "siren" }}
+        pushover = {{ token_file = "{dir}/token", user_file = "{dir}/user", api_url = "http://{addr}/1/messages.json", title = "hc-inbox: {{{{ messages[0].source }}}}", priority = 1, sound = "siren" }}
 
         [[notify]]
         name = "broken"
@@ -264,7 +325,7 @@ async fn pushover_gets_the_secrets_and_the_rendered_fields() {
     assert_eq!(
         phone,
         [
-            ("message", "Deploy failed"),
+            ("message", "1 message waits for you\n- Deploy failed"),
             ("priority", "1"),
             ("sound", "siren"),
             ("title", "hc-inbox: api"),
@@ -302,24 +363,23 @@ async fn a_server_with_an_incomplete_method_does_not_start() {
 }
 
 #[tokio::test]
-async fn a_slow_notifier_neither_holds_up_publishes_nor_runs_without_limit() {
-    let inbox = Inbox::start(
-        r#"
+async fn a_slow_notifier_neither_holds_up_publishes_nor_shutdown() {
+    let inbox = Inbox::start(&format!(
+        r#"{TIMING}
         [[notify]]
         name = "slow"
         command = ["/bin/sh", "-c", "echo started >> DIR/slow.log; exec sleep 10"]
-        "#,
-    )
+        "#
+    ))
     .await;
     let client = inbox.client();
     let started = Instant::now();
-    let count = notify::QUEUE + notify::MAX_SENDS + 50;
-    for n in 0..count {
+    for n in 0..200 {
         client.publish(&publish(&format!("m{n}"))).await.unwrap();
     }
     assert!(
         started.elapsed() < Duration::from_secs(5),
-        "{count} publishes took {:?}",
+        "200 publishes took {:?}",
         started.elapsed()
     );
     let running = || {
@@ -327,9 +387,9 @@ async fn a_slow_notifier_neither_holds_up_publishes_nor_runs_without_limit() {
             .map(|log| log.lines().count())
             .unwrap_or(0)
     };
-    until("the first notifications", || running() >= notify::MAX_SENDS).await;
+    until("the notification", || running() >= 1).await;
     sleep(Duration::from_millis(500)).await;
-    assert_eq!(running(), notify::MAX_SENDS);
+    assert_eq!(running(), 1);
     let stopping = Instant::now();
     inbox.stop().await;
     assert!(stopping.elapsed() < Duration::from_secs(5));
