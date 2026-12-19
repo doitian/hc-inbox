@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::fs::Permissions;
@@ -13,14 +14,13 @@ use hc_inbox_proto::{
 };
 use jiff::Timestamp;
 use redb::backends::FileBackend;
-use redb::{
-    Builder, Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction,
-};
+use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use ulid::Ulid;
 
 use crate::forward::{self, Rule};
+use crate::purge::Retention;
 
 /// 2 renamed a message's `recipients` to `subscribers`.
 const SCHEMA_VERSION: u64 = 2;
@@ -40,6 +40,10 @@ const DELIVERIES: TableDefinition<u64, &[u8]> = TableDefinition::new("deliveries
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 
 const META_SCHEMA: &str = "schema_version";
+/// The sequence number of the last event, kept once a purge removes events, so a sequence number is never reused.
+const META_LAST_EVENT: &str = "last_event_seq";
+/// When the last purge ran, in Unix seconds.
+const META_LAST_PURGE: &str = "last_purge";
 
 pub const MAX_LIST_LIMIT: usize = 1000;
 
@@ -559,10 +563,7 @@ impl Store {
     /// last event, all from one snapshot: the events after it are the changes `each` didn't see.
     pub fn scan_status(&self, status: Status, mut each: impl FnMut(Message)) -> Result<u64> {
         let txn = self.db.begin_read()?;
-        let last_seq = txn
-            .open_table(EVENTS)?
-            .last()?
-            .map_or(0, |(key, _)| key.value());
+        let last_seq = last_event_seq(&txn.open_table(EVENTS)?, &txn.open_table(META)?)?;
         let index = txn.open_table(BY_STATUS)?;
         let messages = txn.open_table(MESSAGES)?;
         let range = (status.as_str(), i128::MIN, "")..(status.as_str(), i128::MAX, "");
@@ -600,6 +601,73 @@ impl Store {
             }
         }
         Ok(counts)
+    }
+
+    /// Removes the done messages last updated before `before`, with their events and the idempotency keys that name
+    /// them, and records the time it ran. Their feed item ids stay, so a feed that replays a purged item still has it
+    /// dropped, and so do their queued deliveries, which carry their own body. Returns how many messages it removed.
+    pub fn purge(&self, before: Timestamp) -> Result<usize> {
+        let txn = self.db.begin_write()?;
+        let purged = {
+            let mut index = txn.open_table(BY_STATUS)?;
+            let done = Status::Done.as_str();
+            let mut keys: Vec<(i128, String)> = Vec::new();
+            for entry in index.range((done, i128::MIN, "")..(done, before.as_nanosecond(), ""))? {
+                let (key, _) = entry?;
+                let (_, updated, id) = key.value();
+                keys.push((updated, id.to_string()));
+            }
+            let mut messages = txn.open_table(MESSAGES)?;
+            for (updated, id) in &keys {
+                index.remove((done, *updated, id.as_str()))?;
+                messages.remove(id.as_str())?;
+            }
+            let ids: HashSet<String> = keys.into_iter().map(|(_, id)| id).collect();
+
+            let mut meta = txn.open_table(META)?;
+            if !ids.is_empty() {
+                let mut events = txn.open_table(EVENTS)?;
+                let last = last_event_seq(&events, &meta)?;
+                meta.insert(META_LAST_EVENT, last)?;
+                events.retain(|_, value| {
+                    serde_json::from_slice::<EventMessage>(value)
+                        .map_or(true, |event| !ids.contains(&event.message.id))
+                })?;
+                txn.open_table(IDEMPOTENCY)?
+                    .retain(|_, id| !ids.contains(id))?;
+            }
+            let now = (self.now)().as_second().max(0) as u64;
+            meta.insert(META_LAST_PURGE, now)?;
+            ids.len()
+        };
+        txn.commit()?;
+        Ok(purged)
+    }
+
+    /// When [`Store::purge`] last ran.
+    pub fn last_purge(&self) -> Result<Option<Timestamp>> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        Ok(meta
+            .get(META_LAST_PURGE)?
+            .and_then(|value| Timestamp::from_second(value.value() as i64).ok()))
+    }
+
+    /// Purges the done messages older than `retention.after` once `retention.interval` has passed since the last
+    /// purge, or at once when none ran yet. Returns how many messages it removed, or `None` when no purge was due.
+    pub fn purge_if_due(&self, retention: Retention) -> Result<Option<usize>> {
+        let now = (self.now)();
+        let due = match self.last_purge()? {
+            None => true,
+            Some(last) => last
+                .checked_add(retention.interval)
+                .is_ok_and(|next| next <= now),
+        };
+        if !due {
+            return Ok(None);
+        }
+        let before = now.checked_sub(retention.after).unwrap_or(Timestamp::MIN);
+        self.purge(before).map(Some)
     }
 
     /// `change` edits the message and names the history event, or returns `None` when it
@@ -669,7 +737,7 @@ impl Store {
             }
 
             let mut events = txn.open_table(EVENTS)?;
-            let mut seq = last_key(&events)?;
+            let mut seq = last_event_seq(&events, &txn.open_table(META)?)?;
             let summary = message.summary();
             for change in changes {
                 seq += 1;
@@ -723,14 +791,33 @@ fn init(db: &Database) -> Result<u64> {
         txn.open_table(FEED_ITEMS)?;
         txn.open_table(DELIVERIES)?;
         let events = txn.open_table(EVENTS)?;
-        last_key(&events)?
+        last_event_seq(&events, &meta)?
     };
     txn.commit()?;
     Ok(last_seq)
 }
 
-fn last_key(table: &Table<u64, &[u8]>) -> Result<u64> {
+fn last_key(table: &impl ReadableTable<u64, &'static [u8]>) -> Result<u64> {
     Ok(table.last()?.map(|(key, _)| key.value()).unwrap_or(0))
+}
+
+fn last_event_seq(
+    events: &impl ReadableTable<u64, &'static [u8]>,
+    meta: &impl ReadableTable<&'static str, u64>,
+) -> Result<u64> {
+    let kept = meta.get(META_LAST_EVENT)?.map_or(0, |value| value.value());
+    Ok(last_key(events)?.max(kept))
+}
+
+/// The id of an event's message, without reading the rest of it.
+#[derive(Deserialize)]
+struct EventMessage {
+    message: MessageId,
+}
+
+#[derive(Deserialize)]
+struct MessageId {
+    id: String,
 }
 
 fn reply_command(id: &str) -> String {
@@ -816,6 +903,7 @@ mod tests {
 
     use super::*;
     use hc_inbox_proto::{AddressKind, Answer, Question, ReviewRequest};
+    use jiff::SignedDuration;
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
@@ -1907,5 +1995,162 @@ mod tests {
             [("hc:t6".into(), false)],
             "an address removed in the same patch is sent nothing"
         );
+    }
+
+    const DAY: i64 = 24 * 60 * 60;
+
+    fn days(n: i64) -> Timestamp {
+        Timestamp::from_second(1_800_000_000 + n * DAY).unwrap()
+    }
+
+    #[test]
+    fn a_purge_removes_done_messages_updated_before_it_with_their_events_and_keys() {
+        static NOW: AtomicI64 = AtomicI64::new(0);
+        fn clock() -> Timestamp {
+            Timestamp::from_second(NOW.load(AtomicOrdering::SeqCst)).unwrap()
+        }
+        let (_dir, mut store) = store();
+        store.now = clock;
+        NOW.store(days(0).as_second(), AtomicOrdering::SeqCst);
+        let (old, _) = store
+            .publish(PublishRequest {
+                title: "old".into(),
+                idempotency_key: Some("k".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        finish(&store, &old.id, true);
+        let open = publish(&store, "still pending");
+        let recent = publish(&store, "recent");
+        NOW.store(days(40).as_second(), AtomicOrdering::SeqCst);
+        finish(&store, &recent.id, false);
+
+        assert_eq!(store.purge(days(30)).unwrap(), 1);
+        assert!(matches!(store.get(&old.id), Err(StoreError::NotFound(_))));
+        assert_eq!(store.get(&open.id).unwrap().status, Status::Pending);
+        assert_eq!(store.get(&recent.id).unwrap().status, Status::Done);
+        let events = store.events_after(0, 100).unwrap();
+        assert!(events.iter().all(|event| event.message.id != old.id));
+        assert!(events.iter().any(|event| event.message.id == open.id));
+        let counts = store.counts().unwrap();
+        assert_eq!((counts.pending, counts.done), (1, 1));
+        assert_eq!(store.last_purge().unwrap(), Some(days(40)));
+
+        let (again, created) = store
+            .publish(PublishRequest {
+                title: "again".into(),
+                idempotency_key: Some("k".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(created, "the purged message's key is free again");
+        assert_ne!(again.id, old.id);
+    }
+
+    #[test]
+    fn a_purged_feed_item_is_still_dropped_when_replayed() {
+        let (_dir, store) = store();
+        let item = |title: &str| {
+            store.publish_feed_item(
+                "hooks",
+                Some("a"),
+                None,
+                PublishRequest {
+                    title: title.into(),
+                    source: Some("feed:hooks".into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let message = item("first").unwrap().unwrap();
+        finish(&store, &message.id, true);
+        assert_eq!(store.purge(Timestamp::MAX).unwrap(), 1);
+        assert_eq!(item("replayed").unwrap(), None);
+    }
+
+    #[test]
+    fn a_purge_never_lets_a_sequence_number_be_reused() {
+        let (dir, store) = store();
+        let message = publish(&store, "last change");
+        finish(&store, &message.id, true);
+        let last = store.last_seq();
+        assert_eq!(store.purge(Timestamp::MAX).unwrap(), 1);
+        assert!(store.events_after(0, 100).unwrap().is_empty());
+        drop(store);
+
+        let store = Store::open(&dir.path().join("inbox.redb")).unwrap();
+        assert_eq!(store.last_seq(), last);
+        let mut seen = Vec::new();
+        assert_eq!(
+            store
+                .scan_status(Status::Done, |m| seen.push(m.id))
+                .unwrap(),
+            last
+        );
+        publish(&store, "next");
+        let events = store.events_after(0, 100).unwrap();
+        assert_eq!(events[0].seq, last + 1);
+        assert_eq!(store.last_seq(), last + 1);
+    }
+
+    #[test]
+    fn a_delivery_queued_for_a_purged_message_is_recorded_without_it() {
+        let (_dir, store) = store();
+        let (message, _) = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                subscribers: vec![Address::new(AddressKind::Hc, "t6")],
+                ..Default::default()
+            })
+            .unwrap();
+        finish(&store, &message.id, true);
+        let queued = store.deliveries().unwrap();
+        assert!(!queued.is_empty());
+        assert_eq!(store.purge(Timestamp::MAX).unwrap(), 1);
+        for delivery in queued {
+            store
+                .record_attempt(delivery.seq, Outcome::Delivered)
+                .unwrap();
+        }
+        assert!(store.deliveries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn purges_come_once_per_interval_and_their_time_survives_a_reopen() {
+        static NOW: AtomicI64 = AtomicI64::new(0);
+        fn clock() -> Timestamp {
+            Timestamp::from_second(NOW.load(AtomicOrdering::SeqCst)).unwrap()
+        }
+        let set = |day| NOW.store(days(day).as_second(), AtomicOrdering::SeqCst);
+        let retention = Retention {
+            after: SignedDuration::from_hours(30 * 24),
+            interval: SignedDuration::from_hours(7 * 24),
+        };
+        let (dir, mut store) = store();
+        store.now = clock;
+        set(0);
+        let message = publish(&store, "done");
+        finish(&store, &message.id, true);
+        assert_eq!(
+            store.purge_if_due(retention).unwrap(),
+            Some(0),
+            "none ran yet"
+        );
+        set(6);
+        assert_eq!(store.purge_if_due(retention).unwrap(), None);
+        drop(store);
+
+        let mut store = Store::open(&dir.path().join("inbox.redb")).unwrap();
+        store.now = clock;
+        assert_eq!(store.purge_if_due(retention).unwrap(), None);
+        set(7);
+        assert_eq!(
+            store.purge_if_due(retention).unwrap(),
+            Some(0),
+            "kept for 30 days"
+        );
+        set(31);
+        assert_eq!(store.purge_if_due(retention).unwrap(), Some(1));
+        assert!(store.get(&message.id).is_err());
     }
 }
