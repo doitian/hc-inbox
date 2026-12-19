@@ -1,20 +1,24 @@
-//! `--on MACHINE`: runs this command, without `--on`, with `hc-inbox-cli` on that machine
-//! through `hc exec`, and hands back what it wrote and its exit code. `hc exec` returns the output
-//! once the command ends and ends it after [`TIMEOUT_SECS`].
+//! `--on MACHINE`: runs this command, without `--on`, with `hc-inbox-cli` on that machine, its
+//! stdin, stdout and stderr connected to this one's as it runs, and exits with its exit code.
+//!
+//! `hc exec` hands output back only once the command ends, and hc streams only terminals, so
+//! the command goes the way hc itself reaches the machine, as `hc machine ls` records it: `ssh
+//! TARGET LINE`, or with `via` the target command with the line as its last argument. The
+//! program it runs there is the `hc-inbox-cli` that machine's hc finds on its `PATH`.
 
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
-use anyhow::{Context as _, Result, bail};
-use hc_inbox_proto::machine::{self, LOCAL, Target};
+use anyhow::{Context as _, Result, anyhow, bail};
+use hc_inbox_proto::machine::{self, LOCAL, Machine, Target};
 use hc_inbox_proto::remote::{self, PROGRAM};
 
-/// The longest `hc exec` allows.
-pub const TIMEOUT_SECS: u64 = 600;
+/// The ssh to run, when it is not `ssh` on `PATH`.
+pub const SSH_ENV: &str = "HC_INBOX_SSH";
 
 /// The one machine `--on` names: `None` for this one.
-pub fn target(on: &str) -> Result<Option<String>> {
+pub fn target(on: &str) -> Result<Option<Machine>> {
     let name = on.trim();
     if name.is_empty() || name.contains(',') || name.starts_with('!') {
         bail!("--on takes one machine, such as --on d7l, not {on:?}");
@@ -22,8 +26,10 @@ pub fn target(on: &str) -> Result<Option<String>> {
     if name == LOCAL {
         return Ok(None);
     }
-    match machine::resolve(&machine::hc_program(), &[name.to_string()])?.as_slice() {
-        [Target::Remote(name)] => Ok(Some(name.clone())),
+    let hc = machine::hc_program();
+    let machines = machine::machines(&hc)?;
+    match machine::select(&[name.to_string()], &machines)?.as_slice() {
+        [Target::Remote(name)] => Ok(machines.into_iter().find(|m| &m.name == name)),
         _ => Ok(None),
     }
 }
@@ -57,51 +63,92 @@ pub fn without_on(args: impl IntoIterator<Item = OsString>) -> Result<Vec<OsStri
     Ok(kept)
 }
 
-/// Runs `args` on `machine` and passes on what it wrote, feeding it stdin when `stdin` is set
-/// (`hc exec -i` waits for its end before starting the command).
-pub fn run(machine: &str, args: &[OsString], stdin: bool) -> Result<ExitCode> {
-    let hc = machine::hc_program();
-    let mut command = Command::new(&hc);
-    command
-        .args(["exec", "--on", machine, "--timeout"])
-        .arg(TIMEOUT_SECS.to_string());
-    if stdin {
-        command.arg("-i");
+/// `word` quoted for a POSIX shell.
+fn quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// The shell line that runs `program` with `args` there.
+fn line(program: &str, args: &[OsString]) -> Result<String> {
+    let mut words = vec![quote(program)];
+    for arg in args {
+        let arg = arg
+            .to_str()
+            .ok_or_else(|| anyhow!("{arg:?} is not UTF-8, which a shell line there needs"))?;
+        words.push(quote(arg));
     }
-    let output = command
-        .arg("--")
-        .arg(PROGRAM)
-        .args(args)
+    Ok(words.join(" "))
+}
+
+/// `host` and `-p PORT` from an ssh target like hc's `user@host:2222`.
+fn ssh_target(target: &str) -> (Vec<String>, String) {
+    if let Some((host, port)) = target.rsplit_once(':')
+        && !host.contains(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (vec!["-p".into(), port.into()], host.into());
+    }
+    (Vec::new(), target.into())
+}
+
+/// The command that runs `line` on `machine`.
+fn command(machine: &Machine, line: &str) -> Result<Command> {
+    let target = machine
+        .target
+        .as_deref()
+        .ok_or_else(|| anyhow!("hc machine ls gives no target for {}", machine.name))?;
+    if machine.via {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("{target} \"$1\""), "sh", line]);
+        return Ok(command);
+    }
+    let ssh = std::env::var_os(SSH_ENV)
+        .filter(|ssh| !ssh.is_empty())
+        .map_or_else(|| PathBuf::from("ssh"), PathBuf::from);
+    let (options, host) = ssh_target(target);
+    let mut command = Command::new(ssh);
+    command.arg("-T").args(options).arg(host).arg(line);
+    Ok(command)
+}
+
+/// The `hc-inbox-cli` that `machine`'s hc finds.
+fn program(machine: &str) -> Result<String> {
+    let hc = machine::hc_program();
+    let output = Command::new(&hc)
+        .args(["exec", "--on", machine, "--", "sh", "-c"])
+        .arg(format!("command -v {PROGRAM}"))
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("cannot run {}", hc.display()))?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !path.is_empty() && output.status.success() {
+        return Ok(path);
+    }
+    let stderr = remote::hc_error(&String::from_utf8_lossy(&output.stderr));
+    if stderr.is_empty() {
+        bail!("{PROGRAM} is not installed on {machine}");
+    }
+    bail!("cannot find {PROGRAM} on {machine}: {stderr}")
+}
+
+/// Runs `args` on `machine` and exits as it does, passing stdin on when `stdin` is set.
+pub fn run(machine: &Machine, args: &[OsString], stdin: bool) -> Result<ExitCode> {
+    let line = line(&program(&machine.name)?, args)?;
+    let mut command = command(machine, &line)?;
+    let status = command
         .stdin(if stdin {
             Stdio::inherit()
         } else {
             Stdio::null()
         })
-        .output()
-        .with_context(|| format!("cannot run {}", hc.display()))?;
-    io::stdout().write_all(&output.stdout)?;
-    io::stdout().flush()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let error = remote::hc_error(&stderr);
-    if error != stderr.trim() {
-        // hc's own error, as JSON: the command didn't run there.
-        eprintln!("hc-inbox-cli: cannot run it on {machine}: {error}");
-    } else {
-        io::stderr().write_all(&output.stderr)?;
+        .status()
+        .with_context(|| format!("cannot reach {}", machine.name))?;
+    let code = status.code().unwrap_or(1);
+    if code == 255 && !machine.via {
+        eprintln!("hc-inbox-cli: ssh to {} ended with 255", machine.name);
     }
-    let code = output.status.code().unwrap_or(1);
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
-}
-
-/// `triage` on another machine gets its actions all at once, so they must come from a pipe.
-pub fn check_triage(triage: bool) -> Result<()> {
-    if triage && io::stdin().is_terminal() {
-        bail!(
-            "triage on another machine reads its actions from a pipe, such as \
-             printf 'd\\n' | hc-inbox-cli --on MACHINE triage"
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -136,6 +183,42 @@ mod tests {
         for on in ["a,b", "!a", " "] {
             assert!(target(on).is_err(), "{on}");
         }
-        assert_eq!(target("local").unwrap(), None);
+        assert!(target("local").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_line_keeps_every_argument_whole() {
+        let line = line(
+            "/bin/hc-inbox-cli",
+            &args(&["publish", "--title", "it's $HOME `x`"]),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            r"'/bin/hc-inbox-cli' 'publish' '--title' 'it'\''s $HOME `x`'"
+        );
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                &format!("printf '%s\\n' {}", &line[line.find(' ').unwrap()..]),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "publish\n--title\nit's $HOME `x`\n"
+        );
+    }
+
+    #[test]
+    fn an_ssh_target_with_a_port_becomes_p() {
+        assert_eq!(
+            ssh_target("can@10.0.0.7:2222"),
+            (
+                vec!["-p".to_string(), "2222".to_string()],
+                "can@10.0.0.7".into()
+            )
+        );
+        assert_eq!(ssh_target("vps"), (Vec::new(), "vps".into()));
     }
 }

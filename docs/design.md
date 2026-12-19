@@ -404,18 +404,20 @@ the 1000 most recently updated messages in `triage` (the API's largest list), an
 ## Other machines
 
 The servers listen only on their own machine. `hc-inbox-cli` and `hc-inbox-tui` use this machine's by default and reach
-another machine's, one that `hc machine ls` lists as `connected`, by running `hc-inbox-cli` there through `hc exec`.
-The `hc` they run is `$HC_INBOX_HC`, else `hc` (the TUI's `--hc` too). An unknown or unconnected machine is an error
-naming it.
+another machine's, one that `hc machine ls` lists as `connected`, by running `hc-inbox-cli` there. The `hc` they run
+is `$HC_INBOX_HC`, else `hc` (the TUI's `--hc` too). An unknown or unconnected machine is an error naming it.
 
-**The CLI** takes one machine: `hc-inbox-cli --on d7l <command>` runs the same command, without `--on`, as
-`hc exec --on d7l --timeout 600 [-i] -- hc-inbox-cli <command>`, and passes on its stdout, stderr and exit code;
-`--on local` runs it here. Everything happens there: relative paths, `--review-*` requests and `$HC_TERMINAL_ID` (which
-`hc exec` does not carry, so messages and replies go out without an hc sender) are that machine's. `-i` is given, so
-stdin goes along, when an argument is `-` or the command is `triage`, whose actions must then come from a pipe (`hc exec
--i` reads stdin to its end first). `hc exec` hands the output back when the command ends and ends it after ten minutes,
-so `watch` there should use `--count`. An error of hc's own, such as an unreachable machine, is shown as
-`cannot run it on d7l: …`.
+**The CLI** takes one machine: `hc-inbox-cli --on d7l <command>` runs the same command, without `--on`, with
+`hc-inbox-cli` there, and streams its stdout and stderr back as it runs, then exits with its exit code; `--on local`
+runs it here. `--on` may be given once, and what follows `--` is passed on as it is. `hc exec` hands output back only
+when the command ends, and hc streams only terminals, so the command goes the way hc reaches the machine, as `hc
+machine ls --json` records it: `ssh -T [-p PORT] TARGET LINE` for an ssh target (`$HC_INBOX_SSH`, else `ssh`), or the
+`--via` command with the line as its last argument. The line is the quoted command for the `hc-inbox-cli` that
+`hc exec --on d7l -- sh -c 'command -v hc-inbox-cli'` finds there; an error of hc's own, such as a machine hc can't
+run anything on, is shown as `cannot find hc-inbox-cli on d7l: …`. Everything happens there: relative paths,
+`--review-*` requests and `$HC_TERMINAL_ID` (not carried, so messages and replies go out without an hc sender) are that
+machine's. Stdin goes along when the parsed command reads it: a `-` for `--body`, `--payload` or `--text`, `triage`, or
+the hidden `api call --input`; otherwise it is closed.
 
 **The TUI** takes several, with the selector rules of `hcs`: each `--on` value is a comma-separated list of machine
 names, the flag repeats, `!NAME` leaves a machine out, and `local` is this one. Without `--on` it follows `local`; with
@@ -734,4 +736,5 @@ After step 1, steps 2, 3 and 5 can run in parallel; 4 follows 3 and 7 follows 2.
 Integrations with particular services live in bots (a SOUL.md plus the agent's MCP servers), not in server code. The
 exceptions are the [notifications](#notifications) that tell the user something waits for them: a command, or Pushover.
 Multiple users are out of scope: one person. Each server serves its own machine; another machine's is reached only
-through `hc exec` (see [Other machines](#other-machines)), never over the network directly (feeds may be remote).
+by running `hc-inbox-cli` there, the way hc reaches it (see [Other machines](#other-machines)), never over the network
+directly (feeds may be remote).

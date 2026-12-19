@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -629,45 +630,68 @@ async fn a_bot_triages_a_forwarded_message_and_the_answer_comes_back() {
     assert_eq!(reply["text"], "Rolled back.");
 }
 
-/// An `hc` that knows the machines d7l (connected, its server at `remote`) and off
-/// (unreachable), and runs `hc exec --on d7l` here, as the real one would run it there: without
-/// this terminal's id, and with stdin only for `-i`. Each run's arguments go to `calls`.
+/// An `hc` that knows the machines d7l (connected, its server at `remote`, reached with the
+/// stub `ssh` in `dir` at `you@d7l-host:2222`), box (the same, through a `--via` command), off
+/// (connected, but its hc can't run anything) and down (unreachable). The `ssh` runs the line
+/// here, as the real one would run it there: without this terminal's id. Each run's arguments
+/// go to `calls`, after `-i ` when stdin came along.
 fn stub_hc(dir: &Path, remote: &Path) -> PathBuf {
     let path = dir.join("hc");
     let cli_dir = Path::new(env!("CARGO_BIN_EXE_hc-inbox-cli"))
         .parent()
         .unwrap();
-    let script = format!(
+    let env = format!(
+        "PATH='{}':/usr/bin:/bin HC_INBOX_SOCKET='{}' HC_TERMINAL_ID=",
+        cli_dir.display(),
+        remote.display()
+    );
+    let log = dir.join("calls");
+    let ssh = dir.join("ssh");
+    let hc = format!(
         r#"#!/bin/sh
 case "$1" in
 machine)
-  printf '%s\n' '{{"machines":[{{"name":"d7l","state":"connected"}},{{"name":"off","state":"connected"}},{{"name":"down","state":"unreachable","why":"ssh timed out"}}]}}'
+  printf '%s\n' '{{"machines":[{{"name":"d7l","state":"connected","target":"you@d7l-host:2222","via":false}},{{"name":"box","state":"connected","target":"{ssh} -T via-host","via":true}},{{"name":"off","state":"connected","target":"off","via":false}},{{"name":"down","state":"unreachable","why":"ssh timed out","target":"down","via":false}}]}}'
   ;;
 exec)
   shift
-  [ "$1" = --on ] || exit 9
   machine=$2
   shift 2
   [ "$1" = --timeout ] && shift 2
   input=
   if [ "$1" = -i ]; then shift; input='-i '; else exec < /dev/null; fi
   [ "$1" = -- ] && shift
-  if [ "$machine" != d7l ]; then
-    echo '{{"error":{{"hint":"","kind":"unreachable","message":"cannot reach '"$machine"'"}}}}' >&2
+  if [ "$machine" = off ]; then
+    echo '{{"error":{{"hint":"","kind":"unreachable","message":"cannot reach off"}}}}' >&2
     exit 4
   fi
   echo "$input$@" >> '{log}'
-  PATH='{cli_dir}':/usr/bin:/bin HC_INBOX_SOCKET='{remote}' HC_TERMINAL_ID= exec "$@"
+  {env} exec "$@"
   ;;
 *) exit 9 ;;
 esac
 "#,
-        log = dir.join("calls").display(),
-        cli_dir = cli_dir.display(),
-        remote = remote.display(),
+        ssh = ssh.display(),
+        log = log.display(),
     );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ssh_script = format!(
+        r#"#!/bin/sh
+echo "ssh $*" >> '{log}'
+for line; do :; done
+input=
+[ -p /dev/stdin ] && input='-i '
+eval "set -- $line"
+program=$1
+shift
+echo "$input$(basename "$program") $*" >> '{log}'
+{env} exec "$program" "$@"
+"#,
+        log = log.display(),
+    );
+    for (file, script) in [(&path, hc), (&ssh, ssh_script)] {
+        std::fs::write(file, script).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     path
 }
 
@@ -692,9 +716,16 @@ impl TwoMachines {
         }
     }
 
-    async fn run(&self, args: &[&str], input: Option<&str>) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = self.local.command(args);
-        command.env("HC_INBOX_HC", &self.hc);
+        command
+            .env("HC_INBOX_HC", &self.hc)
+            .env("HC_INBOX_SSH", self.dir.path().join("ssh"));
+        command
+    }
+
+    async fn run(&self, args: &[&str], input: Option<&str>) -> Output {
+        let mut command = self.command(args);
         let input = input.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             command
@@ -783,6 +814,19 @@ async fn on_another_machine_the_command_runs_there() {
     assert_eq!(listed.len(), 1);
     assert!(!machines.calls().contains("--on"), "{}", machines.calls());
     assert!(
+        machines.calls().contains("ssh -T -p 2222 you@d7l-host '"),
+        "{}",
+        machines.calls()
+    );
+    let via: Vec<Message> =
+        serde_json::from_str(&machines.ok(&["--on", "box", "list", "--json"]).await).unwrap();
+    assert_eq!(via.len(), 1, "a --via machine runs it through its command");
+    assert!(
+        machines.calls().contains("ssh -T via-host '"),
+        "{}",
+        machines.calls()
+    );
+    assert!(
         machines
             .ok(&["--on", "local", "list"])
             .await
@@ -862,7 +906,7 @@ async fn on_takes_one_reachable_machine() {
         ("!local", "--on takes one machine"),
         ("nope", "unknown machine \"nope\""),
         ("down", "is unreachable: ssh timed out"),
-        ("off", "cannot run it on off: cannot reach off"),
+        ("off", "cannot find hc-inbox-cli on off: cannot reach off"),
     ] {
         let stderr = machines.fails(&["--on", on, "list"]).await;
         assert!(stderr.contains(error), "{on}: {stderr}");
@@ -953,4 +997,55 @@ async fn another_machines_api_answers_through_hc_exec() {
             .contains("cannot reach the hc-inbox server on d7l"),
         "{err}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_machines_output_streams_while_it_runs() {
+    let machines = TwoMachines::start().await;
+    let mut child = machines
+        .command(&["--on", "d7l", "watch"])
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let first = tokio::task::spawn_blocking(move || {
+        BufReader::new(stdout).lines().next().unwrap().unwrap()
+    });
+    // The watch there reads the last sequence number before it follows; wait for it to start.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !machines.calls().contains("hc-inbox-cli watch") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{}",
+            machines.calls()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let message = machines
+        .remote
+        .client()
+        .publish(&hc_inbox_proto::PublishRequest {
+            title: "Live".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let line = timeout(Duration::from_secs(10), first)
+        .await
+        .expect("the first event arrives while the watch runs")
+        .unwrap();
+    let event: Event = serde_json::from_str(&line).unwrap();
+    assert_eq!(event.message.id, message.id);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the watch there is still running"
+    );
+    // As ctrl-c would, end the ssh and the watch it runs along with this one.
+    Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap();
+    child.wait().unwrap();
 }

@@ -154,6 +154,6 @@ resumes after a `seq` you saw. Filter with `--status`, `--subscriber`, `--source
 ## Another machine's inbox
 
 `--on MACHINE` runs the command on another machine that hc reaches (`hc machine ls`), with its
-own hc-inbox server, and prints what it printed there once it ends. Paths and review requests
-are that machine's, and messages you publish there have no sender, since that server can't
-reach your terminal. `hc exec` ends it after ten minutes, so give `watch` there a `--count`.
+own hc-inbox server, and prints what it prints there as it runs, `watch` included. Paths and
+review requests are that machine's, and messages you publish there have no sender, since that
+server can't reach your terminal.

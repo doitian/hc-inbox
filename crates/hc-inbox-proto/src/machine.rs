@@ -48,6 +48,12 @@ pub struct Machine {
     pub state: String,
     #[serde(default)]
     pub why: Option<String>,
+    /// How hc reaches it: an ssh target, or with `via` a command that runs a shell line there,
+    /// given as its last argument.
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub via: bool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -212,6 +218,8 @@ mod tests {
             name: name.into(),
             state: state.into(),
             why: (state != "connected").then(|| "ssh timed out".into()),
+            target: Some(name.into()),
+            via: false,
         }
     }
 

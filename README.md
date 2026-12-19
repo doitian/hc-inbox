@@ -262,9 +262,10 @@ Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from`
 `--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
 attach a plannotator-tui review request; the last two need `$HC_TERMINAL_ID`, whose agent gets the feedback.
 
-`--on d7l` runs the command on that machine instead (one `hc machine ls` lists), with `hc-inbox-cli` there through
-`hc exec`, and hands back its output and exit code once it ends (`hc exec` ends it after ten minutes). Paths, review
-requests and `$HC_TERMINAL_ID` are that machine's; stdin goes along for a `-` value and for `triage`. See
+`--on d7l` runs the command on that machine instead (one `hc machine ls` lists), with `hc-inbox-cli` there, reached
+the way hc reaches it (ssh, or its `--via` command), and streams its output back as it runs, then exits with its exit
+code; `hc-inbox-cli --on d7l watch` shows each event as it happens. Paths, review requests and `$HC_TERMINAL_ID` are
+that machine's; stdin goes along for a `-` value and for `triage`. See
 [Other machines](docs/design.md#other-machines).
 
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, wait for answers,

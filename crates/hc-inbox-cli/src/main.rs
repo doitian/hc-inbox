@@ -30,7 +30,8 @@ Environment:
   HC_INBOX_URL     use the server's TCP listener instead, as http://host:port
   HC_INBOX_TOKEN   the bearer token for HC_INBOX_URL
   HC_TERMINAL_ID   this agent's hc terminal: the default sender of publish and reply
-  HC_INBOX_HC      the hc that runs the command on another machine for --on (default: hc)";
+  HC_INBOX_HC      the hc that lists the machines for --on (default: hc)
+  HC_INBOX_SSH     the ssh that reaches them (default: ssh)";
 
 /// Publish, read, update and answer hc-inbox messages.
 #[derive(Debug, Parser)]
@@ -49,9 +50,9 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
     /// Run the command on this machine instead, one that `hc machine ls` lists (default:
-    /// local). It runs with hc-inbox-cli there, through hc exec, which hands back its output
-    /// when it ends and ends it after 10 minutes; paths, $HC_TERMINAL_ID and review requests
-    /// are that machine's
+    /// local), with hc-inbox-cli there, reached as hc reaches it (ssh or its --via command);
+    /// its output streams back as it runs. Paths, $HC_TERMINAL_ID and review requests are that
+    /// machine's
     #[arg(long, global = true, value_name = "MACHINE")]
     on: Option<String>,
     #[command(subcommand)]
@@ -338,12 +339,10 @@ fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     if let Some(on) = &cli.on {
-        let triage = matches!(cli.command, Some(Command::Triage(_)));
         let forwarded = forward::without_on(std::env::args_os().skip(1)).and_then(|args| {
             let Some(machine) = forward::target(on)? else {
                 return Ok(None);
             };
-            forward::check_triage(triage)?;
             let stdin = cli.command.as_ref().is_some_and(Command::reads_stdin);
             forward::run(&machine, &args, stdin).map(Some)
         });
