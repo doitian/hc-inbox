@@ -1322,6 +1322,41 @@ fn the_slack_triage_example_is_a_bot() {
     }
 }
 
+#[test]
+fn the_bot_creator_example_is_a_bot() {
+    let env = Env::new();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/bots/bot-creator");
+    env.ok(&["new", "bot-creator", "--from", example.to_str().unwrap()]);
+
+    let show: serde_json::Value =
+        serde_json::from_str(&env.ok(&["show", "bot-creator", "--json"])).unwrap();
+    assert_eq!(
+        show["command"],
+        serde_json::json!([
+            "claude",
+            "--add-dir",
+            "..",
+            "--model",
+            "opus",
+            "--effort",
+            "high",
+            "--permission-mode",
+            "auto"
+        ])
+    );
+    assert_eq!(show["cwd"], env.bot_dir("bot-creator").to_str().unwrap());
+    let soul = show["soul"].as_str().unwrap();
+    for needed in [
+        "\\[hc-inbox]",
+        "publish --to user --from bot:bot-creator --status pending",
+        "hc-bot new <name> --",
+        "resume = [\"--session\", \"{session}\"]",
+        "--flag=\"$(cat \"$d/name\")\"",
+    ] {
+        assert!(soul.contains(needed), "SOUL.md should mention {needed}");
+    }
+}
+
 fn renames(tab: &str, name: &str) -> Vec<Vec<String>> {
     let args = |id: &str, name: &str| serde_json::json!({ "id": id, "name": name }).to_string();
     vec![

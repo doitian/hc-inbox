@@ -374,6 +374,8 @@ the others, and the commands that take a name refuse them.
 [`crates/hc-bot/examples/triage/SOUL.md`](crates/hc-bot/examples/triage/SOUL.md) is an example triage bot.
 [`examples/bots/slack-triage`](examples/bots/slack-triage/README.md) is a complete bot that triages Slack messages,
 drafts replies for you to pick from in the inbox, and posts your choice in the Slack thread.
+[`examples/bots/bot-creator`](examples/bots/bot-creator/README.md) creates bots: it settles a new bot's name, purpose,
+agent, model and effort with you, then writes its `SOUL.md` and a `bot.toml` that resumes its session after a restart.
 
 ## Terminal inbox
 

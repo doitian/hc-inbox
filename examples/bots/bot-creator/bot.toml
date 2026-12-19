@@ -1,0 +1,5 @@
+# Claude Code, Opus at high effort. --add-dir gives it the folder that holds the bots without making that folder its
+# own, so trusting bot-creator's folder trusts no other bot; it stays first because it takes every argument up to the
+# next flag. No [session]: hc-bot manages Claude Code's session (--session-id, then --resume), so keep -c, -r,
+# --session-id and -p out of the command.
+command = ["claude", "--add-dir", "..", "--model", "opus", "--effort", "high", "--permission-mode", "auto"]

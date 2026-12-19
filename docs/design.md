@@ -456,7 +456,8 @@ hc templates are similar (name, instructions, command). hc-bot keeps its own fol
 label, its own working folder and environment, and lifecycle commands. `hc-bot new --from-template <t>` can import one.
 
 `examples/bots/` holds example bots to copy with `--from`, such as `slack-triage`, which triages Slack messages and
-posts the reply the user picks through a Slack MCP server.
+posts the reply the user picks through a Slack MCP server, and `bot-creator`, which settles a new bot's purpose, agent,
+model and effort with the user and creates it.
 
 ## hc-inbox-cli
 
