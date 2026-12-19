@@ -441,6 +441,8 @@ pub(crate) struct Tracker {
     sent: Vec<Sent>,
     /// When the last notification, of any method, was sent.
     last: Option<Instant>,
+    /// The method whose turn comes first: the one after the method that sent the last notification.
+    turn: usize,
 }
 
 impl Tracker {
@@ -449,6 +451,7 @@ impl Tracker {
             timing,
             sent: whens.iter().map(|_| Sent::default()).collect(),
             last: None,
+            turn: 0,
             whens,
             pending: HashMap::new(),
         }
@@ -535,10 +538,27 @@ impl Tracker {
         })
     }
 
+    /// The first method, in turn, with a notification to send, and its plan; or when to look again. Methods take
+    /// turns: the one after the method that sent the last notification goes first, wrapping in table order, so one
+    /// that always has something new can't keep the others waiting.
+    fn pick(&mut self, now: Timestamp, clock: Instant) -> Option<Result<(usize, Plan), Instant>> {
+        let (methods, turn) = (self.sent.len(), self.turn);
+        let mut wake: Option<Instant> = None;
+        for index in (0..methods).map(|n| (turn + n) % methods) {
+            match self.next(index, now, clock) {
+                Next::Send(plan) => return Some(Ok((index, plan))),
+                Next::Wait(Some(at)) => wake = Some(wake.map_or(at, |wake| wake.min(at))),
+                Next::Wait(None) => {}
+            }
+        }
+        wake.map(Err)
+    }
+
     /// Records how a send of method `done.index` went: the interval, for every method, starts when it was invoked.
     fn finish(&mut self, done: Done) {
         if let Some(at) = done.attempted {
             self.last = Some(at);
+            self.turn = (done.index + 1) % self.sent.len();
         }
         let sent = &mut self.sent[done.index];
         for id in &done.untold {
@@ -629,19 +649,16 @@ pub(crate) async fn run(
 
         let (now, clock) = (Timestamp::now(), Instant::now());
         let mut wake: Option<Instant> = None;
-        for (index, notifier) in notifiers.iter().enumerate() {
-            if !sending.is_empty() {
-                break;
-            }
-            match tracker.next(index, now, clock) {
-                Next::Send(plan) => {
-                    let task = sends.spawn(send(index, notifier.clone(), store.clone(), plan));
+        if sending.is_empty() {
+            match tracker.pick(now, clock) {
+                Some(Ok((index, plan))) => {
+                    let task =
+                        sends.spawn(send(index, notifiers[index].clone(), store.clone(), plan));
                     sending.insert(task.id(), index);
                     started += 1;
-                    wake = None;
                 }
-                Next::Wait(Some(at)) => wake = Some(wake.map_or(at, |wake| wake.min(at))),
-                Next::Wait(None) => {}
+                Some(Err(at)) => wake = Some(at),
+                None => {}
             }
         }
 
@@ -1022,6 +1039,41 @@ mod tests {
             send_at(&mut tracker, 1, at(21), on(base, 21)),
             (1, 1, vec!["msg_b".into()])
         );
+    }
+
+    #[test]
+    fn methods_take_turns_even_when_the_first_always_has_more() {
+        let base = Instant::now();
+        let urgent = Matcher::new(&MatchConfig {
+            label: Some("urgent".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tracker = Tracker::new(vec![all(), urgent], Timing::default());
+        let mut flagged = message("msg_a", "pending");
+        flagged.labels.push("urgent".into());
+        tracker.apply(&flagged, at(0));
+        let pick = |tracker: &mut Tracker, minute: u64| {
+            let Some(Ok((index, plan))) = tracker.pick(at(minute as i64), on(base, minute)) else {
+                panic!("nothing picked at {minute}");
+            };
+            tracker.finish(Done {
+                index,
+                attempted: Some(on(base, minute)),
+                untold: Vec::new(),
+            });
+            (index, plan.told)
+        };
+        assert_eq!(pick(&mut tracker, 15), (0, vec!["msg_a".to_owned()]));
+        tracker.apply(&message("msg_b", "pending"), at(1));
+        tracker.apply(&message("msg_c", "pending"), at(2));
+        assert_eq!(tracker.pick(at(19), on(base, 19)), Some(Err(on(base, 20))));
+        assert_eq!(pick(&mut tracker, 20), (1, vec!["msg_a".to_owned()]));
+        assert_eq!(
+            pick(&mut tracker, 25),
+            (0, vec!["msg_c".to_owned(), "msg_b".to_owned()])
+        );
+        assert_eq!(tracker.pick(at(30), on(base, 30)), None);
     }
 
     fn store() -> (tempfile::TempDir, Arc<Store>) {

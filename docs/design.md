@@ -536,7 +536,9 @@ Notifications are aggregated. Once a message has waited for `notify_after` (defa
 of: it gives the number of pending messages the method matches and lists the 3 that became pending most recently of
 those it tells of for the first time. At most one notification, of any method, goes out per `notify_interval`
 (default 5 minutes): the interval is shared, so when several methods have something to tell, they take turns, one
-per interval, in the order of their tables, and messages that become due meanwhile wait for the method's next turn. A method doesn't notify again of messages
+per interval: the method after the one that sent last goes first, wrapping around in the order of the tables, so a
+method that always has something new can't keep the others waiting. Messages that become due meanwhile wait for
+their method's next turn. A method doesn't notify again of messages
 it told of while they stay pending, and sends nothing when there is nothing new to tell.
 
 ```toml
