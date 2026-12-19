@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## [0.2.0](https://github.com/doitian/hc-inbox/releases/tag/v0.2.0) - 2026-12-19
+
+### Added
+
+- Add mise install task to deploy local binaries and restart the service ([47fcdc7](https://github.com/doitian/hc-inbox/commit/47fcdc772bb51acc256a931797f98f72e945c4c1))
+- Add a Herdr space for bots (#13) ([8f41264](https://github.com/doitian/hc-inbox/commit/8f41264ef621db9e41d56676d784c7992508abfd))
+- Add names for the Herdr bots space and each bot's tab (#14) ([c1dfb63](https://github.com/doitian/hc-inbox/commit/c1dfb63740445adce69aaf7fd17c57d2a5593340))
+- Add a chat box to the TUI that sends text to agents picked with @ (#15) ([53b74a3](https://github.com/doitian/hc-inbox/commit/53b74a36a8b80c7eeca9cc649a5c19c6d6c02715))
+- Add feed templates, title_lines, message urls and a TUI payload view (#17) ([6604593](https://github.com/doitian/hc-inbox/commit/660459372fcac9e4a4c603683210a6b5da121d96))
+- Add pretty-printed JSON bodies and payloads to TUI reviews (#19) ([53023bd](https://github.com/doitian/hc-inbox/commit/53023bd5f2a074122628273376790b5bb8a83a8e))
+- Add --markdown output to hc-inbox-cli list and show (#18) ([2d8298a](https://github.com/doitian/hc-inbox/commit/2d8298a32e4a09d4aaeb7451b78ae6c28f54d241))
+- Add \[\[notify\]\] notifications through a command or Pushover (#20) ([bf386cf](https://github.com/doitian/hc-inbox/commit/bf386cff750830ccb85279c13a258b9e2163656b))
+- Add session resume to hc-bot and an hc-bot reset command (#23) ([b4e3f40](https://github.com/doitian/hc-inbox/commit/b4e3f40c70c53cb74154b00d50afcf04d8042766))
+- Add --on to hc-inbox-cli (one machine, streamed) and hc-inbox-tui (several) (#21) ([5d243b7](https://github.com/doitian/hc-inbox/commit/5d243b7af64f273b7cb3fd06c663d4a32dbd127d))
+- Add question navigation, a tab-to-note box and auto-advance to the tui answer form (#24) ([b56e339](https://github.com/doitian/hc-inbox/commit/b56e3399a5f940edf2bbf7c89f92f84dca9b9f74))
+- Add Windows support for the server, clients and service (#25) ([b09d0fc](https://github.com/doitian/hc-inbox/commit/b09d0fc170a9bdf8b3c17058ef37ab279d0080d2))
+
+### Changed
+
+- Rework notifications into throttled digests of messages pending for a while (#22) ([3bd8409](https://github.com/doitian/hc-inbox/commit/3bd84093d27ea84c1952ecfd25de329c6b5f09d7))
+
+### ⚠️ Breaking Changes
+
+- Fix deliver the user's answer or dismissal to the agent that asked (#26) ([9a3f728](https://github.com/doitian/hc-inbox/commit/9a3f728dd75a1957b86721da1502fef08bb96a69))
+
+## [0.1.0](https://github.com/doitian/hc-inbox/releases/tag/v0.1.0) - 2026-12-18
+
+### Added
+
+- Add the workspace, CI, hc-inbox-proto and the hc-inbox-server core (#2) ([868252c](https://github.com/doitian/hc-inbox/commit/868252cc1b0eebf9ed1ccccd69b7691f4e8e7efd))
+- Add hc-inbox-cli: publish, list, show, update, answer, reply, watch and --skill (#3) ([09e3b11](https://github.com/doitian/hc-inbox/commit/09e3b113480418c9c8135d68944814a783e2f8e0))
+- Add server feeds: websocket, SSE, NDJSON and raw (#5) ([221497f](https://github.com/doitian/hc-inbox/commit/221497f4de6b2aceb7ccd40f6624d48397efb1c9))
+- Add hc-bot: create bots and send them messages through hc (#4) ([cb6c65f](https://github.com/doitian/hc-inbox/commit/cb6c65f6de102801beb6a3cd37048ae01313533d))
+- Add hc-inbox-tui: list, detail, answers, reviews, forward, done and dismiss (#6) ([8fa7431](https://github.com/doitian/hc-inbox/commit/8fa74318fbc97ebda779da408c235b05384ea943))
+- Add hc-inbox-webhook: a Cloudflare Worker queueing webhooks for the server's feed (#7) ([3d4279d](https://github.com/doitian/hc-inbox/commit/3d4279d804dc0a6869bc57b0032aaea7b1ba0e51))
+- Add an example Slack triage bot, hc-bot new --from, and require SOUL.md and bot.toml for a bot (#9) ([47b4397](https://github.com/doitian/hc-inbox/commit/47b4397e549df182ddd21377e0af5a4a5d4cf4b0))
+- Add service install, a release workflow with binstall metadata, and an end-to-end test (#11) ([9a2eadd](https://github.com/doitian/hc-inbox/commit/9a2eaddc6acfa5cd25a77645046dc9295576e84e))
+
+### ⚠️ Breaking Changes
+
+- Add forward rules, reply delivery and hc-inbox-cli triage (#8) ([8df85f3](https://github.com/doitian/hc-inbox/commit/8df85f3d578434955b0800731029fcefbe4ef3ab))
+- Rename a message's recipients to subscribers (#10) ([c2abebc](https://github.com/doitian/hc-inbox/commit/c2abebc17bde15dcf12e2edb0802f1349c487cf8))
