@@ -122,6 +122,8 @@ pub enum Update {
         message: Box<Message>,
     },
     Rejected {
+        /// The message the job was for.
+        id: String,
         label: String,
         error: String,
         current: Option<Box<Message>>,
@@ -163,6 +165,7 @@ pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Updat
                 message: Box::new(message),
             },
             Err(err) => Update::Rejected {
+                id: job.id,
                 label: job.label,
                 error: err.to_string(),
                 current: err.current().cloned().map(Box::new),

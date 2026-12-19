@@ -8,14 +8,17 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use unicode_width::UnicodeWidthChar;
 
 use crate::app::{
-    App, Connection, Mode, Outgoing, Typing, current_question, mention, title as chat_title,
+    App, Connection, Focus, Mode, Outgoing, current_question, mention, title as chat_title,
 };
 use crate::pretty;
 use crate::worker::Agent;
 
 const HELP: &[(&str, &str)] = &[
     ("j/k ctrl-j/ctrl-k", "move"),
-    ("enter", "answer the current question"),
+    (
+        "enter",
+        "answer the questions (←/→ move between them, tab a note)",
+    ),
     (
         "r",
         "open the review in plannotator-tui (again: stop waiting)",
@@ -479,46 +482,81 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
     let dim = Style::new().fg(Color::DarkGray);
     let mut head: Vec<Line> = Vec::new();
     let mut items: Vec<Line> = Vec::new();
+    let mut tail: Vec<Line> = Vec::new();
     let mut cursor = None;
     let mut prewrapped = false;
     let screen = frame.area();
     let max_height = screen.height.saturating_sub(2).max(3);
     let (title, hint) = match mode {
-        Mode::Choose(choose) => {
-            for (index, choice) in choose
-                .question
-                .choices
-                .iter()
-                .map(|c| clean(c))
-                .chain(["Other…".to_string()])
-                .enumerate()
-            {
-                let box_ = if !choose.question.multi || index == choose.other_index() {
-                    ""
-                } else if choose.picked[index] {
-                    "[x] "
-                } else {
-                    "[ ] "
-                };
-                items.push(Line::raw(format!("{box_}{choice}")));
+        Mode::Answer(form) => {
+            let question = form.question();
+            let entry = form.entry();
+            let several = form.questions.len() > 1;
+            if several {
+                let tabs: Vec<Span> = (0..form.questions.len())
+                    .map(|index| {
+                        let mark = if form.answered[index] { "✓" } else { "" };
+                        let tab = format!(" {}{mark} ", index + 1);
+                        if index == form.current {
+                            Span::styled(tab, reversed)
+                        } else {
+                            Span::raw(tab)
+                        }
+                    })
+                    .collect();
+                head.push(Line::from(tabs));
             }
-            cursor = Some(choose.cursor);
-            let hint = if choose.question.multi {
-                "space pick  enter confirm  esc cancel"
+            let typing = |text: &str, focused: bool| {
+                format!("{}{}", clean(text), if focused { "▏" } else { "" })
+            };
+            if question.choices.is_empty() {
+                head.push(Line::raw(typing(&entry.other, true)));
             } else {
-                "enter pick  esc cancel"
-            };
-            (clean(&choose.question.prompt), hint)
-        }
-        Mode::Text { typing, text } => {
-            let title = match typing {
-                Typing::Other(draft) => clean(&draft.question.prompt),
-                Typing::Note(draft) => {
-                    format!("Note on {} (optional)", clean(&draft.selected.join(", ")))
+                for (index, choice) in question.choices.iter().enumerate() {
+                    let box_ = match (question.multi, entry.picked[index]) {
+                        (false, _) => "",
+                        (true, true) => "[x] ",
+                        (true, false) => "[ ] ",
+                    };
+                    items.push(Line::raw(format!("{box_}{}", clean(choice))));
                 }
+                let other = form.focus == Focus::Other;
+                items.push(Line::raw(if other || !entry.other.is_empty() {
+                    format!("Other: {}", typing(&entry.other, other))
+                } else {
+                    "Other…".to_string()
+                }));
+                cursor = Some(entry.cursor);
+                let note = form.focus == Focus::Note;
+                tail.push(Line::styled(
+                    format!("Note: {}", typing(&entry.note, note)),
+                    if note { Style::new() } else { dim },
+                ));
+            }
+            let arrows = if several { "  ←/→ question" } else { "" };
+            let hint = match form.focus {
+                _ if form.sending.is_some() => "sending…".to_string(),
+                Focus::Choices if question.multi => {
+                    format!("space pick  enter send  tab note{arrows}  esc cancel")
+                }
+                Focus::Choices => format!("enter send  tab note{arrows}  esc cancel"),
+                Focus::Note => format!("enter send  tab choices{arrows}  esc back"),
+                Focus::Other if question.choices.is_empty() => {
+                    format!("enter send{arrows}  esc cancel")
+                }
+                Focus::Other => format!("enter send  tab note{arrows}  esc back"),
             };
-            head.push(Line::raw(format!("{}▏", clean(text))));
-            (title, "enter send  esc cancel")
+            let title = if several {
+                format!(
+                    "{}/{} {}",
+                    form.current + 1,
+                    form.questions.len(),
+                    clean(&question.prompt)
+                )
+            } else {
+                clean(&question.prompt)
+            };
+            (title, hint)
         }
         Mode::Forward(forward) => {
             head.push(Line::raw(format!("to: {}▏", clean(&forward.query))));
@@ -532,7 +570,8 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
             }
             (
                 "Forward".to_string(),
-                "type to filter or bot:name, hc:t12  ctrl-j/ctrl-k move  enter forward  esc cancel",
+                "type to filter or bot:name, hc:t12  ctrl-j/ctrl-k move  enter forward  esc cancel"
+                    .to_string(),
             )
         }
         Mode::Chat(chat) => {
@@ -591,12 +630,13 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
                 "ctrl-j/k move  enter/tab add  or @bot:name, @hc:t12  esc close"
             } else {
                 "enter send  backspace on empty text drops a recipient  esc close"
-            };
+            }
+            .to_string();
             ("Chat".to_string(), hint)
         }
         Mode::Normal | Mode::Help => return,
     };
-    let fixed = head.len() as u16 + 3;
+    let fixed = (head.len() + tail.len()) as u16 + 3;
     let rows = usize::from(max_height.saturating_sub(fixed).max(1));
     let mut body = head;
     if !items.is_empty() {
@@ -611,6 +651,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
             }
         }
     }
+    body.extend(tail);
     body.push(Line::styled(hint, dim));
     let area = popup(screen, (body.len() as u16 + 2).min(max_height));
     frame.render_widget(Clear, area);

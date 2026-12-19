@@ -4,7 +4,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 
-use crate::app::{App, Connection, Effect, Mode, mention};
+use crate::app::{Answering, App, Connection, Effect, Focus, Mode, mention};
 use crate::review::{Decision, ReviewEvent, Verdict};
 use crate::worker::{Agent, Job, Request, SendFailed, Update};
 
@@ -183,15 +183,50 @@ fn an_older_version_never_replaces_a_newer_one() {
     assert_eq!(app.selected().unwrap().title, "new");
 }
 
+fn form(app: &App) -> &Answering {
+    match &app.mode {
+        Mode::Answer(form) => form,
+        other => panic!("expected the answer form, got {other:?}"),
+    }
+}
+
+/// What the server does with `request` to `message`, told to the app as the job's result.
+fn save(app: &mut App, mut message: Message, request: &AnswerRequest) -> Message {
+    message.record_answers(&request.answers).unwrap();
+    message.version += 1;
+    if request.done {
+        message.status = Status::Done;
+    }
+    app.update(Update::Saved {
+        label: "Answered".into(),
+        message: Box::new(message.clone()),
+    });
+    message
+}
+
+fn choices(id: &str, count: usize) -> Message {
+    let questions: Vec<_> = (1..=count)
+        .map(
+            |n| json!({ "id": format!("q{n}"), "prompt": format!("Q{n}?"), "choices": ["A", "B"] }),
+        )
+        .collect();
+    message(
+        id,
+        "2026-01-02T03:04:00Z",
+        json!({ "questions": questions }),
+    )
+}
+
 #[test]
-fn enter_picks_a_choice_then_takes_an_optional_note() {
+fn enter_sends_the_choice_with_its_note_then_moves_to_the_next_open_question() {
     let mut app = app_with(vec![rollback()]);
     assert_eq!(press(&mut app, "\n").map(|_| ()), None);
-    let Mode::Choose(choose) = &app.mode else {
-        panic!("expected the choices, got {:?}", app.mode);
-    };
-    assert_eq!(choose.cursor, 1, "starts on the recommended choice");
-    press(&mut app, "k\nafter 5pm");
+    assert_eq!(
+        form(&app).entry().cursor,
+        1,
+        "starts on the recommended choice"
+    );
+    press(&mut app, "k\tafter 5pm");
     let request = answer_request(press(&mut app, "\n"));
     assert_eq!(request.if_version, Some(4));
     assert!(!request.done, "q2 is still open");
@@ -204,7 +239,122 @@ fn enter_picks_a_choice_then_takes_an_optional_note() {
             note: Some("after 5pm".into()),
         }]
     );
+    assert!(
+        press(&mut app, "jx\n").is_none(),
+        "keys wait for the answer to be saved"
+    );
+    let saved = save(&mut app, rollback(), &request);
+    let answering = form(&app);
+    assert_eq!(answering.current, 1);
+    assert_eq!(answering.focus, Focus::Other, "q2 has no choices");
+    assert_eq!(answering.version, 5);
+    let request = answer_request(press(&mut app, "because\n"));
+    assert_eq!(request.if_version, Some(5));
+    assert!(request.done);
+    save(&mut app, saved, &request);
     assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn tab_moves_between_the_choices_and_the_note_which_takes_any_key() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n\tj k");
+    assert_eq!(form(&app).focus, Focus::Note);
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(form(&app).entry().cursor, 0, "arrows still move the choice");
+    press(&mut app, "\t");
+    assert_eq!(form(&app).focus, Focus::Choices);
+    assert_eq!(form(&app).entry().note, "j k");
+    let request = answer_request(press(&mut app, "\n"));
+    assert_eq!(request.answers[0].selected, ["Roll back"]);
+    assert_eq!(request.answers[0].note.as_deref(), Some("j k"));
+
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n\tx\x1b");
+    assert_eq!(form(&app).focus, Focus::Choices, "esc leaves the note");
+    press(&mut app, "\x1b");
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn left_and_right_move_between_questions_and_keep_what_was_typed() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n");
+    app.handle_key(key(KeyCode::Left));
+    assert_eq!(form(&app).current, 0, "stops at the first");
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(form(&app).current, 1);
+    press(&mut app, "half");
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(form(&app).current, 1, "stops at the last");
+    app.handle_key(key(KeyCode::Left));
+    assert_eq!(form(&app).focus, Focus::Choices);
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(form(&app).entry().other, "half");
+}
+
+#[test]
+fn a_skipped_question_comes_back_after_the_ones_after_it() {
+    let mut app = app_with(vec![choices("m", 3)]);
+    press(&mut app, "\n");
+    app.handle_key(key(KeyCode::Right));
+    let request = answer_request(press(&mut app, "\n"));
+    assert_eq!(request.answers[0].question, "q2");
+    assert!(!request.done);
+    let message = save(&mut app, choices("m", 3), &request);
+    assert_eq!(form(&app).current, 2);
+    let request = answer_request(press(&mut app, "\n"));
+    assert!(!request.done, "q1 was skipped");
+    let message = save(&mut app, message, &request);
+    assert_eq!(form(&app).current, 0, "wraps to q1");
+    let request = answer_request(press(&mut app, "j\n"));
+    assert_eq!(request.answers[0].selected, ["B"]);
+    assert!(request.done);
+    save(&mut app, message, &request);
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn an_answer_already_given_shows_and_can_be_changed() {
+    let mut answered = rollback();
+    answered.answers = vec![Answer {
+        question: "q1".into(),
+        selected: vec!["Wait".into()],
+        other: None,
+        note: Some("until 5pm".into()),
+    }];
+    let mut app = app_with(vec![answered.clone()]);
+    press(&mut app, "\n");
+    assert_eq!(form(&app).current, 1, "opens on the open question");
+    assert_eq!(form(&app).answered, [true, false]);
+    app.handle_key(key(KeyCode::Left));
+    assert_eq!(form(&app).entry().cursor, 1);
+    assert_eq!(form(&app).entry().note, "until 5pm");
+    let request = answer_request(press(&mut app, "k\n"));
+    assert_eq!(request.answers[0].selected, ["Roll back"]);
+    assert_eq!(request.answers[0].note.as_deref(), Some("until 5pm"));
+    assert!(!request.done, "q2 is still open");
+    save(&mut app, answered.clone(), &request);
+    assert_eq!(form(&app).current, 1);
+
+    answered.answers.push(Answer {
+        question: "q2".into(),
+        selected: Vec::new(),
+        other: Some("red build".into()),
+        note: None,
+    });
+    let mut app = app_with(vec![answered]);
+    press(&mut app, "\n");
+    assert_eq!(
+        form(&app).current,
+        0,
+        "every question is answered: opens on the first"
+    );
+    let request = answer_request(press(&mut app, "\n"));
+    assert!(
+        request.done,
+        "changing the last answer finishes the message"
+    );
 }
 
 #[test]
@@ -219,14 +369,30 @@ fn an_answer_is_sent_against_the_version_its_prompt_opened_on() {
         other: None,
         note: None,
     }];
-    app.update(Update::Event(Box::new(event(answered_elsewhere))));
-    assert!(matches!(app.mode, Mode::Choose(_)), "the prompt stays open");
-    let request = answer_request(press(&mut app, "\n\n"));
+    app.update(Update::Event(Box::new(event(answered_elsewhere.clone()))));
+    assert_eq!(form(&app).current, 0, "the prompt stays where it was");
+    let request = answer_request(press(&mut app, "k\n"));
     assert_eq!(
         request.if_version,
         Some(4),
         "the stale draft conflicts instead of replacing the other answer"
     );
+    app.update(Update::Saved {
+        label: "Answered".into(),
+        message: Box::new(answered_elsewhere),
+    });
+    assert!(
+        form(&app).sending.is_some(),
+        "a save without the answer sent is not this one's"
+    );
+    app.update(Update::Rejected {
+        id: "m1".into(),
+        label: "Answered".into(),
+        error: "409".into(),
+        current: None,
+    });
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.notice.as_ref().unwrap().error);
 
     let mut app = app_with(vec![rollback()]);
     press(&mut app, "f");
@@ -240,6 +406,16 @@ fn an_answer_is_sent_against_the_version_its_prompt_opened_on() {
 }
 
 #[test]
+fn escape_while_sending_closes_the_form() {
+    let mut app = app_with(vec![rollback()]);
+    let request = answer_request(press(&mut app, "\n\n"));
+    press(&mut app, "\x1b");
+    assert_eq!(app.mode, Mode::Normal);
+    save(&mut app, rollback(), &request);
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
 fn the_last_open_question_finishes_the_message_with_free_text() {
     let mut answered = rollback();
     answered.answers = vec![Answer {
@@ -250,7 +426,7 @@ fn the_last_open_question_finishes_the_message_with_free_text() {
     }];
     let mut app = app_with(vec![answered]);
     press(&mut app, "\n");
-    assert!(matches!(app.mode, Mode::Text { .. }), "q2 has no choices");
+    assert_eq!(form(&app).focus, Focus::Other, "q2 has no choices");
     assert!(
         press(&mut app, "\n").is_none(),
         "empty free text sends nothing"
@@ -272,8 +448,15 @@ fn other_on_a_choice_question_is_free_text_and_escape_cancels() {
     let mut app = app_with(vec![rollback()]);
     press(&mut app, "\nj\x1b");
     assert_eq!(app.mode, Mode::Normal);
-    press(&mut app, "\njj");
-    let request = answer_request(press(&mut app, "\nneither\n"));
+    press(&mut app, "\njj\n");
+    assert_eq!(form(&app).focus, Focus::Other);
+    press(&mut app, "\x1b");
+    assert_eq!(form(&app).focus, Focus::Choices, "esc leaves the text");
+    assert!(
+        press(&mut app, "\n").is_none(),
+        "other without text asks for it"
+    );
+    let request = answer_request(press(&mut app, "neither\n"));
     assert_eq!(request.answers[0].other.as_deref(), Some("neither"));
     assert!(request.answers[0].selected.is_empty());
 }
@@ -286,10 +469,25 @@ fn a_multi_select_question_takes_every_choice_picked() {
         json!({ "questions": [{ "id": "q1", "prompt": "Which?", "choices": ["A", "B", "C"], "multi": true }] }),
     )]);
     press(&mut app, "\n jj ");
-    let request = answer_request(press(&mut app, "\n\n"));
+    let request = answer_request(press(&mut app, "\n"));
     assert_eq!(request.answers[0].selected, ["A", "C"]);
     assert_eq!(request.answers[0].note, None);
     assert!(request.done);
+}
+
+#[test]
+fn the_answer_form_shows_the_questions_choices_and_note() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n\tsoon");
+    let shown = screen(&app);
+    assert!(shown.contains("1/2 Roll back?"), "{shown}");
+    assert!(shown.contains(" 1  2 "), "{shown}");
+    assert!(shown.contains("Other…"), "{shown}");
+    assert!(shown.contains("Note: soon▏"), "{shown}");
+    assert!(
+        shown.contains("enter send  tab choices  ←/→ question"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -665,6 +863,7 @@ fn a_conflict_shows_the_current_message() {
     current.version = 5;
     current.title = "changed".into();
     app.update(Update::Rejected {
+        id: "m1".into(),
         label: "Dismissed".into(),
         error: "409".into(),
         current: Some(Box::new(current)),

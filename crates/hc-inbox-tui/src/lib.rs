@@ -124,6 +124,7 @@ fn carry_out(
                 worker::Request::Send { token, .. } => Some(*token),
                 _ => None,
             };
+            let id = job.id.clone();
             let label = job.label.clone();
             let routed = route::route(job, app.machines(), app.home(), |id| {
                 app.machine_of(id).to_string()
@@ -140,6 +141,7 @@ fn carry_out(
                             }),
                         },
                         None => Update::Rejected {
+                            id,
                             label,
                             error,
                             current: None,
