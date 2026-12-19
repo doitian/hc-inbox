@@ -256,6 +256,7 @@ impl Store {
             subscribers: Vec::new(),
             title: request.title,
             body: request.body,
+            url: request.url,
             payload: request.payload,
             labels: Vec::new(),
             questions: Vec::new(),

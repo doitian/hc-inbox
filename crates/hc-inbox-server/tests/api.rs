@@ -112,6 +112,7 @@ async fn publish_get_list_and_health() {
         .publish(&PublishRequest {
             title: "Deploy failed on main".into(),
             body: "markdown".into(),
+            url: Some("https://ci.example/runs/1".into()),
             source: Some("cli".into()),
             sender: Some(Address::new(AddressKind::Hc, "t12")),
             subscribers: vec![Address::user()],
@@ -129,6 +130,7 @@ async fn publish_get_list_and_health() {
         .unwrap();
     assert!(message.id.starts_with("msg_"));
     assert_eq!(message.version, 1);
+    assert_eq!(message.url.as_deref(), Some("https://ci.example/runs/1"));
     assert_eq!(
         message.status,
         Status::Pending,
