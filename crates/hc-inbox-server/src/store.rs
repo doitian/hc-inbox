@@ -14,7 +14,7 @@ use redb::{
     Builder, Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use ulid::Ulid;
 
 use crate::forward::{self, Rule};
@@ -127,7 +127,6 @@ pub struct Store {
     last_seq: watch::Sender<u64>,
     now: fn() -> Timestamp,
     rules: Vec<Rule>,
-    waiting: Option<mpsc::Sender<Message>>,
 }
 
 impl Store {
@@ -158,31 +157,12 @@ impl Store {
             last_seq: watch::Sender::new(last_seq),
             now: Timestamp::now,
             rules: Vec::new(),
-            waiting: None,
         })
     }
 
     /// The forward rules that route each new message.
     pub fn set_rules(&mut self, rules: Vec<Rule>) {
         self.rules = rules;
-    }
-
-    /// Where each message that starts waiting for the user (becomes `pending`) is sent, without its history, once
-    /// the change is committed. A full queue never holds up a change: the message is left out, with a warning.
-    pub fn set_waiting(&mut self, waiting: mpsc::Sender<Message>) {
-        self.waiting = Some(waiting);
-    }
-
-    fn tell_if_waiting(&self, old: Option<&Message>, message: &Message) {
-        if let Some(waiting) = &self.waiting
-            && crate::notify::becomes_pending(old, message)
-            && let Err(mpsc::error::TrySendError::Full(_)) = waiting.try_send(message.summary())
-        {
-            tracing::warn!(
-                message = message.id,
-                "too many notifications are waiting: not notifying of this message"
-            );
-        }
     }
 
     /// Follows the sequence number of the last committed event.
@@ -219,7 +199,6 @@ impl Store {
         }
         let deliveries = message_deliveries(&message, &message.subscribers)?;
         self.commit(txn, None, &message, entries, deliveries)?;
-        self.tell_if_waiting(None, &message);
         Ok((message, true))
     }
 
@@ -249,7 +228,6 @@ impl Store {
         }
         let deliveries = message_deliveries(&message, &message.subscribers)?;
         self.commit(txn, None, &message, entries, deliveries)?;
-        self.tell_if_waiting(None, &message);
         Ok(Some(message))
     }
 
@@ -315,6 +293,15 @@ impl Store {
         let txn = self.db.begin_read()?;
         let messages = txn.open_table(MESSAGES)?;
         read_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))
+    }
+
+    /// The messages with these ids, without their history, read in one transaction; `None` for an unknown id.
+    pub fn get_many(&self, ids: &[String]) -> Result<Vec<Option<Message>>> {
+        let txn = self.db.begin_read()?;
+        let messages = txn.open_table(MESSAGES)?;
+        ids.iter()
+            .map(|id| Ok(read_message(&messages, id)?.map(|message| message.summary())))
+            .collect()
     }
 
     /// Applies all operations or none. Operations that change nothing record nothing. A patch that sets the
@@ -544,6 +531,26 @@ impl Store {
         Ok(found)
     }
 
+    /// Hands each message with `status` to `each`, in no particular order, and returns the sequence number of the
+    /// last event, all from one snapshot: the events after it are the changes `each` didn't see.
+    pub fn scan_status(&self, status: Status, mut each: impl FnMut(Message)) -> Result<u64> {
+        let txn = self.db.begin_read()?;
+        let last_seq = txn
+            .open_table(EVENTS)?
+            .last()?
+            .map_or(0, |(key, _)| key.value());
+        let index = txn.open_table(BY_STATUS)?;
+        let messages = txn.open_table(MESSAGES)?;
+        let range = (status.as_str(), i128::MIN, "")..(status.as_str(), i128::MAX, "");
+        for entry in index.range(range)? {
+            let (key, _) = entry?;
+            if let Some(message) = read_message(&messages, key.value().2)? {
+                each(message);
+            }
+        }
+        Ok(last_seq)
+    }
+
     pub fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>> {
         let txn = self.db.begin_read()?;
         let events = txn.open_table(EVENTS)?;
@@ -610,7 +617,6 @@ impl Store {
             Send::Reply(reply) => reply_deliveries(&next, reply)?,
         };
         self.commit(txn, Some(&current), &next, vec![entry], deliveries)?;
-        self.tell_if_waiting(Some(&current), &next);
         Ok(next)
     }
 

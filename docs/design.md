@@ -558,16 +558,30 @@ updates it with `--if-version` gets no conflict from the record of that delivery
 
 ## Notifications
 
-Each `[[notify]]` table is a way to tell the user that a message is waiting for them. A message waits for the user
+Each `[[notify]]` table is a way to tell the user that messages are waiting for them. A message waits for the user
 from the moment it becomes `pending`: published as pending, routed there because no forward rule matched, or moved
 there by a bot or a patch. A change that leaves a pending message pending (a new title, a `set_status: pending` it
-already had) or only records a delivery notifies no one.
+already had) or only records a delivery doesn't restart its wait; one that moves it out of `pending` ends it, and the
+message waits afresh if it becomes pending again.
+
+Notifications are aggregated. Once a message has waited for `notify_after` (default 15 minutes), each method whose
+`match` it meets sends one notification that tells of every such message no earlier notification of that method told
+of: it gives the number of pending messages the method matches and lists the 3 that became pending most recently of
+those it tells of for the first time. At most one notification, of any method, goes out per `notify_interval`
+(default 5 minutes): the interval is shared, so when several methods have something to tell, they take turns, one
+per interval: the method after the one that sent last goes first, wrapping around in the order of the tables, so a
+method that always has something new can't keep the others waiting. Messages that become due meanwhile wait for
+their method's next turn. A method doesn't notify again of messages
+it told of while they stay pending, and sends nothing when there is nothing new to tell.
 
 ```toml
+notify_after = "15m"      # top-level keys: before the first table
+notify_interval = "5m"
+
 [[notify]]
 name = "desktop"
-command = ["/opt/homebrew/bin/terminal-notifier", "-title", "hc-inbox", "-group", "{{ id }}"]
-stdin = "{{ source }}: {{ title }}"
+command = ["/opt/homebrew/bin/terminal-notifier", "-title", "hc-inbox", "-group", "hc-inbox"]
+stdin = "{{ count }} waiting{% for m in messages %}, {{ m.title }}{% endfor %}"
 
 [[notify]]
 name = "phone"
@@ -575,33 +589,47 @@ match = { label = "urgent" }
 pushover = { token_file = "~/.config/hc-inbox/pushover-token", user_env = "PUSHOVER_USER", priority = 1 }
 ```
 
+`notify_after` and `notify_interval` are durations such as `90s`, `15m`, `1h 30m` or ISO 8601's `PT15M`, not negative;
+`notify_after = "0s"` tells of a message at once, still at most once per interval.
+
 | Key        | Meaning                                                                                         |
 | ---------- | ----------------------------------------------------------------------------------------------- |
 | `name`     | Required, unique. Named in the server log                                                        |
 | `match`    | The forward rules' `match` keys except `status`, which is always `pending`; none matches all    |
 | `command`  | A program and its arguments, run without a shell; each argument is a template                   |
-| `stdin`    | `command` only: a template written to its stdin. Defaults to the message (no history) as JSON   |
+| `stdin`    | `command` only: a template written to its stdin. Defaults to `count`, `new` and `messages` as JSON |
 | `pushover` | A table: `token_file` or `token_env`, `user_file` or `user_env`, `title`, `message`, `priority`, `sound`, `device`, `api_url` |
 
-A table sets `command` or `pushover`, not both. Templates are minijinja, with the variables `id`, `title`, `body`,
-`url`, `source`, `status`, `labels`, `sender` (its string form, such as `hc:t12`) and `message`, the whole message;
+A table sets `command` or `pushover`, not both. Templates are minijinja, with the variables `count` (the pending
+messages the method matches), `new` (the messages it tells of for the first time) and `messages` (the listed ones,
+newest first, each a message without its history, so `m.id`, `m.title`, `m.url`, `m.source`, `m.labels` and so on);
 an unknown variable renders empty. A rendered argument or stdin is cut to 8192 characters.
 
 Pushover gets a form POST to `https://api.pushover.net/1/messages.json` (`api_url` overrides it) with `token`,
-`user`, `message` (the `message` template, else the message's title), and when set `title` (a template), `url` (the
-message's), `priority` (-2 to 1; emergency priority 2, which needs acknowledging, is not supported), `sound` and
-`device`, each cut to Pushover's limits. The application token comes from `token_file`, else the variable named by
+`user`, `message` (the `message` template, else `N messages wait for you` and a line per listed title, with
+`and N more` for those not listed), and when set `title` (a template), `url` (the newest listed message's),
+`priority` (-2 to 1; emergency priority 2, which needs acknowledging, is not supported), `sound` and `device`, each cut to Pushover's limits. The application token comes from `token_file`, else the variable named by
 `token_env` (default `HC_INBOX_PUSHOVER_TOKEN`); the user or group key from `user_file`, else `user_env` (default
 `HC_INBOX_PUSHOVER_USER`). The server refuses to start when either is missing, as it does for a table that is
 incomplete or names a status.
 
-Notifications are best effort, unlike deliveries: the store hands each message that becomes pending to a notifier
-task after the change commits, each matching method is tried once with a 30-second limit, and a failure is logged.
-They aren't queued in the database, so one not yet sent when the server stops is not sent after it starts again.
-The work is bounded so a slow method can't use up the server's memory, files or processes: the hand-off never waits,
-and while 64 messages already wait to be notified of, a message that becomes pending is skipped with a warning; at
-most 8 notifications run at once. A command's stdin is written while its output is read, and a command that closes
-its stdin without reading it is judged by its exit status alone.
+Notifications are best effort, unlike deliveries. Before the server accepts a request, it reads the pending messages
+and the last event's sequence number from one database snapshot; a notifier task then follows the event log after
+that number, as the event stream does, so it sees every change into and out of `pending` and never holds up a commit.
+It keeps, in memory, only each pending message's id, when it began to wait and which methods match it, plus what each
+method told of; the at most 3 listed messages are read from the database, in one transaction, when a notification is
+sent. It goes out only when each listed message is still at the version it was planned at; when one changed in the
+meantime (an edit, a move out of `pending` and back), nothing is sent and the method plans again from the changes
+since, so a notification never shows a revision its method didn't match or a wait that hasn't elapsed. A message's
+wait is measured on the wall clock, since it may have begun before the server started; the interval starts when a
+method is invoked and is measured on the monotonic clock, so neither a clock change nor the time spent preparing a
+notification shortens it. One notification is prepared or sent at a time. The task wakes at the next time a message
+becomes due or the interval ends, and stops reading the log or starting notifications once the
+server stops. The messages already pending when the server starts wait from their `updated` time, and since what was
+told before is not kept, those that have waited long enough are told of again. Each notification is
+tried once with a 30-second limit, and a failure is logged; a method doesn't start one while its last is still
+running, so a slow command never piles up. A command's stdin is written while its output is read, and
+a command that closes its stdin without reading it is judged by its exit status alone.
 The service's `PATH` is minimal and it copies no secrets from the environment, so a service config names a command
 by its absolute path and reads Pushover's secrets from files; `service install` refuses relative `command`,
 `token_file` and `user_file` paths as it does the others.
@@ -698,7 +726,7 @@ its scripts builds and packages the binaries without releasing them.
   add arguments or commands. A program that reads options from its arguments may still take a value starting with
   `-` for one, and terminal-notifier looks for some options anywhere in its arguments. Publishers choose a message's
   title, source, labels and body, so the examples pass them on stdin (terminal-notifier reads its message there)
-  and keep only the server's own `id` in the arguments.
+  and keep the arguments fixed.
 
 ## Steps
 
@@ -716,6 +744,7 @@ Each step is one PR to `main`, with tests and docs for what it adds.
 | 7 | `hc-inbox-tui`, with plannotator-tui file, diff and last reviews | 2 |
 | 8 | Service install, release workflow (binaries, cargo-binstall), end-to-end test with a fake bot | 6, 7 |
 | 9 | Notifications: `[[notify]]` commands and Pushover when a message becomes pending | 8 |
+| 10 | Aggregated notifications: after `notify_after`, at most one of any method per `notify_interval`, with a count and the newest 3 | 9 |
 
 After step 1, steps 2, 3 and 5 can run in parallel; 4 follows 3 and 7 follows 2.
 
