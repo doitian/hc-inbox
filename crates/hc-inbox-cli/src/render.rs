@@ -373,14 +373,19 @@ fn without_raw_html(markdown: &str) -> Option<String> {
 }
 
 /// A link to `url` that shows it. The destination escapes the characters that would end the
-/// link, and `&`, so an entity such as `&amp;` in the URL is kept as written.
+/// link, and writes `&` as `&amp;`, so an entity such as `&amp;` in the URL is kept as
+/// written; GitHub decodes it even after a backslash.
 fn link(url: &str) -> String {
     let mut destination = String::with_capacity(url.len());
     for c in url.chars() {
-        if matches!(c, '\\' | '<' | '>' | '&') {
-            destination.push('\\');
+        match c {
+            '&' => destination.push_str("&amp;"),
+            '\\' | '<' | '>' => {
+                destination.push('\\');
+                destination.push(c);
+            }
+            _ => destination.push(c),
         }
-        destination.push(c);
     }
     format!("[{}](<{destination}>)", md(url))
 }
@@ -715,7 +720,7 @@ mod tests {
             "# Deploy \\*failed\\*\n\n- **ID:** `msg_x`\n- **Version:** 2\n",
             "- **Status:** done (answered)\n",
             "- **From:** hc:t12 (fix-login)\n",
-            "- **URL:** [https://ci.example/1?a=\\<b\\>\\&x](<https://ci.example/1?a=\\<b\\>\\&x>)\n",
+            "- **URL:** [https://ci.example/1?a=\\<b\\>\\&x](<https://ci.example/1?a=\\<b\\>&amp;x>)\n",
             "- **Labels:** `ops`\n",
             "## Body\n\n> It **broke**.\n",
             "### q1: Roll back?\n\n> See `log`.\n\n- [ ] Roll back _(recommended)_\n- [x] Wait\n",
