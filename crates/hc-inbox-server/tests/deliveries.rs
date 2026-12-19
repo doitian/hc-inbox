@@ -363,6 +363,10 @@ async fn the_users_answer_and_a_dismissal_are_typed_to_the_agent_that_asked() {
     );
 
     let dismissed = client.publish(&ask("Never mind")).await.unwrap();
+    client
+        .answer(&dismissed.id, &one("q1", false))
+        .await
+        .unwrap();
     let dismissed = client
         .answer(
             &dismissed.id,
@@ -379,7 +383,11 @@ async fn the_users_answer_and_a_dismissal_are_typed_to_the_agent_that_asked() {
     let reply = typed_reply(&calls[1], "t1t0");
     assert_eq!(reply.in_reply_to, dismissed.id);
     assert_eq!(reply.resolution, Some(Resolution::Dismissed));
-    assert!(reply.answers.is_empty());
+    assert_eq!(dismissed.answers, [answer("q1", "Wait")]);
+    assert!(
+        reply.answers.is_empty(),
+        "an answer given before dismissing stays on the message and out of the reply"
+    );
 
     inbox.stop().await;
 }

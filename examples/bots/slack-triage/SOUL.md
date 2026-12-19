@@ -136,8 +136,8 @@ usually finishes the message, so it may already be `done`.
 2. Take the answer from the reply itself, never from the message's current `answers`, which may hold an older answer
    that was never meant to be posted. The reply's `from` must be `{"kind": "user"}`, its `resolution` must be
    `answered`, and its `answers` must have one whose `question` is `<qid>`. Otherwise, post nothing and change nothing:
-   a reply with `resolution` `dismissed` is the user closing the message without choosing, and the `answers` it
-   carries are older ones they didn't act on.
+   a reply with `resolution` `dismissed` is the user closing the message without choosing. It has no `answers`, and
+   an answer they gave before dismissing was never meant to be posted.
 
    A truncated reply has neither `from` nor `answers`, and nothing in it says which event in the message's history
    sent it: it may even come from another subscriber. Never post for it, never take an answer from the history in its

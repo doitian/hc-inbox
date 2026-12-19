@@ -56,7 +56,7 @@ pub fn route(
                 }
             }
         }
-        Request::Answer(_) | Request::Reply { .. } => {}
+        Request::Answer(_) | Request::Dismiss { .. } | Request::Reply { .. } => {}
     }
     let machine = match (fixed, named.len()) {
         (Some(machine), _) => {

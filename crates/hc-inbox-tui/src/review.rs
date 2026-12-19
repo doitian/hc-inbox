@@ -198,8 +198,11 @@ pub struct Decision {
 /// What a finished review does to its message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Done, resolution answered.
+    /// Done, resolution answered, as the user's answer: those waiting on the message are told.
     Done,
+    /// Done, resolution answered, telling nobody: the review answers the agent itself, and when it reports no
+    /// decision the user has made none yet.
+    Recorded,
     /// A reply with the feedback, then done.
     ReplyAndDone(String),
     /// A reply with the feedback; the message stays pending for a new version.
@@ -212,7 +215,7 @@ pub enum Outcome {
 /// review happened.
 pub fn outcome(decision: Option<&Decision>, direct: bool) -> Outcome {
     let Some(decision) = decision else {
-        return Outcome::Done;
+        return Outcome::Recorded;
     };
     let feedback = decision
         .feedback
@@ -222,7 +225,7 @@ pub fn outcome(decision: Option<&Decision>, direct: bool) -> Outcome {
         .map(str::to_string);
     match (decision.decision, direct, feedback) {
         (Verdict::Dismissed, ..) => Outcome::Nothing,
-        (_, true, _) => Outcome::Done,
+        (_, true, _) => Outcome::Recorded,
         (Verdict::Approved, false, None) => Outcome::Done,
         (Verdict::Approved, false, Some(feedback)) => Outcome::ReplyAndDone(feedback),
         (Verdict::Annotated, false, Some(feedback)) => Outcome::Reply(feedback),
@@ -482,11 +485,11 @@ mod tests {
             decision: verdict,
             feedback: feedback.map(str::to_string),
         };
-        assert_eq!(outcome(None, true), Outcome::Done);
-        assert_eq!(outcome(None, false), Outcome::Done);
+        assert_eq!(outcome(None, true), Outcome::Recorded);
+        assert_eq!(outcome(None, false), Outcome::Recorded);
         assert_eq!(
             outcome(Some(&decision(Verdict::Annotated, Some("x"))), true),
-            Outcome::Done
+            Outcome::Recorded
         );
         assert_eq!(
             outcome(Some(&decision(Verdict::Dismissed, None)), true),

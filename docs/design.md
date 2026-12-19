@@ -167,7 +167,10 @@ except the user:
 
 `answers` holds all of the message's answers, so one reply carries the whole decision, sent once: answers that leave
 the message open send nothing. `resolution` says how the reply finished the message, `answered` or `dismissed`; a
-reply that leaves it open (`POST /replies`) has none and carries `text`. So the whole exchange of an agent with the
+reply that leaves it open (`POST /replies`) has none and carries `text`. A dismissal carries no `answers`, also when
+the user answered some questions before dismissing: those stay on the message, but the user chose none of them in the
+end, and a receiver that acts on `answers` alone, as a bot written before dismissals were sent does, must find nothing
+to act on. So the whole exchange of an agent with the
 user is: publish the questions `--to user`, from an address the server can deliver to (the CLI's default,
 `hc:$HC_TERMINAL_ID`); end the turn or keep working; receive the reply as an inbox line. `hc-inbox-cli watch` on the
 message still works, for a publisher without an address (a script, or `--on` another machine) and for one that must
@@ -182,9 +185,13 @@ The sender is left out of one kind of reply, the one that tells it nothing: a re
 finishes a message it isn't waiting on. A sender waits on a message that has questions or a review request. So a
 notice the user marks done or dismisses sends its sender nothing, since a line would only wake an agent to no
 purpose, while a question closed without an answer, a file review approved without notes and a dismissed review
-request each send a reply with only the `resolution`. One exception: a review request with a `terminal` (below) is marked done as soon as
-the review opens, and plannotator-tui sends the feedback to that terminal itself, so of its finishing replies only a
-dismissal goes to the sender. Subscribers asked to hear of the message, and are sent every reply.
+request each send a reply with only the `resolution`. Subscribers asked to hear of the message, and are sent every
+reply.
+
+Only what the user decides is an answer. The TUI marks a message done on its own when plannotator-tui answers the
+review's agent itself (a review request with a `terminal`, below), and for a diff or last review it does so as soon as
+the review opens, before the user has decided anything. It closes those with a `PATCH` (`done`, `answered`), so nobody
+is sent a reply that would read as the user's answer, and a question on the same message isn't reported answered.
 
 What the sender isn't told: a forward. The user forwarding a question to another agent (`f`) is a `PATCH`, and the
 agent it went to gets the message with its `sender` and answers with a reply, which reaches the sender. Deliveries
@@ -211,8 +218,8 @@ a request without it (422, at publish and in `set_review`): plannotator-tui revi
 program in that terminal, so without one there is nothing to review. `diff`'s `repo` is informational. A `file` request
 may leave `terminal` out. The TUI passes it as
 `--terminal`, so plannotator-tui delivers the feedback straight to that agent, and the server only records that the
-review happened and marks the message done. Without a `terminal`, the result (approval and annotations) becomes the
-answer: approved → done, with the annotations sent first as a reply; changes requested → a reply with the annotations,
+review happened and marks the message done: a `PATCH`, which sends no reply. Without a `terminal`, the result
+(approval and annotations) becomes the answer: approved → done, with the annotations sent first as a reply; changes requested → a reply with the annotations,
 and the message stays pending until its sender publishes a new version. Both replies are the user's, so they reach the
 sender and the subscribers: the agent that asked for the review is sent the annotations, then the reply that finishes
 the message.
@@ -521,7 +528,9 @@ ratatui, in the style of agent-berth's TUI. A list of pending messages (and a to
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
 the first open question, or on the first one when all are answered, of a message that is not done; `r` opens the message's review request in plannotator-tui; `f` forwards to another
 hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses, as the user's answer (`POST /answers` with
-`dismiss`), so whoever waits on the message is told; `p` shows the message's raw payload,
+`dismiss`), so whoever waits on the message is told (a server from before `dismiss`, such as another machine's not
+yet upgraded, refuses that with 422 `no answers`, and only then the TUI sends the `PATCH` that dismissed before, at the
+same version, which tells nobody); `p` shows the message's raw payload,
 pretty-printed with every digit kept (compact instead when indenting would make it more than eight times longer, as
 deep nesting does), in place of its body, until pressed again or the selection moves to another message, however it
 moves; coming back shows the body. A payload that is a JSON string holding a JSON object or array, as when a publisher

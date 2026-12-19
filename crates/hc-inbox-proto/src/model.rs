@@ -265,17 +265,6 @@ pub enum ReviewRequest {
 }
 
 impl ReviewRequest {
-    /// The terminal plannotator-tui sends the feedback to itself; without one the review's result is recorded on
-    /// the message.
-    pub fn terminal(&self) -> Option<&str> {
-        match self {
-            ReviewRequest::File { terminal, .. } | ReviewRequest::Diff { terminal, .. } => {
-                terminal.as_deref()
-            }
-            ReviewRequest::Last { terminal, .. } => Some(terminal),
-        }
-    }
-
     pub fn validate(&self) -> Result<(), String> {
         match self {
             ReviewRequest::File { path, .. } if path.is_empty() => {
@@ -328,7 +317,8 @@ pub struct Reply {
     pub from: Address,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_sender: Option<Address>,
-    /// How the reply finished the message: `answered` or `dismissed`. Absent from a reply that leaves it open.
+    /// How the reply finished the message: `answered` or `dismissed`. Absent from a reply that leaves it open. A
+    /// dismissal carries no `answers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<Resolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -457,15 +447,10 @@ impl Message {
             .any(|subscriber| subscriber.same_target(address))
     }
 
-    /// Whether the sender is told of a reply that finishes the message as `resolution` and carries nothing else. It
-    /// is when it asked the user for something: a question or a review. A review whose feedback plannotator-tui
-    /// sends to a terminal itself is marked done as soon as it opens, which would read as its result, so only its
-    /// dismissal is told.
-    pub fn sender_awaits(&self, resolution: Resolution) -> bool {
-        !self.questions.is_empty()
-            || self.review.as_ref().is_some_and(|review| {
-                resolution == Resolution::Dismissed || review.terminal().is_none()
-            })
+    /// Whether the sender is told that the user finished the message even by a reply that carries nothing else. It
+    /// is when it asked the user for something: a question or a review.
+    pub fn sender_awaits(&self) -> bool {
+        !self.questions.is_empty() || self.review.is_some()
     }
 
     /// The message without its history, as lists and events carry it.

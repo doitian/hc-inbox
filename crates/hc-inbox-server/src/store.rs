@@ -354,13 +354,18 @@ impl Store {
             if *message == before {
                 return Ok(None);
             }
-            let send = if finish.is_some() {
+            let send = if let Some(resolution) = finish {
+                // A dismissal decides nothing: an answer given before it must not read as the user's choice.
+                let answers = match resolution {
+                    Resolution::Dismissed => Vec::new(),
+                    _ => message.answers.clone(),
+                };
                 Send::Reply(Reply {
                     in_reply_to: message.id.clone(),
                     from: Address::user(),
                     original_sender: message.sender.clone(),
                     resolution: finish,
-                    answers: message.answers.clone(),
+                    answers,
                     text: None,
                     reply_to: reply_command(&message.id),
                 })
@@ -745,9 +750,7 @@ fn message_deliveries(message: &Message, to: &[Address]) -> Result<Vec<Delivery>
 fn reply_deliveries(message: &Message, reply: &Reply) -> Result<Vec<Delivery>> {
     let tells_sender = reply.text.is_some()
         || !reply.answers.is_empty()
-        || reply
-            .resolution
-            .is_some_and(|resolution| message.sender_awaits(resolution));
+        || (reply.resolution.is_some() && message.sender_awaits());
     let sender = message.sender.iter().filter(|_| tells_sender);
     let mut targets: Vec<&Address> = Vec::new();
     for target in sender.chain(&message.subscribers) {
@@ -1570,10 +1573,10 @@ mod tests {
                 to_sender(Resolution::Dismissed),
             ),
             (
-                "a diff review, marked done as it opens",
+                "a diff review the user marks done",
                 Some(diff.clone()),
                 false,
-                vec![],
+                to_sender(Resolution::Answered),
             ),
             (
                 "a dismissed diff review",
@@ -1593,6 +1596,113 @@ mod tests {
             finish(&store, &message.id, dismiss);
             assert_eq!(replies(&store), expected, "{what}");
         }
+    }
+
+    #[test]
+    fn a_dismissal_after_a_partial_answer_carries_no_answers() {
+        let (_dir, store) = store();
+        let bot = Address::new(AddressKind::Bot, "triage");
+        let message = store
+            .publish(PublishRequest {
+                title: "t".into(),
+                sender: Some(Address::new(AddressKind::Hc, "t12")),
+                subscribers: vec![bot, Address::user()],
+                status: Some(Status::Pending),
+                questions: vec![question(), question()],
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        store.record_attempt(1, Outcome::Delivered).unwrap();
+        let chosen = Answer {
+            question: "q1".into(),
+            selected: vec!["Yes".into()],
+            other: None,
+            note: None,
+        };
+        store
+            .answer(
+                &message.id,
+                AnswerRequest {
+                    answers: vec![chosen.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let dismissed = finish(&store, &message.id, true);
+        assert_eq!(
+            dismissed.answers,
+            [chosen],
+            "the message keeps what was answered"
+        );
+        let queued = store.deliveries().unwrap();
+        assert_eq!(
+            targets(&store),
+            [("hc:t12".into(), true), ("bot:triage".into(), true)]
+        );
+        for delivery in queued {
+            let reply: Reply = serde_json::from_str(&delivery.body).unwrap();
+            assert_eq!(reply.resolution, Some(Resolution::Dismissed));
+            assert!(
+                reply.answers.is_empty(),
+                "an earlier answer isn't the user's choice once they dismiss"
+            );
+        }
+    }
+
+    /// The TUI closes a message whose review plannotator-tui answers itself with a `PATCH`, as soon as the review
+    /// opens: the user has decided nothing yet.
+    #[test]
+    fn closing_a_message_as_its_review_opens_tells_nobody_but_an_answer_does() {
+        let (_dir, store) = store();
+        let asked = || {
+            from_agent(
+                &store,
+                PublishRequest {
+                    questions: vec![question()],
+                    review: Some(ReviewRequest::Last {
+                        terminal: "t12".into(),
+                        session: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+        };
+        let opened = asked();
+        let closed = store
+            .patch(
+                &opened.id,
+                opened.version,
+                vec![
+                    Op::SetStatus(Status::Done),
+                    Op::SetResolution(Resolution::Answered),
+                ],
+            )
+            .unwrap();
+        assert_eq!(closed.resolution, Some(Resolution::Answered));
+        assert!(targets(&store).is_empty());
+
+        let answered = asked();
+        store
+            .answer(
+                &answered.id,
+                AnswerRequest {
+                    answers: vec![Answer {
+                        question: "q1".into(),
+                        selected: vec!["No".into()],
+                        other: None,
+                        note: None,
+                    }],
+                    done: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            replies(&store),
+            [("hc:t12".into(), Some(Resolution::Answered))]
+        );
     }
 
     #[test]

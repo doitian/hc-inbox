@@ -826,7 +826,7 @@ impl App {
                     return None;
                 }
                 let label = format!("Review open in plannotator-tui; marked done{notice}");
-                self.finish_by_review(&id, waiting.version, Outcome::Done, label)
+                self.finish_by_review(&id, waiting.version, Outcome::Recorded, label)
             }
             ReviewEvent::Decided {
                 id,
@@ -837,7 +837,7 @@ impl App {
                 let waiting = self.claim(&id, token, true)?;
                 let outcome = review::outcome(Some(&decision), direct);
                 let label = match &outcome {
-                    Outcome::Done if direct => "Reviewed; feedback went to the agent, marked done",
+                    Outcome::Recorded => "Reviewed; feedback went to the agent, marked done",
                     Outcome::Done => "Approved; marked done",
                     Outcome::ReplyAndDone(_) => "Approved with notes; marked done",
                     Outcome::Reply(_) => "Changes requested; replied, still pending",
@@ -883,6 +883,13 @@ impl App {
                 answers: Vec::new(),
                 done: true,
                 dismiss: false,
+            }),
+            Outcome::Recorded => Request::Patch(PatchRequest {
+                if_version: reviewed,
+                ops: vec![
+                    Op::SetStatus(Status::Done),
+                    Op::SetResolution(Resolution::Answered),
+                ],
             }),
             Outcome::ReplyAndDone(text) => reply(text, reviewed, true),
             Outcome::Reply(text) => reply(text, reviewed, false),
@@ -983,12 +990,9 @@ impl App {
                     ticket: None,
                     id: message.id.clone(),
                     label: "Dismissed".into(),
-                    request: Request::Answer(AnswerRequest {
-                        if_version: Some(message.version),
-                        answers: Vec::new(),
-                        done: false,
-                        dismiss: true,
-                    }),
+                    request: Request::Dismiss {
+                        if_version: message.version,
+                    },
                 }));
             }
             _ => {}

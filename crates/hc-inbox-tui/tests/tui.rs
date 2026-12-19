@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, Client, Endpoint, Message, PublishRequest, Resolution,
-    ReviewRequest, Status,
+    Address, AddressKind, AnswerRequest, Client, Endpoint, HistoryEvent, Message, PublishRequest,
+    Resolution, ReviewRequest, Status,
 };
 use hc_inbox_server::{Config, Server};
 use hc_inbox_tui::app::{App, Effect};
@@ -181,6 +181,142 @@ async fn jobs_report_saves_and_conflicts() {
     };
     assert_eq!(saved.status, Status::Done);
     assert_eq!(saved.resolution, Some(Resolution::Answered));
+}
+
+fn dismiss(id: &str, if_version: u64) -> Job {
+    Job {
+        ticket: None,
+        id: id.into(),
+        label: "Dismissed".into(),
+        request: Request::Dismiss { if_version },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x_dismisses_as_the_users_answer() {
+    let server = TestServer::start().await;
+    let message = server.publish(pending("deploy")).await;
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    let endpoint = server.endpoint();
+    std::thread::spawn(move || worker::serve_jobs(endpoint, queued, send));
+    let updates = shared(receive);
+
+    jobs.send(dismiss(&message.id, message.version + 5))
+        .unwrap();
+    let Update::Rejected { current, .. } = next(&updates).await else {
+        panic!("a stale version is rejected");
+    };
+    assert_eq!(current.unwrap().version, message.version);
+    let untouched = server.client().get(&message.id).await.unwrap();
+    assert_eq!(
+        untouched.status,
+        Status::Pending,
+        "a conflict is no reason to dismiss another way"
+    );
+
+    jobs.send(dismiss(&message.id, message.version)).unwrap();
+    let Update::Saved { message: saved, .. } = next(&updates).await else {
+        panic!("the dismissal is saved");
+    };
+    assert_eq!(saved.status, Status::Done);
+    assert_eq!(saved.resolution, Some(Resolution::Dismissed));
+    let stored = server.client().get(&message.id).await.unwrap();
+    assert_eq!(
+        stored.history.last().unwrap().event,
+        HistoryEvent::Answered {
+            answers: vec![],
+            done: true,
+            dismissed: true
+        }
+    );
+}
+
+/// A server from before `dismiss`, at `socket`: it drops that key, so it refuses the dismissal as an answer that
+/// neither answers nor finishes, and it applies a `PATCH`. Each request is logged as its first line and its body.
+fn old_server(socket: &Path, patched: &Message) -> Arc<std::sync::Mutex<Vec<String>>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = log.clone();
+    let patched = serde_json::to_string(patched).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                let header = header.trim().to_ascii_lowercase();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some(value) = header.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let (status, answer) = if request.starts_with("PATCH ") {
+                ("200 OK", patched.clone())
+            } else {
+                (
+                    "422 Unprocessable Entity",
+                    r#"{"error":"no answers"}"#.to_string(),
+                )
+            };
+            seen.lock().unwrap().push(format!(
+                "{} {}",
+                request.trim(),
+                String::from_utf8(body).unwrap()
+            ));
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .unwrap();
+        }
+    });
+    log
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x_still_dismisses_on_a_server_from_before_dismiss() {
+    let server = TestServer::start().await;
+    let mut dismissed = server.publish(pending("deploy")).await;
+    dismissed.status = Status::Done;
+    dismissed.resolution = Some(Resolution::Dismissed);
+    let socket = server.dir.path().join("old.sock");
+    let requests = old_server(&socket, &dismissed);
+
+    let (jobs, queued) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || worker::serve_jobs(Endpoint::Unix(socket), queued, send));
+    let updates = shared(receive);
+    jobs.send(dismiss(&dismissed.id, 7)).unwrap();
+    let Update::Saved { message: saved, .. } = next(&updates).await else {
+        panic!("the dismissal is saved");
+    };
+    assert_eq!(saved.resolution, Some(Resolution::Dismissed));
+
+    let path = format!("/v1/messages/{}", dismissed.id);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            format!(
+                r#"POST {path}/answers HTTP/1.1 {{"if_version":7,"answers":[],"done":false,"dismiss":true}}"#
+            ),
+            format!(
+                r#"PATCH {path} HTTP/1.1 {{"if_version":7,"ops":[{{"set_status":"done"}},{{"set_resolution":"dismissed"}}]}}"#
+            ),
+        ],
+        "the PATCH that dismissed before, at the same version"
+    );
 }
 
 /// A program at `path` that appends its arguments, and its input when `stdin` is set, to `log`.
