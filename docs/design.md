@@ -406,8 +406,9 @@ hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses; `p` show
 pretty-printed with every digit kept (compact instead when indenting would make it more than eight times longer, as
 deep nesting does), in place of its body, until pressed again or the selection moves to another message, however it
 moves; coming back shows the body. A payload that is a JSON string holding a JSON object or array, as when a publisher
-quoted the JSON, shows that JSON pretty-printed instead, and so does a body that is a JSON object or array. JSON that
-would take more than 10,000 lines there shows compact, so it stays within the pane's scroll range. The detail shows the message's URL under its sender. A title of several lines (split
+quoted the JSON, shows that JSON pretty-printed instead, and so does a body that is a JSON object or array. When the
+indented form, wrapped to the pane's current width, would run past the 65,535 rows the pane can scroll, the body shows
+as written and the payload compact instead. The detail shows the message's URL under its sender. A title of several lines (split
 at LF, CRLF or a lone CR) shows its first line, marked `…`, in the list, and every line in the detail. It follows `/v1/events`, so changes from bots
 appear without a refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message
 becomes pending.

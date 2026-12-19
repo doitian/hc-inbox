@@ -23,23 +23,9 @@ pub fn payload(raw: &str) -> String {
         .unwrap_or_else(|| json::pretty(raw))
 }
 
-/// The most lines indented JSON may take on screen. The detail pane scrolls at most
-/// `u16::MAX` rows, and wrapping adds rows, so longer JSON, such as a long flat array, shows
-/// compact, wrapping to far fewer rows.
-pub const SCREEN_LINES: usize = 10_000;
-
-/// Indented JSON from [`json_text`] or [`payload`], compact when it is over [`SCREEN_LINES`].
-pub fn on_screen(json: String) -> String {
-    if json.lines().count() > SCREEN_LINES {
-        json::compact(&json)
-    } else {
-        json
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{SCREEN_LINES, json_text, on_screen, payload};
+    use super::{json_text, payload};
 
     #[test]
     fn objects_and_arrays_are_indented_and_other_text_is_not() {
@@ -69,19 +55,5 @@ mod tests {
         assert_eq!(payload(r#""plain text""#), r#""plain text""#);
         assert_eq!(payload(r#""42""#), r#""42""#);
         assert_eq!(payload(r#"{"s":"{}"}"#), "{\n  \"s\": \"{}\"\n}");
-    }
-
-    #[test]
-    fn a_long_flat_array_shows_compact_on_screen() {
-        let zeros = format!("[{}]", vec!["0"; 70_000].join(", "));
-        let indented = json_text(&zeros).unwrap();
-        assert!(indented.lines().count() > SCREEN_LINES);
-        assert_eq!(on_screen(indented), zeros.replace(' ', ""));
-        let short = json_text("[0, 0]").unwrap();
-        assert_eq!(on_screen(short.clone()), short);
-        assert_eq!(
-            on_screen(payload(&format!("{zeros:?}"))),
-            zeros.replace(' ', "")
-        );
     }
 }

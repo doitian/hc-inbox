@@ -1,4 +1,4 @@
-use hc_inbox_proto::{Address, Message, ReviewRequest, Status};
+use hc_inbox_proto::{Address, Message, ReviewRequest, Status, json};
 use jiff::tz::TimeZone;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -156,7 +156,9 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn detail_lines(message: &Message, show_payload: bool) -> Vec<Line<'static>> {
+/// With `indent`, JSON bodies and payloads show indented; without, as written (a payload
+/// compact), which wraps to fewer rows.
+fn detail_lines(message: &Message, show_payload: bool, indent: bool) -> Vec<Line<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let mut out: Vec<Line> = title_lines(&message.title)
@@ -219,14 +221,18 @@ fn detail_lines(message: &Message, show_payload: bool) -> Vec<Line<'static>> {
         match &message.payload {
             Some(payload) => {
                 out.push(Line::styled("payload (p shows the body)", dim));
-                out.extend(lines(&pretty::on_screen(pretty::payload(payload.get()))));
+                if indent {
+                    out.extend(lines(&pretty::payload(payload.get())));
+                } else {
+                    out.extend(lines(&json::compact(payload.get())));
+                }
             }
             None => out.push(Line::styled("no payload (p shows the body)", dim)),
         }
     } else if !message.body.trim().is_empty() {
         out.push(Line::raw(""));
-        match pretty::json_text(&message.body) {
-            Some(json) => out.extend(lines(&pretty::on_screen(json))),
+        match pretty::json_text(&message.body).filter(|_| indent) {
+            Some(json) => out.extend(lines(&json)),
             None => out.extend(lines(&message.body)),
         }
     }
@@ -320,11 +326,37 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(block, area);
         return;
     };
-    let paragraph = Paragraph::new(detail_lines(message, app.shows_payload(&message.id)))
+    let show_payload = app.shows_payload(&message.id);
+    let width = block.inner(area).width;
+    let mut lines = detail_lines(message, show_payload, true);
+    if !scrolls_through(&lines, width) {
+        lines = detail_lines(message, show_payload, false);
+    }
+    let paragraph = detail_paragraph(lines)
         .block(block)
-        .wrap(Wrap { trim: false })
         .scroll((app.detail_scroll, 0));
     frame.render_widget(paragraph, area);
+}
+
+fn detail_paragraph(lines: Vec<Line<'static>>) -> Paragraph<'static> {
+    Paragraph::new(lines).wrap(Wrap { trim: false })
+}
+
+/// Whether every row of `lines`, wrapped to `width`, is in reach of the `u16` scroll offset.
+/// A row holds at least one character, so short text needs no wrapping to tell.
+fn scrolls_through(lines: &[Line<'static>], width: u16) -> bool {
+    let limit = usize::from(u16::MAX);
+    let most_rows: usize = lines
+        .iter()
+        .map(|line| {
+            1 + line
+                .spans
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum::<usize>()
+        })
+        .sum();
+    most_rows <= limit || detail_paragraph(lines.to_vec()).line_count(width) <= limit
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
