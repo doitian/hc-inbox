@@ -194,8 +194,9 @@ minimal, and use the `*_file` keys, since it doesn't copy secrets from the envir
 ### Retention
 
 Done messages, whether answered, dismissed, forwarded or marked done, are deleted once they haven't changed for
-`purge_after` (30 days by default). The server checks for them every `purge_interval` (7 days by default), counted
-from the last purge, which the database keeps across restarts. Messages in any other status are kept.
+`purge_after` (30 days by default). The server purges them every `purge_interval` (7 days by default, at most once
+a minute), counted from the last purge, which the database keeps across restarts. Messages in any other status are
+kept. A publish retried with the idempotency key of a purged message answers 410 instead of publishing it again.
 
 ```toml
 purge_after = "90d"

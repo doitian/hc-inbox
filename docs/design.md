@@ -74,12 +74,12 @@ already keeps its bots.
 | `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
 | `GET /v1/health`                 | Version and counts                                                     |
 
-Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 415 (no JSON content type) or 422
+Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 410, 415 (no JSON content type) or 422
 (invalid values). A publish body with a key it doesn't know, or a list with an unknown query parameter, is malformed
 (400) rather than having the key dropped, so an obsolete or misspelled `subscribers` can't send the message through the
 forward rules instead. A 409 also carries `current`, the message as it is now, so a client can show what changed and
 retry. A publish that creates a message answers 201; a retry with a known `idempotency_key` answers 200 with the message
-the first one created. Lists (most recently updated first, `limit` 100 by default) and events carry messages without
+the first one created, or 410 once that message has been [purged](#retention). Lists (most recently updated first, `limit` 100 by default) and events carry messages without
 their history.
 
 Each event is `{"seq": n, "change": <history entry>, "message": …}`; the SSE `id` is `seq` and the SSE `event` is the
@@ -772,17 +772,20 @@ message at each purge. Messages in any other status are kept however old they ar
 purge is kept, since a newer change moved its `updated` time.
 
 The time of the last purge is kept in `meta`, so a server that restarts more often than `purge_interval` still purges.
-The server checks at start and then every hour whether `purge_interval` has passed since the last purge on the wall
-clock, so a machine that slept past a purge's time purges within the hour of waking. A database that has never been
-purged is purged when the server starts.
+The server checks at start, then sleeps until the next purge is due, but at least a minute and at most an hour before
+it reads the wall clock again, so a machine that slept past a purge's time purges within the hour of waking and a
+`purge_interval` under a minute purges once a minute. A database that has never been purged is purged when the
+server starts.
 
-A purge is one write transaction. It removes each purged message, its `by_status` entry, its events and the
-idempotency keys that name it, so a publish with such a key creates a new message. It keeps the feed item ids, so a
-feed that replays a purged item still has it dropped, and the deliveries still queued for it, which carry their own
+A purge is one write transaction. It removes each purged message, its `by_status` entry and its events. It keeps the
+idempotency keys that name it, so a retry of its publish answers 410 rather than publishing it again; the feed item
+ids, so a feed that replays a purged item still has it dropped; and the deliveries still queued for it, which carry their own
 body and record their attempts without it. Before it removes events it records the last event's sequence number in
 `meta`, and the server counts on from it, so a sequence number is never used twice even when the last event belonged
 to a purged message; the event stream and the notifier read that number with the events, from one snapshot, and
-go on from it past the removed ones. No event announces a purge: a client that holds a purged message sees it gone when it next lists
+go on from it past the removed ones. A pending message the notifier tracks may be finished and purged before it reads
+the change that finished it; the notifier finds it gone when it reads the messages to list, and forgets it. No event
+announces a purge: a client that holds a purged message sees it gone when it next lists
 or shows it. The database file doesn't shrink; redb reuses the freed pages.
 
 ## Service
