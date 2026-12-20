@@ -397,6 +397,7 @@ pane, the top border shows the visible rows and the total. If your terminal send
 | `r`                        | Open the review request in plannotator-tui (again: stop waiting for it)  |
 | `f`                        | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
 | `c`                        | Chat with agents or bots picked with `@`                                 |
+| `Ctrl+Y`                   | Copy a prompt for an agent to check the selected message                 |
 | `p`                        | Switch between the message body and raw payload                         |
 | `a`                        | Switch between pending and all messages                                 |
 | `d` / `x`                  | Mark done / dismiss; an agent waiting on an answer is told               |
@@ -405,6 +406,10 @@ pane, the top border shows the visible rows and the total. If your terminal send
 | `PageUp` / `PageDown`      | Scroll a long answer prompt, note or free text in the answer form        |
 | `ctrl-PageUp` / `PageDown` | Scroll a long answer prompt while typing in the note or free text        |
 | `?` / `q`                  | Keys / quit                                                              |
+
+Paste the `Ctrl+Y` prompt into an agent with access to `hc-inbox-cli`. It asks the agent to read the message and
+history, then recommend next steps without replying or changing the message. It copies the lookup command, not
+the message contents. Over SSH or without a desktop clipboard helper, enable OSC 52 clipboard writes in your terminal.
 
 **Once a message is done, you can't answer its questions.** For messages with questions, confirm with `y` before
 marking done, dismissing, forwarding, starting a review or finishing with skipped questions. `n` or `Esc` goes back.

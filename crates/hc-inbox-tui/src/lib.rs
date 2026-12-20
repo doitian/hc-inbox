@@ -194,6 +194,13 @@ fn carry_out(
 ) -> bool {
     match effect {
         Effect::Quit => return false,
+        Effect::CopyPrompt(prompt) => {
+            let updates = updates.clone();
+            std::thread::spawn(move || {
+                let result = worker::copy_prompt(&prompt).map_err(|e| e.to_string());
+                let _ = updates.send(Update::Clipboard(result));
+            });
+        }
         Effect::Job(job) => {
             let unrouted = job.clone();
             let routed = route::route(job, app.machines(), app.home(), |id| {

@@ -565,6 +565,11 @@ scroll down/up by at most ten rows, never more than a screenful, stopping at the
 for enhanced key reporting outside prompts so compatible terminals distinguish `Shift+Space` from `Space`. Plain
 `b` also scrolls up. A modified letter such as `Ctrl+D` does not run the plain letter's action.
 
+`Ctrl+Y` copies a one-line prompt to give an agent. It asks the agent to inspect the selected message and history
+with `hc-inbox-cli show <id> --json` (including `--on <machine>` for another machine) and report back without
+replying or changing the message. It includes no message contents and sends nothing to the inbox. Copy uses
+`pbcopy`, `clip.exe`, `wl-copy` or `xclip` locally, or terminal clipboard writes (OSC 52) over SSH or without a helper.
+
 An open message with questions asks for confirmation before `d`, `x`, submitting a forward, or starting a review
 that could close it. The answer form asks before finishing with any questions left unanswered, not when sending
 the last complete answer. `y` confirms the displayed action on that version of the message; `n` or `Esc` returns

@@ -151,6 +151,52 @@ fn j_k_and_ctrl_j_ctrl_k_move_the_selection() {
 }
 
 #[test]
+fn copy_prompt_uses_the_selected_machine_without_copying_message_contents() {
+    let mut app = two_machines();
+    assert!(screen(&app).contains("ctrl-y copy prompt"));
+    let Some(Effect::CopyPrompt(remote)) = app.handle_key(ctrl('y')) else {
+        panic!("expected a remote prompt");
+    };
+    assert!(
+        remote.contains("`hc-inbox-cli --on d7l show there --json`"),
+        "{remote}"
+    );
+    assert_eq!(app.selected().unwrap().id, "there");
+    press(&mut app, "j");
+    let Some(Effect::CopyPrompt(local)) = app.handle_key(ctrl('y')) else {
+        panic!("expected a local prompt");
+    };
+    assert!(local.contains("`hc-inbox-cli show here --json`"), "{local}");
+    assert!(!local.contains("title here"));
+
+    let mut app = app_with(vec![message(
+        "msg_123",
+        "2026-01-02T03:00:00Z",
+        json!({"status":"done","title":"private","body":"private","payload":{"value":"private"}}),
+    )]);
+    assert!(app.handle_key(ctrl('y')).is_none());
+    assert!(screen(&app).contains("Select a message"));
+    press(&mut app, "ap");
+    let Some(Effect::CopyPrompt(prompt)) = app.handle_key(ctrl('y')) else {
+        panic!("done messages also have an agent prompt");
+    };
+    assert!(prompt.contains("show msg_123 --json"));
+    assert!(!prompt.contains("private"));
+}
+
+#[test]
+fn copying_cannot_confirm_a_close_or_embed_commands_from_an_id() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "d");
+    assert!(app.handle_key(ctrl('y')).is_none());
+    assert!(screen(&app).contains("y confirm"));
+
+    let mut app = app_with(vec![message("bad;cmd", "2026-01-02T03:00:00Z", json!({}))]);
+    assert!(app.handle_key(ctrl('y')).is_none());
+    assert!(screen(&app).contains("Cannot copy prompt"));
+}
+
+#[test]
 fn the_selection_follows_its_message_and_falls_to_the_next() {
     let mut app = app_with(vec![
         message("a", "2026-01-02T03:03:00Z", json!({})),

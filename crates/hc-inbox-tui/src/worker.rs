@@ -1,5 +1,6 @@
 //! The threads that talk to the server and to hc, so the screen never waits on them.
 
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender};
@@ -159,6 +160,7 @@ pub enum Update {
         ticket: Option<u64>,
     },
     Review(ReviewEvent),
+    Clipboard(Result<&'static str, String>),
     Terminals(Vec<Agent>),
     TerminalTitles(Vec<(String, Option<String>)>),
     Agents(Result<Vec<Agent>, String>),
@@ -548,6 +550,53 @@ fn mark_bots(agents: &mut [Agent], json: &[u8], on: Option<&str>) {
             agent.bot = Some(name);
         }
     }
+}
+
+/// Prefer the desktop clipboard locally. Over SSH only the terminal can reach the
+/// user's clipboard, and OSC 52 has no acknowledgement.
+pub(crate) fn copy_prompt(prompt: &str) -> io::Result<&'static str> {
+    use crossterm::clipboard::CopyToClipboard;
+
+    let has = |name| std::env::var_os(name).is_some();
+    let desktop = if has("SSH_TTY") || has("SSH_CONNECTION") {
+        None
+    } else if cfg!(target_os = "macos") {
+        Some(("pbcopy", &[][..]))
+    } else if cfg!(windows) {
+        Some(("clip.exe", &[][..]))
+    } else if has("WAYLAND_DISPLAY") {
+        Some(("wl-copy", &[][..]))
+    } else if has("DISPLAY") {
+        Some(("xclip", &["-selection", "clipboard"][..]))
+    } else {
+        None
+    };
+    if let Some((program, args)) = desktop {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let written = child.stdin.take().unwrap().write_all(prompt.as_bytes());
+                let status = child.wait()?;
+                written?;
+                if !status.success() {
+                    return Err(io::Error::other(format!("{program} exited with {status}")));
+                }
+                return Ok("Agent prompt copied");
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    crossterm::execute!(
+        io::stdout().lock(),
+        CopyToClipboard::to_clipboard_from(prompt)
+    )?;
+    Ok("Agent prompt sent to terminal clipboard (OSC 52)")
 }
 
 fn parse_agents(json: &[u8]) -> Result<Vec<Agent>, String> {

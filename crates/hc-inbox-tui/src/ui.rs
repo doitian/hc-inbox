@@ -80,6 +80,7 @@ const HELP: &[(&str, &str)] = &[
     ("enter", "answer questions (←/→ switch, tab for a note)"),
     ("r", "review in plannotator-tui; again to stop waiting"),
     ("f", "forward to an hc agent or bot"),
+    ("ctrl-y", "copy a prompt for an agent to check this message"),
     ("c", "chat with agents picked with @"),
     ("d", "mark done"),
     ("x", "dismiss"),
@@ -593,7 +594,7 @@ fn render_footer(frame: &mut Frame, app: &App, selected: Option<&Message>, area:
         (None, _) if app.mode == Mode::Help => ("Press any key to close".into(), Style::new()),
         (None, _) if app.mode != Mode::Normal => return,
         (None, _) => {
-            let mut keys = Vec::with_capacity(11);
+            let mut keys = Vec::with_capacity(12);
             let open = selected.filter(|m| m.status != Status::Done);
             if open.is_some_and(|m| !m.questions.is_empty()) {
                 keys.push(("enter", "answer"));
@@ -611,6 +612,7 @@ fn render_footer(frame: &mut Frame, app: &App, selected: Option<&Message>, area:
                     keys.push(("r", "review"));
                 }
                 keys.push(("f", "forward"));
+                keys.push(("ctrl-y", "copy prompt"));
             }
             keys.push(("c", "chat"));
             if open.is_some() {
