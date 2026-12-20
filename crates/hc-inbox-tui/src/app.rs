@@ -485,6 +485,22 @@ pub enum Mode {
 }
 
 #[derive(Debug)]
+pub(crate) enum Closing {
+    Done,
+    Dismiss,
+    Forward(Address),
+    Review,
+    Partial(Vec<Answer>),
+}
+
+#[derive(Debug)]
+pub(crate) struct Confirmation {
+    pub id: String,
+    pub version: u64,
+    pub action: Closing,
+}
+
+#[derive(Debug)]
 pub struct App {
     /// The most recently updated first.
     messages: Vec<Message>,
@@ -493,6 +509,7 @@ pub struct App {
     /// Where the selection was, for when its message leaves the list.
     selected_index: usize,
     pub mode: Mode,
+    pub(crate) confirmation: Option<Confirmation>,
     pub notice: Option<Notice>,
     pub connection: Connection,
     reviews: HashMap<String, Waiting>,
@@ -540,6 +557,7 @@ impl App {
             selected: None,
             selected_index: 0,
             mode: Mode::Normal,
+            confirmation: None,
             notice: None,
             connection: Connection::Connecting,
             reviews: HashMap::new(),
@@ -1029,6 +1047,9 @@ impl App {
 
     /// Inserts pasted text in the focused text box, never as keys that could send or move.
     pub fn handle_paste(&mut self, text: &str) {
+        if self.confirmation.is_some() {
+            return;
+        }
         let text = paste_text(text);
         if text.is_empty() {
             return;
@@ -1067,6 +1088,17 @@ impl App {
     fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Effect::Quit);
+        }
+        if self.confirmation.is_some() {
+            match (key.code, key.modifiers) {
+                (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                    let confirmed = self.confirmation.take()?;
+                    return self.close_message(confirmed, true);
+                }
+                (KeyCode::Esc | KeyCode::Char('n'), _) => self.confirmation = None,
+                _ => {}
+            }
+            return None;
         }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.normal_key(key),
@@ -1139,44 +1171,91 @@ impl App {
                 });
                 return Some(Effect::LoadAgents);
             }
-            KeyCode::Char('d') => {
-                let message = self.open_selected("mark done")?;
-                return Some(Effect::Job(Job {
-                    ticket: None,
-                    id: message.id.clone(),
-                    label: "Marked done".into(),
-                    request: Request::Answer(AnswerRequest {
-                        if_version: Some(message.version),
-                        answers: Vec::new(),
-                        done: true,
-                        dismiss: false,
-                    }),
-                }));
-            }
-            KeyCode::Char('x') => {
-                let message = self.open_selected("dismiss")?;
-                return Some(Effect::Job(Job {
-                    ticket: None,
-                    id: message.id.clone(),
-                    label: "Dismissed".into(),
-                    request: Request::Dismiss {
-                        if_version: message.version,
+            KeyCode::Char(c @ ('d' | 'x')) => {
+                let message = self.selected()?;
+                if message.status == Status::Done {
+                    let action = if c == 'd' { "mark done" } else { "dismiss" };
+                    self.warn(format!("Cannot {action}: the message is already done"));
+                    return None;
+                }
+                let action = if c == 'd' {
+                    Closing::Done
+                } else {
+                    Closing::Dismiss
+                };
+                return self.close_message(
+                    Confirmation {
+                        id: message.id.clone(),
+                        version: message.version,
+                        action,
                     },
-                }));
+                    false,
+                );
             }
             _ => {}
         }
         None
     }
 
-    /// The selected message unless it is already done.
-    fn open_selected(&mut self, action: &str) -> Option<Message> {
-        let message = self.selected()?.clone();
-        if message.status == Status::Done {
-            self.warn(format!("Cannot {action}: the message is already done"));
+    /// Freeze the action (including a picked terminal) before asking. A background
+    /// update must never transfer consent to another version or message.
+    fn close_message(&mut self, pending: Confirmation, confirmed: bool) -> Option<Effect> {
+        let Some(message) = self
+            .message(&pending.id)
+            .filter(|m| m.version == pending.version)
+        else {
+            self.mode = Mode::Normal;
+            self.warn("Message changed; nothing sent. Check it and try again.");
+            return None;
+        };
+        if !confirmed && message.status != Status::Done && !message.questions.is_empty() {
+            self.confirmation = Some(pending);
             return None;
         }
-        Some(message)
+        let Confirmation {
+            id,
+            version,
+            action,
+        } = pending;
+        let (label, request) = match action {
+            Closing::Done => (
+                "Marked done".into(),
+                Request::Answer(AnswerRequest {
+                    if_version: Some(version),
+                    answers: Vec::new(),
+                    done: true,
+                    dismiss: false,
+                }),
+            ),
+            Closing::Dismiss => (
+                "Dismissed".into(),
+                Request::Dismiss {
+                    if_version: version,
+                },
+            ),
+            Closing::Forward(target) => {
+                self.mode = Mode::Normal;
+                (
+                    format!("Forwarded to {target}"),
+                    Request::Patch(PatchRequest {
+                        if_version: version,
+                        ops: vec![
+                            Op::AddSubscriber(target),
+                            Op::SetStatus(Status::Done),
+                            Op::SetResolution(Resolution::Forwarded),
+                        ],
+                    }),
+                )
+            }
+            Closing::Review => return Some(self.launch_review(message.clone())),
+            Closing::Partial(answers) => return Some(self.send_answers(answers, true)),
+        };
+        Some(Effect::Job(Job {
+            ticket: None,
+            id,
+            label,
+            request,
+        }))
     }
 
     fn start_answer(&mut self) -> Option<Effect> {
@@ -1298,7 +1377,8 @@ impl App {
     /// "Other…" without its text yet goes to the text instead; a blank free-text question is skipped,
     /// finishing the message when none is left open.
     fn submit_answer(&mut self, mut form: Answering) -> Option<Effect> {
-        let Some(answer) = form.answer() else {
+        let answer = form.answer();
+        if answer.is_none() {
             if !form.question().choices.is_empty() {
                 form.focus = Focus::Other;
                 form.editor_scroll.set(0);
@@ -1311,51 +1391,57 @@ impl App {
                 self.mode = Mode::Answer(form);
                 return None;
             }
-            let label = if form.answered.iter().any(|answered| *answered) {
-                "Answered; marked done"
-            } else {
-                "Marked done"
-            };
-            let ticket = self.next_token;
-            self.next_token += 1;
-            let job = Job {
-                id: form.id.clone(),
-                label: label.into(),
-                request: Request::Answer(AnswerRequest {
-                    if_version: Some(form.version),
-                    answers: form.saved_answers.clone(),
-                    done: true,
-                    dismiss: false,
-                }),
-                ticket: Some(ticket),
-            };
-            form.sending = Some(ticket);
-            self.mode = Mode::Answer(form);
-            return Some(Effect::Job(job));
-        };
+        }
         form.skipped[form.current] = false;
         let done = form.finishes_here();
-        let label = if done {
+        let incomplete = done
+            && form
+                .answered
+                .iter()
+                .enumerate()
+                .any(|(i, answered)| !answered && (i != form.current || answer.is_none()));
+        let answers = match answer {
+            Some(answer) => vec![answer],
+            None => form.saved_answers.clone(),
+        };
+        if incomplete {
+            let pending = Confirmation {
+                id: form.id.clone(),
+                version: form.version,
+                action: Closing::Partial(answers),
+            };
+            self.mode = Mode::Answer(form);
+            return self.close_message(pending, false);
+        }
+        self.mode = Mode::Answer(form);
+        Some(self.send_answers(answers, done))
+    }
+
+    fn send_answers(&mut self, answers: Vec<Answer>, done: bool) -> Effect {
+        let Mode::Answer(form) = &mut self.mode else {
+            unreachable!("only the answer form submits answers")
+        };
+        let label = if answers.is_empty() {
+            "Marked done"
+        } else if done {
             "Answered; marked done"
         } else {
-            "Answered"
+            "Answer saved; answers not sent yet"
         };
         let ticket = self.next_token;
         self.next_token += 1;
-        let job = Job {
+        form.sending = Some(ticket);
+        Effect::Job(Job {
             id: form.id.clone(),
             label: label.into(),
             request: Request::Answer(AnswerRequest {
                 if_version: Some(form.version),
-                answers: vec![answer],
+                answers,
                 done,
                 dismiss: false,
             }),
             ticket: Some(ticket),
-        };
-        form.sending = Some(ticket);
-        self.mode = Mode::Answer(form);
-        Some(Effect::Job(job))
+        })
     }
 
     /// Moves the answer form on once the server has saved the answer it sent.
@@ -1383,19 +1469,13 @@ impl App {
                     self.mode = Mode::Forward(forward);
                     return None;
                 };
-                return Some(Effect::Job(Job {
-                    ticket: None,
+                let pending = Confirmation {
                     id: forward.id.clone(),
-                    label: format!("Forwarded to {target}"),
-                    request: Request::Patch(PatchRequest {
-                        if_version: forward.version,
-                        ops: vec![
-                            Op::AddSubscriber(target),
-                            Op::SetStatus(Status::Done),
-                            Op::SetResolution(Resolution::Forwarded),
-                        ],
-                    }),
-                }));
+                    version: forward.version,
+                    action: Closing::Forward(target),
+                };
+                self.mode = Mode::Forward(forward);
+                return self.close_message(pending, false);
             }
             KeyCode::Backspace => {
                 forward.query.pop();
@@ -1564,7 +1644,7 @@ impl App {
     }
 
     fn review(&mut self) -> Option<Effect> {
-        let message = self.selected()?.clone();
+        let message = self.selected()?;
         let machine = self.machine_of(&message.id);
         if machine != LOCAL {
             let text = format!(
@@ -1573,11 +1653,14 @@ impl App {
             self.warn(text);
             return None;
         }
-        if let Some(waiting) = self.reviews.remove(&message.id) {
+        let id = message.id.clone();
+        let version = message.version;
+        if let Some(waiting) = self.reviews.remove(&id) {
             waiting.cancel.store(true, Ordering::Relaxed);
             self.say("Stopped waiting for the review");
             return None;
         }
+        let message = self.message(&id)?;
         if let Some(Err(err)) = message.review.as_ref().map(ReviewRequest::validate) {
             self.warn(format!("Cannot open the review: {err}"));
             return None;
@@ -1586,6 +1669,17 @@ impl App {
             self.warn("Nothing to review: no review request, body or payload");
             return None;
         }
+        self.close_message(
+            Confirmation {
+                id,
+                version,
+                action: Closing::Review,
+            },
+            false,
+        )
+    }
+
+    fn launch_review(&mut self, message: Message) -> Effect {
         self.next_token += 1;
         let waiting = Waiting {
             token: self.next_token,
@@ -1594,11 +1688,11 @@ impl App {
         };
         self.reviews.insert(message.id.clone(), waiting.clone());
         self.say("Opening the review…");
-        Some(Effect::Review {
+        Effect::Review {
             message: Box::new(message),
             token: waiting.token,
             cancel: waiting.cancel,
-        })
+        }
     }
 }
 

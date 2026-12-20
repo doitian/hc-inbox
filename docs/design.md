@@ -565,6 +565,13 @@ scroll down/up by at most ten rows, never more than a screenful, stopping at the
 for enhanced key reporting outside prompts so compatible terminals distinguish `Shift+Space` from `Space`. Plain
 `b` also scrolls up. A modified letter such as `Ctrl+D` does not run the plain letter's action.
 
+An open message with questions asks for confirmation before `d`, `x`, submitting a forward, or starting a review
+that could close it. The answer form asks before finishing with any questions left unanswered, not when sending
+the last complete answer. `y` confirms the displayed action on that version of the message; `n` or `Esc` returns
+to the inbox, filter or form without sending. Neither a repeated shortcut nor `Enter` confirms. A changed version
+invalidates confirmation. Notices without questions need no confirmation. While more questions remain, the
+status line distinguishes a saved answer from a reply sent to the thread.
+
 The detail shows each `from` and `to` address with its original name on its own line. An indented line below an `hc`
 address adds the live terminal's name (or its title if unnamed), agent and location when available, refreshed in the
 background. Nerd Font icons distinguish agents, plain terminals, bots, users and webhooks in the detail, forward list

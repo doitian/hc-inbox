@@ -406,7 +406,9 @@ pane, the top border shows the visible rows and the total. If your terminal send
 | `ctrl-PageUp` / `PageDown` | Scroll a long answer prompt while typing in the note or free text        |
 | `?` / `q`                  | Keys / quit                                                              |
 
-Answering the last open question finishes the message. Reviews run `plannotator-tui hc open|review|last`; see
+**Once a message is done, you can't answer its questions.** For messages with questions, confirm with `y` before
+marking done, dismissing, forwarding, starting a review or finishing with skipped questions. `n` or `Esc` goes back.
+Answering the last open question without skips finishes immediately. Reviews run `plannotator-tui hc open|review|last`; see
 [Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for what happens to the message after
 each kind. A review of a message body, or of a file request without a `terminal`, opens on the inbox's own hc
 terminal, so run `hc-inbox-tui` inside hc for those. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries

@@ -80,6 +80,15 @@ fn recorded(if_version: u64) -> Request {
     })
 }
 
+fn confirm_close(app: &mut App, keys: &str) -> Option<Effect> {
+    assert!(
+        press(app, keys).is_none(),
+        "nothing sent before confirmation"
+    );
+    assert!(screen(app).contains("y confirm"), "{}", screen(app));
+    press(app, "y")
+}
+
 fn answer_request(effect: Option<Effect>) -> AnswerRequest {
     match job(effect).request {
         Request::Answer(request) => request,
@@ -538,10 +547,8 @@ fn an_answer_is_sent_against_the_version_its_prompt_opened_on() {
     let mut newer = rollback();
     newer.version = 5;
     app.update(Update::Event(Box::new(event(newer))));
-    let Request::Patch(patch) = job(press(&mut app, "bot:triage\n")).request else {
-        panic!("forward patches");
-    };
-    assert_eq!(patch.if_version, 4);
+    assert!(press(&mut app, "bot:triage\n").is_none());
+    assert!(screen(&app).contains("Message changed; nothing sent"));
 }
 
 #[test]
@@ -642,7 +649,7 @@ fn skipping_a_blank_free_text_question_finishes_with_the_answers_given() {
     assert_eq!(form(&app).focus, Focus::Other, "q2 has no choices");
     press(&mut app, "   ");
     assert!(screen(&app).contains("enter finish"), "{}", screen(&app));
-    let request = answer_request(press(&mut app, "\n"));
+    let request = answer_request(confirm_close(&mut app, "\n"));
     assert_eq!(request.if_version, Some(3));
     assert!(request.done);
     assert_eq!(request.answers.len(), 1, "the saved q1 answer goes with it");
@@ -679,7 +686,7 @@ fn blank_questions_are_skipped_in_turn_until_none_is_left_open() {
     let saved = save(&mut app, msg, &request);
     assert_eq!(form(&app).current, 2, "the skipped q1 does not come back");
     assert!(screen(&app).contains("enter finish"), "{}", screen(&app));
-    let request = answer_request(press(&mut app, "\n"));
+    let request = answer_request(confirm_close(&mut app, "\n"));
     assert!(request.done, "the last blank question finishes the message");
     assert_eq!(request.answers.len(), 1, "the saved q2 answer goes with it");
     assert_eq!(request.answers[0].question, "q2");
@@ -727,7 +734,7 @@ fn skipping_every_blank_question_in_a_row_finishes_the_message() {
     press(&mut app, "\n");
     assert!(press(&mut app, "\n").is_none());
     assert_eq!(form(&app).current, 1);
-    let request = answer_request(press(&mut app, "\n"));
+    let request = answer_request(confirm_close(&mut app, "\n"));
     assert!(request.done);
     assert!(request.answers.is_empty());
     save(&mut app, msg, &request);
@@ -756,7 +763,7 @@ fn a_terminal_review_finishes_with_the_saved_answers_in_both_visiting_orders() {
     let saved = save(&mut app, original.clone(), &first);
     assert_eq!(form(&app).version, 5);
     assert_eq!(form(&app).current, 1);
-    let finish = answer_request(press(&mut app, "\n"));
+    let finish = answer_request(confirm_close(&mut app, "\n"));
     assert_eq!(finish.if_version, Some(5));
     assert!(finish.done);
     assert_eq!(finish.answers, first.answers, "q1 is resent unchanged");
@@ -768,7 +775,7 @@ fn a_terminal_review_finishes_with_the_saved_answers_in_both_visiting_orders() {
     app.handle_key(key(KeyCode::Right));
     assert!(press(&mut app, "\n").is_none(), "blank q2 is skipped");
     assert_eq!(form(&app).current, 0);
-    let finish = answer_request(press(&mut app, "\n"));
+    let finish = answer_request(confirm_close(&mut app, "\n"));
     assert!(finish.done);
     assert_eq!(
         finish.answers, first.answers,
@@ -792,7 +799,7 @@ fn skipping_a_blank_question_then_answering_the_last_one_finishes() {
     press(&mut app, "\n");
     assert!(press(&mut app, "\n").is_none(), "blank q1 is skipped");
     assert_eq!(form(&app).current, 1);
-    let request = answer_request(press(&mut app, "\n"));
+    let request = answer_request(confirm_close(&mut app, "\n"));
     assert!(request.done, "q2 is the last open question");
     assert_eq!(request.answers[0].question, "q2");
 }
@@ -806,7 +813,7 @@ fn a_stale_blank_finish_closes_the_form_with_the_conflict() {
     );
     let mut app = app_with(vec![msg.clone()]);
     press(&mut app, "\n");
-    let finish = job(press(&mut app, "\n"));
+    let finish = job(confirm_close(&mut app, "\n"));
     assert!(form(&app).sending.is_some());
     let mut current = msg;
     current.version += 1;
@@ -1500,7 +1507,7 @@ fn enter_without_an_open_question_says_so() {
 #[test]
 fn d_finishes_and_x_dismisses_with_the_known_version() {
     let mut app = app_with(vec![rollback()]);
-    let done = job(press(&mut app, "d"));
+    let done = job(confirm_close(&mut app, "d"));
     assert_eq!(
         done.request,
         Request::Answer(AnswerRequest {
@@ -1510,8 +1517,87 @@ fn d_finishes_and_x_dismisses_with_the_known_version() {
             dismiss: false,
         })
     );
-    let dismissed = job(press(&mut app, "x"));
+    let dismissed = job(confirm_close(&mut app, "x"));
     assert_eq!(dismissed.request, Request::Dismiss { if_version: 4 });
+}
+
+#[test]
+fn accidental_close_can_be_cancelled_and_the_thread_answered() {
+    for action in ["d", "x", "r"] {
+        let mut app = app_with(vec![rollback()]);
+        assert!(press(&mut app, action).is_none());
+        assert!(screen(&app).contains("2 of 2 unanswered"));
+        assert!(press(&mut app, action).is_none());
+        assert!(press(&mut app, "\n").is_none());
+        app.handle_paste("y\n");
+        assert!(!app.is_reviewing("m1"));
+        assert!(screen(&app).contains("y confirm"));
+        press(&mut app, "\x1b");
+        let request = answer_request(press(&mut app, "\n\n"));
+        let saved = save(&mut app, rollback(), &request);
+        let final_answer = answer_request(press(&mut app, "wait for logs\n"));
+        assert!(final_answer.done);
+        let done = save(&mut app, saved, &final_answer);
+        assert_eq!(done.answers[1].other.as_deref(), Some("wait for logs"));
+    }
+}
+
+#[test]
+fn cancelling_a_blank_finish_preserves_the_answer_form() {
+    let mut app = app_with(vec![rollback()]);
+    let first = answer_request(press(&mut app, "\n\n"));
+    save(&mut app, rollback(), &first);
+    assert!(press(&mut app, "\n").is_none());
+    assert!(screen(&app).contains("1 of 2 unanswered"));
+    press(&mut app, "n");
+    assert_eq!(form(&app).current, 1);
+    let last = answer_request(press(&mut app, "reason\n"));
+    assert!(last.done);
+    assert_eq!(last.answers[0].other.as_deref(), Some("reason"));
+}
+
+#[test]
+fn forward_confirmation_keeps_the_target_and_cancel_restores_the_filter() {
+    let mut app = app_with(vec![rollback()]);
+    assert!(matches!(press(&mut app, "f"), Some(Effect::LoadAgents)));
+    assert!(press(&mut app, "web\n").is_none());
+    assert!(screen(&app).contains("Forward to hc:web?"));
+    app.update(Update::Agents(Ok(agents())));
+    assert_eq!(
+        forward_ops(press(&mut app, "y"))[0],
+        Op::AddSubscriber("hc:web".parse().unwrap())
+    );
+
+    press(&mut app, "f");
+    app.update(Update::Agents(Ok(agents())));
+    press(&mut app, "web\n\x1b");
+    assert!(screen(&app).contains("to: web▏"));
+    assert_eq!(
+        forward_ops(confirm_close(&mut app, "\n"))[0],
+        Op::AddSubscriber("hc:t2".parse().unwrap())
+    );
+}
+
+#[test]
+fn a_changed_question_cannot_be_closed_by_an_earlier_confirmation() {
+    let mut app = app_with(vec![rollback()]);
+    assert!(press(&mut app, "d").is_none());
+    let mut newer = rollback();
+    newer.version += 1;
+    app.update(Update::Event(Box::new(event(newer))));
+    assert!(press(&mut app, "y").is_none());
+    assert!(screen(&app).contains("Message changed"));
+    assert_eq!(app.selected().unwrap().status, Status::Pending);
+}
+
+#[test]
+fn a_notice_without_questions_closes_immediately() {
+    let mut app = app_with(vec![message("m", "2026-01-02T03:04:00Z", json!({}))]);
+    assert!(answer_request(press(&mut app, "d")).done);
+    assert_eq!(
+        job(press(&mut app, "x")).request,
+        Request::Dismiss { if_version: 1 }
+    );
 }
 
 #[test]
@@ -1547,7 +1633,7 @@ fn f_forwards_to_the_agent_picked_or_the_address_typed() {
     assert!(matches!(press(&mut app, "f"), Some(Effect::LoadAgents)));
     app.update(Update::Agents(Ok(agents())));
     press(&mut app, "web");
-    let ops = forward_ops(press(&mut app, "\n"));
+    let ops = forward_ops(confirm_close(&mut app, "\n"));
     assert_eq!(
         ops,
         [
@@ -1561,14 +1647,14 @@ fn f_forwards_to_the_agent_picked_or_the_address_typed() {
     app.update(Update::Agents(Ok(agents())));
     app.handle_key(ctrl('j'));
     assert_eq!(
-        forward_ops(press(&mut app, "\n"))[0],
+        forward_ops(confirm_close(&mut app, "\n"))[0],
         Op::AddSubscriber("hc:t2".parse().unwrap())
     );
 
     press(&mut app, "f");
     app.update(Update::Agents(Err("no hc".into())));
     assert_eq!(
-        forward_ops(press(&mut app, "bot:triage\n"))[0],
+        forward_ops(confirm_close(&mut app, "bot:triage\n"))[0],
         Op::AddSubscriber("bot:triage".parse().unwrap())
     );
 }
@@ -1616,7 +1702,7 @@ fn the_forward_target_enter_picks_is_the_one_highlighted() {
             app.handle_key(ctrl('j'));
         }
         let rows = highlighted(&app, 100, height);
-        let picked = forward_ops(app.handle_key(key(KeyCode::Enter)));
+        let picked = forward_ops(confirm_close(&mut app, "\n"));
         assert_eq!(picked[0], Op::AddSubscriber("hc:t11".parse().unwrap()));
         assert!(
             rows.iter().any(|row| row.starts_with("\u{f120} t11")),
@@ -1645,7 +1731,7 @@ fn forwarding_to_an_unlisted_address_shows_the_actual_destination() {
     let shown = screen(&app);
     assert!(shown.contains("Direct to bot:nightly"), "{shown}");
     assert_eq!(
-        forward_ops(press(&mut app, "\n"))[0],
+        forward_ops(confirm_close(&mut app, "\n"))[0],
         Op::AddSubscriber("bot:nightly".parse().unwrap())
     );
 }
@@ -1663,7 +1749,7 @@ fn j_and_k_are_typed_in_the_forward_filter() {
 
 /// Presses `r` and returns the launch's token.
 fn start_review(app: &mut App) -> u64 {
-    match press(app, "r") {
+    match confirm_close(app, "r") {
         Some(Effect::Review { token, .. }) => token,
         other => panic!("r reviews, got {other:?}"),
     }
@@ -2554,7 +2640,7 @@ fn f_forwards_to_a_running_bot_through_hc_bot() {
     press(&mut app, "f");
     app.update(Update::Agents(Ok(chat_agents())));
     assert_eq!(
-        forward_ops(press(&mut app, "triage\n"))[0],
+        forward_ops(confirm_close(&mut app, "triage\n"))[0],
         Op::AddSubscriber("bot:triage".parse().unwrap())
     );
 }

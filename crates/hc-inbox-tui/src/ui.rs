@@ -7,7 +7,10 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Connection, Mode, Outgoing, current_question, mention, title as chat_title};
+use crate::app::{
+    App, Closing, Confirmation, Connection, Mode, Outgoing, current_question, mention,
+    title as chat_title,
+};
 use crate::pretty;
 use crate::worker::Agent;
 
@@ -80,6 +83,7 @@ const HELP: &[(&str, &str)] = &[
     ("c", "chat with agents picked with @"),
     ("d", "mark done"),
     ("x", "dismiss"),
+    ("y / n", "confirm / cancel closing a question thread"),
     ("q", "quit"),
 ];
 
@@ -243,10 +247,14 @@ pub fn render(frame: &mut Frame, app: &App) {
     let selected = app.selected();
     render_list(frame, app, list);
     render_detail(frame, app, selected, detail);
-    if app.mode != Mode::Normal {
+    if app.mode != Mode::Normal || app.confirmation.is_some() {
         frame
             .buffer_mut()
             .set_style(main, Style::new().dim().not_reversed());
+    }
+    if let Some(pending) = &app.confirmation {
+        render_confirmation(frame, app, pending);
+        return;
     }
     render_footer(frame, app, selected, footer);
     match &app.mode {
@@ -633,6 +641,90 @@ fn popup(area: Rect, height: u16) -> Rect {
         width,
         height,
     }
+}
+
+fn render_confirmation(frame: &mut Frame, app: &App, pending: &Confirmation) {
+    let screen = frame.area();
+    let width = popup(screen, 1).width.saturating_sub(2);
+    let Some(message) = app
+        .message(&pending.id)
+        .filter(|m| m.version == pending.version)
+    else {
+        let area = popup(screen, 3);
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new("Message changed. Esc to go back.").block(panel(" Cancelled ")),
+            area,
+        );
+        return;
+    };
+    let (action, warning) = match &pending.action {
+        Closing::Done => {
+            let warning = if message
+                .review
+                .as_ref()
+                .and_then(ReviewRequest::terminal)
+                .is_some()
+            {
+                "Marking done won't send answers to the review agent."
+            } else if message.answers.is_empty() {
+                "This closes the message without sending any answers."
+            } else {
+                "Only saved answers will be included."
+            };
+            ("Mark done?".to_owned(), warning)
+        }
+        Closing::Dismiss => (
+            "Dismiss?".into(),
+            "Dismissal sends no answers, even those already saved.",
+        ),
+        Closing::Forward(target) => (
+            format!("Forward to {}?", clean(&target.to_string())),
+            "Forwarding closes this message without replying to the sender.",
+        ),
+        Closing::Review => (
+            "Start review?".into(),
+            "The review can close this message without sending your answers.",
+        ),
+        Closing::Partial(answers) => (
+            "Finish with unanswered questions?".into(),
+            if answers.is_empty() {
+                "This closes the message without sending any answers."
+            } else {
+                "Only the answers you've given will be included."
+            },
+        ),
+    };
+    let unsaved = message.questions.iter().filter(|q| {
+        !message.answers.iter().any(|a| a.question == q.id)
+            && !matches!(&pending.action, Closing::Partial(answers) if answers.iter().any(|a| a.question == q.id))
+    }).count();
+    let mut lines = vec![
+        Line::raw(action).yellow().bold(),
+        Line::raw(title_line(&message.title)),
+    ];
+    if unsaved > 0 {
+        lines.push(
+            Line::raw(format!(
+                "{unsaved} of {} unanswered",
+                message.questions.len()
+            ))
+            .yellow(),
+        );
+    }
+    lines.push(Line::raw(warning));
+    lines.push(Line::raw("You can't answer after the message is done.").bold());
+    let block = panel(" \u{f071} Confirm ")
+        .border_style(Style::new().yellow())
+        .title_bottom(border_keys(&[("y", "confirm"), ("n/esc", "cancel")], width))
+        .padding(ratatui::widgets::Padding::horizontal(u16::from(
+            width >= 40,
+        )));
+    let body = Paragraph::new(lines).wrap(Wrap { trim: true });
+    let rows = body.line_count(block.inner(popup(screen, 1)).width);
+    let area = popup(screen, (rows + 2).min(usize::from(screen.height)) as u16);
+    frame.render_widget(Clear, area);
+    frame.render_widget(body.block(block), area);
 }
 
 fn render_help(frame: &mut Frame) {
