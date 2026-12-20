@@ -1,5 +1,4 @@
 mod args;
-mod forward;
 mod render;
 mod triage;
 mod update;
@@ -8,12 +7,10 @@ mod watch;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hc_inbox_proto::client::blocking::Client;
-use hc_inbox_proto::remote;
 use hc_inbox_proto::{
     Address, AddressKind, AnswerRequest, ListQuery, Message, Op, Payload, PublishRequest,
     ReplyRequest, Resolution, Status,
@@ -30,9 +27,7 @@ Environment:
                    pipe (default: \\\\.\\pipe\\hc-inbox-%USERNAME%)
   HC_INBOX_URL     use the server's TCP listener instead, as http://host:port
   HC_INBOX_TOKEN   the bearer token for HC_INBOX_URL
-  HC_TERMINAL_ID   this agent's hc terminal: the default sender of publish and reply
-  HC_INBOX_HC      the hc that lists the machines for --on (default: hc)
-  HC_INBOX_SSH     the ssh that reaches them (default: ssh)";
+  HC_TERMINAL_ID   this agent's hc terminal: the default sender of publish and reply";
 
 /// Publish, read, update and answer hc-inbox messages.
 #[derive(Debug, Parser)]
@@ -50,12 +45,6 @@ struct Cli {
     /// Print JSON instead of text
     #[arg(long, global = true)]
     json: bool,
-    /// Run the command on this machine instead, one that `hc machine ls` lists (default:
-    /// local), with hc-inbox-cli there, reached as hc reaches it (ssh or its --via command);
-    /// its output streams back as it runs. Paths, $HC_TERMINAL_ID and review requests are that
-    /// machine's
-    #[arg(long, global = true, value_name = "MACHINE")]
-    on: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -88,45 +77,6 @@ enum Command {
     /// Work through the messages waiting in triage: show the oldest, then act on it
     #[command(after_help = triage::HELP)]
     Triage(TriageArgs),
-    /// What hc-inbox-tui --on runs on another machine: one API request, or a wait for events
-    #[command(hide = true, subcommand)]
-    Api(ApiCommand),
-}
-
-impl Command {
-    /// Whether it reads stdin: a `-` that stands for it, triage's actions or an API body.
-    fn reads_stdin(&self) -> bool {
-        let dash = |value: Option<&String>| value.is_some_and(|value| value == "-");
-        match self {
-            Command::Publish(args) => dash(args.body.body.as_ref()) || dash(args.payload.as_ref()),
-            Command::Update(args) => dash(args.body.body.as_ref()),
-            Command::Reply(args) => dash(Some(&args.text)),
-            Command::Triage(_) => true,
-            Command::Api(ApiCommand::Call { input, .. }) => *input,
-            _ => false,
-        }
-    }
-}
-
-#[derive(Debug, Subcommand)]
-enum ApiCommand {
-    /// Make one request and print its status and body as JSON, whatever the status
-    Call {
-        method: String,
-        path: String,
-        /// Send stdin as the JSON body
-        #[arg(long)]
-        input: bool,
-    },
-    /// Print the events after a sequence number that come within --wait seconds
-    Events {
-        #[arg(long)]
-        after: u64,
-        #[arg(long, value_name = "SECONDS", default_value_t = 25)]
-        wait: u64,
-    },
-    /// Print the server this environment names, token included, for `--on` runs here
-    Endpoint,
 }
 
 #[derive(Debug, Args)]
@@ -349,29 +299,6 @@ fn identity(from: Option<Address>, context: &Context) -> Option<Address> {
 fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
-    if let Some(on) = &cli.on {
-        let forwarded = forward::without_on(std::env::args_os().skip(1)).and_then(|args| {
-            let Some(machine) = forward::target(on)? else {
-                return Ok(None);
-            };
-            let stdin = cli.command.as_ref().is_some_and(Command::reads_stdin);
-            forward::run(&machine, &args, stdin).map(Some)
-        });
-        match forwarded {
-            Ok(Some(code)) => return code,
-            Ok(None) => {}
-            Err(err) => {
-                eprintln!("hc-inbox-cli: {}", describe(&err));
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-    if std::env::var_os(forward::ENDS_WITH_STDIN_ENV).is_some_and(|set| !set.is_empty()) {
-        std::thread::spawn(|| {
-            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
-            std::process::exit(1);
-        });
-    }
     let mut out = Output::new(io::stdout().lock());
     match run(cli, &matches, &mut out) {
         Ok(()) => ExitCode::SUCCESS,
@@ -453,16 +380,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
         bail!("--markdown and --json can't be used together");
     }
     let (_, sub) = matches.subcommand().expect("a command was given");
-    if let Command::Api(ApiCommand::Endpoint) = command {
-        let resolved = forward::Resolved::from(hc_inbox_proto::Endpoint::from_env()?);
-        serde_json::to_writer(&mut *out, &resolved)?;
-        writeln!(out)?;
-        return Ok(());
-    }
-    let client = match forward::endpoint_from_hc()? {
-        Some(endpoint) => Client::new(endpoint)?,
-        None => Client::from_env()?,
-    };
+    let client = Client::from_env()?;
     let context = Context::from_env()?;
     let json = cli.json;
 
@@ -562,31 +480,6 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             &mut io::stderr(),
             json,
         ),
-        Command::Api(api) => {
-            let envelope = match api {
-                ApiCommand::Call {
-                    method,
-                    path,
-                    input,
-                } => {
-                    let body = if input {
-                        let mut body = Vec::new();
-                        io::stdin().read_to_end(&mut body).context("read stdin")?;
-                        Some(body)
-                    } else {
-                        None
-                    };
-                    remote::serve_call(&client, &method, &path, body)?
-                }
-                ApiCommand::Events { after, wait } => {
-                    remote::serve_events(&client, after, Duration::from_secs(wait))?
-                }
-                ApiCommand::Endpoint => unreachable!("answered before the client"),
-            };
-            serde_json::to_writer(&mut *out, &envelope)?;
-            writeln!(out)?;
-            Ok(())
-        }
     }
 }
 

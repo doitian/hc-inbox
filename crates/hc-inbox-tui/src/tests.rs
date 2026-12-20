@@ -151,23 +151,21 @@ fn j_k_and_ctrl_j_ctrl_k_move_the_selection() {
 }
 
 #[test]
-fn copy_prompt_uses_the_selected_machine_without_copying_message_contents() {
-    let mut app = two_machines();
+fn copy_prompt_uses_the_selected_id_without_copying_message_contents() {
+    let mut app = app_with(vec![
+        message("first", "2026-01-02T03:02:00Z", json!({})),
+        message("here", "2026-01-02T03:01:00Z", json!({})),
+    ]);
     assert!(screen(&app).contains("ctrl-y copy prompt"));
-    let Some(Effect::CopyPrompt(remote)) = app.handle_key(ctrl('y')) else {
-        panic!("expected a remote prompt");
+    press(&mut app, "j");
+    let Some(Effect::CopyPrompt(prompt)) = app.handle_key(ctrl('y')) else {
+        panic!("expected a prompt");
     };
     assert!(
-        remote.contains("`hc-inbox-cli --on d7l show there --json`"),
-        "{remote}"
+        prompt.contains("`hc-inbox-cli show here --json`"),
+        "{prompt}"
     );
-    assert_eq!(app.selected().unwrap().id, "there");
-    press(&mut app, "j");
-    let Some(Effect::CopyPrompt(local)) = app.handle_key(ctrl('y')) else {
-        panic!("expected a local prompt");
-    };
-    assert!(local.contains("`hc-inbox-cli show here --json`"), "{local}");
-    assert!(!local.contains("title here"));
+    assert!(!prompt.contains("title here"));
 
     let mut app = app_with(vec![message(
         "msg_123",
@@ -2037,23 +2035,19 @@ fn the_screen_shows_the_list_detail_and_questions() {
 
 #[test]
 fn message_endpoints_resolve_live_terminals_on_the_right_machine() {
-    let mut app = App::on(false, vec!["local".into(), "remote".into()]);
-    app.update(Update::On {
-        machine: "remote".into(),
-        update: Box::new(Update::Connected(vec![message(
-            "m",
-            "2026-01-02T03:04:00Z",
-            json!({
-                "sender": {"kind":"hc","address":"t7","name":"publisher"},
-                "subscribers": [
-                    {"kind":"hc","address":"local/t7"},
-                    {"kind":"hc","address":"review"},
-                    {"kind":"hc","address":"t404","name":"gone"},
-                    {"kind":"bot","address":"review"}
-                ]
-            }),
-        )])),
-    });
+    let mut app = app_with(vec![message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "sender": {"kind":"hc","address":"remote/t7","name":"publisher"},
+            "subscribers": [
+                {"kind":"hc","address":"t7"},
+                {"kind":"hc","address":"review"},
+                {"kind":"hc","address":"t404","name":"gone"},
+                {"kind":"bot","address":"review"}
+            ]
+        }),
+    )]);
     let screen = |app: &App| {
         screen_sized(app, 120, 20)
             .lines()
@@ -2064,9 +2058,7 @@ fn message_endpoints_resolve_live_terminals_on_the_right_machine() {
     };
     let raw = screen(&app);
     assert!(
-        raw.contains(
-            "from \u{f120} hc:t7 (publisher) via cli on remote\nto   \u{f120} hc:local/t7"
-        ),
+        raw.contains("from \u{f120} hc:remote/t7 (publisher) via cli\nto   \u{f120} hc:t7"),
         "{raw}"
     );
     assert!(
@@ -2078,7 +2070,8 @@ fn message_endpoints_resolve_live_terminals_on_the_right_machine() {
         serde_json::from_value(json!([
             {"address":"t7","where":"desk"},
             {"address":"remote/t7","name":"fix","agent":"codex","status":"idle","where":"app"},
-            {"address":"remote/t8","name":"review","where":"repo\u{1b}"}
+            {"address":"remote/t8","name":"review","where":"elsewhere"},
+            {"address":"t8","name":"review","where":"repo\u{1b}"}
         ]))
         .unwrap(),
     ));
@@ -2097,14 +2090,12 @@ fn message_endpoints_resolve_live_terminals_on_the_right_machine() {
     );
     let shown = screen(&app);
     assert!(
-        shown.contains(
-            "from \u{f06a9} hc:t7 (publisher) via cli on remote\n       fix · codex · app"
-        ),
+        shown.contains("from \u{f06a9} hc:remote/t7 (publisher) via cli\n       fix · codex · app"),
         "{shown}"
     );
     assert!(
         shown.contains(concat!(
-            "to   \u{f120} hc:local/t7\n       Inbox title · desk\n",
+            "to   \u{f120} hc:t7\n       Inbox title · desk\n",
             "     \u{f120} hc:review\n       repo\\u{1b}\n",
             "     \u{f120} hc:t404 (gone)\n     \u{f085} bot:review"
         )),
@@ -2700,121 +2691,20 @@ fn a_lost_connection_shows_in_the_footer() {
     assert!(screen(&app).contains("Not connected: refused"));
 }
 
-fn on(machine: &str, update: Update) -> Update {
-    Update::On {
-        machine: machine.into(),
-        update: Box::new(update),
-    }
-}
-
-fn two_machines() -> App {
-    let mut app = App::on(false, vec!["local".into(), "d7l".into()]);
-    app.update(on(
-        "local",
-        Update::Connected(vec![message("here", "2026-01-02T03:01:00Z", json!({}))]),
-    ));
-    assert_eq!(
-        app.connection,
-        Connection::Connecting,
-        "d7l hasn't loaded yet"
-    );
-    app.update(on(
-        "d7l",
-        Update::Connected(vec![message("there", "2026-01-02T03:02:00Z", json!({}))]),
-    ));
-    press(&mut app, "k");
-    app
-}
-
 #[test]
-fn several_machines_share_the_inbox_and_each_reloads_its_own() {
-    let mut app = two_machines();
+fn reconnect_replaces_the_inbox_and_keeps_the_selection() {
+    let mut app = app_with(vec![
+        message("gone", "2026-01-02T03:02:00Z", json!({})),
+        message("kept", "2026-01-02T03:01:00Z", json!({})),
+    ]);
+    press(&mut app, "j");
+    app.update(Update::Disconnected("refused".into()));
+    app.update(Update::Connected(vec![
+        message("new", "2026-01-02T03:03:00Z", json!({})),
+        message("kept", "2026-01-02T03:04:00Z", json!({"version": 2})),
+    ]));
     assert_eq!(app.connection, Connection::Live);
-    let ids: Vec<&str> = app.visible().iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["there", "here"]);
-    assert_eq!(app.machine_of("there"), "d7l");
-    assert_eq!(app.machine_of("here"), "local");
-    let text = screen(&app);
-    assert!(text.contains("d7l title there"), "{text}");
-    assert!(text.contains("via cli on d7l"), "{text}");
-
-    app.update(on("d7l", Update::Disconnected("ssh timed out".into())));
-    assert_eq!(
-        app.connection,
-        Connection::Lost("d7l: ssh timed out".into())
-    );
-    app.update(on(
-        "d7l",
-        Update::Connected(vec![message("later", "2026-01-02T03:03:00Z", json!({}))]),
-    ));
-    let ids: Vec<&str> = app.visible().iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["later", "here"]);
-    assert_eq!(app.connection, Connection::Live);
-}
-
-#[test]
-fn forwarding_offers_the_agents_on_the_message_machine() {
-    let mut app = two_machines();
-    assert!(matches!(press(&mut app, "f"), Some(Effect::LoadAgents)));
-    app.update(Update::Agents(Ok(serde_json::from_value(json!([
-        { "address": "t1", "name": "here-agent", "status": "idle" },
-        { "address": "d7l/t1", "name": "there-agent", "status": "idle" }
-    ]))
-    .unwrap())));
-    let Mode::Forward(forward) = &app.mode else {
-        panic!("expected the forward list");
-    };
-    let names: Vec<_> = forward
-        .matches()
-        .iter()
-        .map(|agent| agent.name.clone().unwrap())
-        .collect();
-    assert_eq!(names, ["there-agent"]);
-    let job = job(press(&mut app, "\n"));
-    let (machine, job) = crate::route::route(job, app.machines(), app.home(), |id| {
-        app.machine_of(id).to_string()
-    })
-    .unwrap();
-    assert_eq!(machine, "d7l");
-    let Request::Patch(patch) = job.request else {
-        panic!("expected a forward");
-    };
-    let Op::AddSubscriber(address) = &patch.ops[0] else {
-        panic!("expected a forward");
-    };
-    assert_eq!(address.to_string(), "hc:t1");
-}
-
-#[test]
-fn another_machines_review_is_not_opened_here() {
-    let mut app = two_machines();
-    assert_eq!(app.selected().unwrap().id, "there");
-    assert!(press(&mut app, "r").is_none());
-    let notice = app.notice.clone().unwrap();
-    assert!(notice.error && notice.text.contains("on d7l"), "{notice:?}");
-}
-
-#[test]
-fn a_chat_sent_on_another_machine_is_placed_there_before_its_event() {
-    let mut app = two_machines();
-    press(&mut app, "c");
-    app.update(Update::Agents(Ok(serde_json::from_value(json!([
-        { "address": "d7l/t4", "name": "there-agent", "status": "idle" }
-    ]))
-    .unwrap())));
-    press(&mut app, "@there\t");
-    let token = sent(press(&mut app, "hello\n")).token;
-    let published = message(
-        "chat",
-        "2026-01-02T03:09:00Z",
-        json!({ "status": "done", "source": "tui" }),
-    );
-    app.update(on(
-        "d7l",
-        Update::Sent {
-            token,
-            result: Ok(Box::new(published)),
-        },
-    ));
-    assert_eq!(app.machine_of("chat"), "d7l");
+    assert!(app.message("gone").is_none());
+    assert_eq!(app.visible()[1].id, "new");
+    assert_eq!(app.selected().unwrap().id, "kept");
 }

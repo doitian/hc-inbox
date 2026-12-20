@@ -7,11 +7,8 @@ pub mod endpoint;
 pub mod json;
 #[cfg(feature = "client")]
 pub mod local;
-pub mod machine;
 pub mod model;
 pub mod ops;
-#[cfg(feature = "client")]
-pub mod remote;
 pub mod sse;
 pub mod terminal;
 

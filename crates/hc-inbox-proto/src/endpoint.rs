@@ -21,13 +21,6 @@ pub enum Endpoint {
         authority: String,
         token: Option<String>,
     },
-    /// The server of another machine, reached by running `hc-inbox-cli api` there with
-    /// `hc exec --on`.
-    Machine {
-        /// The local `hc`.
-        hc: PathBuf,
-        name: String,
-    },
 }
 
 impl fmt::Debug for Endpoint {
@@ -39,11 +32,6 @@ impl fmt::Debug for Endpoint {
                 .field("authority", authority)
                 .field("token", &token.as_ref().map(|_| "…"))
                 .finish(),
-            Endpoint::Machine { hc, name } => f
-                .debug_struct("Machine")
-                .field("hc", hc)
-                .field("name", name)
-                .finish(),
         }
     }
 }
@@ -54,7 +42,6 @@ impl fmt::Display for Endpoint {
             Endpoint::Local(path) if cfg!(windows) => write!(f, "{}", path.display()),
             Endpoint::Local(path) => write!(f, "unix:{}", path.display()),
             Endpoint::Tcp { authority, .. } => write!(f, "http://{authority}"),
-            Endpoint::Machine { name, .. } => write!(f, "machine {name}"),
         }
     }
 }

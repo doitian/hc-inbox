@@ -37,7 +37,7 @@ const FEED_TOKEN: &str = "feed-token";
 const WAIT: Duration = Duration::from_secs(30);
 
 /// Records each call as its arguments, each ended by US (0x1f), and the call ended by RS (0x1e). A terminal labelled
-/// for the bot exists once `run` has started it; `ls` without a label also lists t7, an agent to forward to.
+/// for the bot exists once `run` has started it. A same-named agent on another machine sorts before the local t7.
 const FAKE_HC: &str = r#"#!/bin/sh
 dir='DIR'
 record=''
@@ -49,7 +49,9 @@ case $1 in
     [ -f "$dir/bot" ] && bot=',{"address":"t9","name":"hc-bot-triage"}'
     case " $* " in
       *" --label "*) echo "{\"terminals\":[${bot#,}]}" ;;
-      *) echo "{\"terminals\":[{\"address\":\"t7\",\"name\":\"fix-login\",\"agent\":\"claude\"}$bot]}" ;;
+      *) echo '{"terminals":[
+           {"address":"other/t7","name":"fix-login","agent":"claude"},
+           {"address":"t7","name":"fix-login","agent":"claude"}'"$bot"']}' ;;
     esac ;;
   run) : > "$dir/bot"; echo '{"address":"t9","state":"live"}' ;;
   get) echo '{"pid":1,"reported":true,"status":{"state":"idle"},"foreground":{"name":"fake-agent","pid":1,"argv":["fake-agent"]}}' ;;
@@ -427,14 +429,10 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
         move || {
             let (send, receive) = mpsc::channel();
             let follow = endpoint.clone();
-            std::thread::spawn(move || worker::follow("local".into(), follow, send));
+            std::thread::spawn(move || worker::follow(follow, send));
             let mut app = App::new(false);
             let loaded = receive.recv_timeout(WAIT).unwrap();
-            assert!(matches!(
-                &loaded,
-                Update::On { update, .. }
-                    if matches!(update.as_ref(), Update::Connected(messages) if messages.len() == 2)
-            ));
+            assert!(matches!(&loaded, Update::Connected(messages) if messages.len() == 2));
             app.update(loaded);
             assert_eq!(app.selected().unwrap().title, "Login test is flaky");
 
@@ -442,7 +440,7 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
                 app.handle_key(key(KeyCode::Char('f'))),
                 Some(Effect::LoadAgents)
             ));
-            let agents = worker::agents(&hc, &hc_bot, None, &["local".into()]).unwrap();
+            let agents = worker::agents(&hc, &hc_bot, None).unwrap();
             let bot = agents.iter().find(|agent| agent.address == "t9").unwrap();
             assert_eq!(
                 bot.bot.as_deref(),
@@ -460,6 +458,13 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
     .unwrap();
     assert_eq!(forwarded.status, Status::Done);
     assert_eq!(forwarded.resolution, Some(Resolution::Forwarded));
+    assert!(
+        forwarded
+            .subscribers
+            .iter()
+            .any(|a| a.address.as_deref() == Some("t7")),
+        "the unqualified forward must reach the local fix-login agent"
+    );
     let to_t7 = inbox.sent_to("t7", 1).await;
     assert_eq!(to_t7[0]["id"], flaky.id.as_str());
     assert_eq!(to_t7[0]["resolution"], "forwarded");

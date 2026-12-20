@@ -182,8 +182,8 @@ end, and a receiver that acts on `answers` alone, as a bot written before dismis
 to act on. So the whole exchange of an agent with the
 user is: publish the questions `--to user`, from an address the server can deliver to (the CLI's default,
 `hc:$HC_TERMINAL_ID`); end the turn or keep working; receive the reply as an inbox line. `hc-inbox-cli watch` on the
-message still works, for a publisher without an address (a script, or `--on` another machine) and for one that must
-block; an agent that watches is also sent the reply.
+message still works for a publisher without an address (such as a script) and for one that must block; an agent
+that watches is also sent the reply.
 
 Every reply goes to the sender and every subscriber, except the user and whoever wrote it, so no one is sent their own
 reply and an address that is both is sent it once. A bot that added itself as a subscriber learns the answer and who
@@ -472,7 +472,6 @@ hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done
 hc-inbox-cli reply <id> --text …                    hc-inbox-cli watch [--status triage]  (NDJSON event stream)
 hc-inbox-cli triage [--subscriber bot:triage]        (interactive: next triage message, act on it)
 hc-inbox-cli --skill                                (prints the embedded SKILL.md: how an agent uses the inbox)
-hc-inbox-cli --on d7l list                          (runs the command on that machine; see Other machines)
 ```
 
 Every command has `--json`. `list` and `show` also take `--markdown`, which prints the list as a table and the
@@ -492,66 +491,14 @@ separated by commas) and pending, `f ADDRESS` forward (done, `forwarded`), `s` s
 took between the list and the read (no longer in `triage`, or no longer for `--subscriber`) is passed over. It looks at
 the 1000 most recently updated messages in `triage` (the API's largest list), and says so when there are more.
 
-## Other machines
-
-The servers listen only on their own machine. `hc-inbox-cli` and `hc-inbox-tui` use this machine's by default and reach
-another machine's, one that `hc machine ls` lists as `connected`, by running `hc-inbox-cli` there. The `hc` they run
-is `$HC_INBOX_HC`, else `hc` (the TUI's `--hc` too). An unknown or unconnected machine is an error naming it.
-
-**The CLI** takes one machine: `hc-inbox-cli --on d7l <command>` runs the same command, without `--on`, with
-`hc-inbox-cli` there, and streams its stdout and stderr back as it runs, then exits with its exit code; `--on local`
-runs it here. `--on` may be given once, and what follows `--` is passed on as it is. `hc exec` hands output back only
-when the command ends, and hc streams only terminals, so the command goes the way hc reaches the machine, as `hc
-machine ls --json` records it: `ssh -T [-p PORT] TARGET LINE` for an ssh target (`$HC_INBOX_SSH`, else `ssh`), or the
-`--via` command with the line as its last argument. The line is the quoted command for the `hc-inbox-cli` that
-`hc exec --on d7l -- sh -c 'command -v hc-inbox-cli && command -v hc'` finds there, with only
-`HC_INBOX_ENDPOINT_FROM_HC=<that hc>` set, and hc's core selectors bound to the core this hc reaches there: `HC_SOCKET`
-unset and `HC_SESSION` set to the machine's `session` from `hc machine ls --json`, or unset for the default core; an error of hc's own, such as a machine hc can't run anything on, is shown as
-`cannot find hc-inbox-cli on d7l: …`. With that variable, the command there asks its hc for its server: it runs `hc
-exec -- hc-inbox-cli api endpoint` (hidden), which prints the server hc's environment names (`HC_INBOX_URL` with its
-token, else `HC_INBOX_SOCKET`, else the default socket) to the pipe it reads. So it reaches the server that `hc exec`
-there, and the TUI, would, whatever the ssh shell sets, and a token is never a command argument. A command that reads
-no stdin gets a pipe this side holds open and ends when it closes (`HC_INBOX_ENDS_WITH_STDIN`), so it ends with the
-ssh. Everything happens there: relative paths, `--review-*` requests and `$HC_TERMINAL_ID` (not carried, so messages
-and replies go out without an hc sender) are that machine's. Stdin goes along when the parsed command reads it: a `-`
-for `--body`, `--payload` or `--text`, `triage`, or the hidden `api call --input`; otherwise it is closed. The line
-is for a POSIX shell, so the machine there can't be Windows. From Windows, an ssh target works as it is, and a `--via`
-command needs `sh` on `PATH` here, as it runs through `sh -c`.
-
-**The TUI** takes several, with the selector rules of `hcs`: each `--on` value is a comma-separated list of machine
-names, the flag repeats, `!NAME` leaves a machine out, and `local` is this one. Without `--on` it follows `local`; with
-only machines to leave out, it starts, as in `hcs`, from `local` and every connected machine. It stays on this machine
-and makes each API call to another machine's server as one run of a hidden CLI command there,
-`hc exec --on M --timeout 60 [-i] -- hc-inbox-cli api …`:
-
-- `api call [--input] METHOD PATH` makes the request on that machine (the JSON body read from stdin with `--input`)
-  and prints `{"status": N, "body": "…"}`: the server's status and body, as text so every digit of a payload is kept,
-  for every status. A 409 keeps its `current` message, so conflicts are handled as they are here. A run that fails
-  (`hc` can't reach the machine, `hc-inbox-cli` there is missing or older, its server is down) is a connection error
-  carrying what it wrote to stderr.
-- `api events --after SEQ [--wait 25]` follows that server's event stream and prints, in the same envelope, a JSON array
-  of the events after `SEQ` that come within `--wait` seconds: once one comes, it and those that follow less than 50 ms
-  apart (at most 1000). The TUI polls it again after the last `seq` it got, so it sees the same events, a poll apart,
-  and resumes without a gap. The first call reads `last_seq` from `GET /v1/health`, so a machine that is down is
-  reported at once.
-
-It follows each server in its own thread and shows every machine's messages in one list, each with its machine in
-front (and `on M` in the detail) when there are several; the footer names the machine of a lost connection. Each
-change goes to the server of its message. hc lists another machine's terminals as `M/t3`; the forward list offers only
-the agents on the message's machine, and hc-bot is asked for each machine's bots there (`hc exec --on M -- hc-bot
-list --json`), naming them `bot:M/name`. The machine in front of an address chooses the server and is taken off before
-the server sees the address; an address without one is on the message's machine, or for a chat on `local` when it is
-followed, else the first machine. A chat goes to its recipients' machine and is refused when they are on several.
-`r` refuses another machine's review, whose files and terminals are there: run `hc-inbox-tui` on that machine for it.
-
 ## hc-inbox-tui
 
 ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
 the first open question, or on the first one when all are answered, of a message that is not done; `r` opens the message's review request in plannotator-tui; `f` forwards to another
 hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses, as the user's answer (`POST /answers` with
-`dismiss`), so whoever waits on the message is told (a server from before `dismiss`, such as another machine's not
-yet upgraded, refuses that with 422 `no answers`, and only then the TUI sends the `PATCH` that dismissed before, at the
+`dismiss`), so whoever waits on the message is told (a server from before `dismiss` refuses that with 422
+`no answers`, and only then the TUI sends the `PATCH` that dismissed before, at the
 same version, which tells nobody); `p` shows the message's raw payload,
 pretty-printed with every digit kept (compact instead when indenting would make it more than eight times longer, as
 deep nesting does), in place of its body, until pressed again or the selection moves to another message, however it
@@ -571,7 +518,7 @@ for enhanced key reporting outside prompts so compatible terminals distinguish `
 `b` also scrolls up. A modified letter such as `Ctrl+D` does not run the plain letter's action.
 
 `Ctrl+Y` copies a one-line prompt to give an agent. It asks the agent to inspect the selected message and history
-with `hc-inbox-cli show <id> --json` (including `--on <machine>` for another machine) and report back without
+with `hc-inbox-cli show <id> --json` and report back without
 replying or changing the message. It includes no message contents and sends nothing to the inbox. Copy uses
 `pbcopy`, `clip.exe`, `wl-copy` or `xclip` locally, or terminal clipboard writes (OSC 52) over SSH or without a helper.
 
@@ -586,11 +533,13 @@ The detail shows each `from` and `to` address with its original name on its own 
 address adds the live terminal's name (or its title if unnamed), agent and location when available, refreshed in the
 background. Nerd Font icons distinguish agents, plain terminals, bots, users and webhooks in the detail, forward list
 and chat box. A terminal reporting agent status gets the agent icon; an unmatched terminal keeps the terminal icon.
-An unqualified terminal is looked up on the message's machine. When there is no match or hc is unavailable, the
+An unqualified terminal is looked up locally. When there is no match or hc is unavailable, the
 address and any name on the message still show.
 
-The forward list and the chat box offer the live terminals of `hc ls --json`, leaving out `$HC_TERMINAL_ID`. A terminal
-that `hc-bot list --json` names as a bot's is that bot, shown by its folder's name (`@triage`) and addressed as
+The forward list and the chat box offer live local terminals from `hc ls --json`, leaving out `$HC_TERMINAL_ID`.
+This keeps a matching name on another machine from taking a local agent's place. To send to a terminal there,
+type `hc:machine/t3` in the forward list or `@hc:machine/t3` in chat. The message stays in this inbox.
+A terminal that `hc-bot list --json` names as a bot's is shown by its folder's name (`@triage`) and addressed as
 `bot:<name>`, so the server delivers through hc-bot; without a working hc-bot every terminal is a plain `hc` address.
 
 **Answer form.** It shows one question at a time, with a tab per question marked `✓` once
@@ -970,6 +919,5 @@ After step 1, steps 2, 3 and 5 can run in parallel; 4 follows 3 and 7 follows 2.
 
 Integrations with particular services live in bots (a SOUL.md plus the agent's MCP servers), not in server code. The
 exceptions are the [notifications](#notifications) that tell the user something waits for them: a command, or Pushover.
-Multiple users are out of scope: one person. Each server serves its own machine; another machine's is reached only
-by running `hc-inbox-cli` there, the way hc reaches it (see [Other machines](#other-machines)), never over the network
-directly (feeds may be remote).
+Multiple users are out of scope: one person. Each server serves its own machine. The CLI and TUI use one
+configured server at a time; they neither forward commands to other machines nor merge inboxes. Feeds may be remote.

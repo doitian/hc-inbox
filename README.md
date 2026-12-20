@@ -296,12 +296,6 @@ Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from`
 `--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
 attach a plannotator-tui review request; the last two need `$HC_TERMINAL_ID`, whose agent gets the feedback.
 
-`--on d7l` runs the command on that machine instead (one `hc machine ls` lists), with `hc-inbox-cli` there, reached
-the way hc reaches it (ssh, or its `--via` command), and streams its output back as it runs, then exits with its exit
-code; `hc-inbox-cli --on d7l watch` shows each event as it happens. Paths, review requests and `$HC_TERMINAL_ID` are
-that machine's; stdin goes along for a `-` value and for `triage`. See
-[Other machines](docs/design.md#other-machines).
-
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, take the answers that
 come back, triage and reply. Install it as a skill, or point an agent at the command.
 
@@ -381,7 +375,7 @@ agent, model and effort with you, then writes its `SOUL.md` and a `bot.toml` tha
 ## Terminal inbox
 
 ```sh
-hc-inbox-tui [--all] [--on local,d7l]
+hc-inbox-tui [--all]
 ```
 
 The list on the left shows the pending messages (`a` adds triage and done); the right shows the selected one. It
@@ -419,11 +413,6 @@ Answering the last open question without skips finishes immediately. Reviews run
 each kind. A review of a message body, or of a file request without a `terminal`, opens on the inbox's own hc
 terminal, so run `hc-inbox-tui` inside hc for those. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries
 when they aren't on `PATH`.
-
-`--on` follows other machines' servers, through `hc exec` and `hc-inbox-cli` there: comma separated and repeatable,
-`!NAME` leaves one out and `local` is this one, as in `hcs`. The list shows every machine's messages with their
-machine in front, each change goes to its message's machine, and forward and chat offer the agents on that machine.
-A review of another machine's message opens only in `hc-inbox-tui` there.
 
 ## Development
 

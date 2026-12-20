@@ -149,13 +149,12 @@ fn participant_icon(kind: AddressKind, terminal: Option<&Agent>) -> char {
 fn participant(
     out: &mut Vec<Line<'static>>,
     app: &App,
-    origin: &str,
     address: &Address,
     prefix: &'static str,
     suffix: &str,
     width: usize,
 ) {
-    let terminal = app.terminal(address, origin);
+    let terminal = app.terminal(address);
     let icon = participant_icon(address.kind, terminal);
     let mut text = address.to_string();
     if let Some(name) = address.name.as_deref().filter(|s| !s.is_empty()) {
@@ -273,12 +272,6 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|message| {
             let mut spans = Vec::new();
-            if app.several() {
-                spans.push(Span::styled(
-                    format!("{} ", clean(app.machine_of(&message.id))),
-                    Style::new().fg(Color::DarkGray),
-                ));
-            }
             if app.show_all {
                 spans.push(Span::styled(
                     format!("{:<8}", message.status.as_str()),
@@ -360,32 +353,25 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Vec
         dim,
     ));
     out.push(Line::from(state));
-    let machine = app.machine_of(&message.id);
-    let on = if app.several() {
-        format!(" on {machine}")
-    } else {
-        String::new()
-    };
     let source = &message.source;
     if let Some(sender) = &message.sender {
-        let via = format!(" via {source}{on}");
-        participant(&mut out, app, machine, sender, "from ", &via, width);
+        let via = format!(" via {source}");
+        participant(&mut out, app, sender, "from ", &via, width);
     } else if source.starts_with("feed:") {
         out.push(Line::from(vec![
             Span::styled("from ", dim),
             Span::raw(format!("{WEBHOOK} ")).cyan(),
             Span::raw(clean(source)),
-            Span::styled(clean(&on), dim),
         ]));
     } else {
         out.push(Line::styled(
-            clean(&format!("from unknown via {source}{on}")),
+            clean(&format!("from unknown via {source}")),
             dim,
         ));
     }
     for (i, subscriber) in message.subscribers.iter().enumerate() {
         let prefix = if i == 0 { "to   " } else { "     " };
-        participant(&mut out, app, machine, subscriber, prefix, "", width);
+        participant(&mut out, app, subscriber, prefix, "", width);
     }
     if !message.labels.is_empty() {
         let labels: Vec<String> = message.labels.iter().map(|l| clean(l)).collect();
@@ -604,10 +590,9 @@ fn render_footer(frame: &mut Frame, app: &App, selected: Option<&Message>, area:
                 keys.push(("j/k", "move"));
                 if app.is_reviewing(&message.id) {
                     keys.push(("r", "stop waiting"));
-                } else if app.machine_of(&message.id) == hc_inbox_proto::machine::LOCAL
-                    && (message.review.is_some()
-                        || !message.body.trim().is_empty()
-                        || message.payload.is_some())
+                } else if message.review.is_some()
+                    || !message.body.trim().is_empty()
+                    || message.payload.is_some()
                 {
                     keys.push(("r", "review"));
                 }
