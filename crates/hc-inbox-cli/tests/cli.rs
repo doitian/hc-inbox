@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use hc_inbox_proto::{Client, Endpoint, Event, Message, Resolution, ReviewRequest, Status};
-use hc_inbox_server::{Config, DeliveryTiming, Server};
+use hc_inbox_proto::{
+    Client, Endpoint, Event, Message, PublishRequest, Resolution, ReviewRequest, Status,
+};
+use hc_inbox_server::{Config, DeliveryTiming, Server, store::MAX_LIST_LIMIT};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -278,6 +280,51 @@ async fn publish_update_answer_and_reply() {
     assert!(shown.contains("answered  [] (dismissed)"), "{shown}");
     let both = server.run(&["answer", &asked, "--dismiss", "--done"]).await;
     assert_eq!(both.status.code(), Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn count_tracks_status_changes() {
+    let server = TestServer::start().await;
+    let message = server
+        .message(&[
+            "publish", "--title", "Question", "--status", "triage", "--json",
+        ])
+        .await;
+    let pending = ["count", "--status", "pending"];
+    assert_eq!(server.ok(&pending).await, "0\n");
+    assert_eq!(
+        server.ok(&["count", "--status", "triage", "--json"]).await,
+        "1\n"
+    );
+
+    server
+        .ok(&["update", &message.id, "--status", "pending"])
+        .await;
+    assert_eq!(server.ok(&pending).await, "1\n");
+
+    server.ok(&["answer", &message.id, "--dismiss"]).await;
+    assert_eq!(server.ok(&pending).await, "0\n");
+    assert_eq!(server.ok(&["count", "--status", "done"]).await, "1\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn count_exceeds_the_maximum_list_limit() {
+    let server = TestServer::start().await;
+    let client = server.client();
+    let request = PublishRequest {
+        title: "Pending".into(),
+        status: Some(Status::Pending),
+        ..Default::default()
+    };
+    let total = MAX_LIST_LIMIT + 1;
+    for _ in 0..total {
+        client.publish(&request).await.unwrap();
+    }
+
+    assert_eq!(
+        server.ok(&["count", "--status", "pending"]).await,
+        format!("{total}\n")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

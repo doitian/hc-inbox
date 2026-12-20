@@ -66,6 +66,11 @@ enum Command {
     Publish(PublishArgs),
     /// List messages, the most recently updated first
     List(ListArgs),
+    /// Print the exact number of messages with the given status, without a list limit
+    Count {
+        #[arg(long)]
+        status: Status,
+    },
     /// Show a message with its history
     Show {
         id: String,
@@ -485,6 +490,16 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             } else {
                 Ok(render::list(out, &messages)?)
             }
+        }
+        Command::Count { status } => {
+            let counts = client.health()?.counts;
+            let count = match status {
+                Status::New => counts.new,
+                Status::Triage => counts.triage,
+                Status::Pending => counts.pending,
+                Status::Done => counts.done,
+            };
+            Ok(writeln!(out, "{count}")?)
         }
         Command::Show { id, format } => {
             let message = client.get(&id)?;

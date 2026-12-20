@@ -276,6 +276,7 @@ field.
 id=$(hc-inbox-cli publish --to user --status pending --title "Roll back?" \
   --question "Roll back the deploy?" --choice "Roll back" --choice "Wait")
 hc-inbox-cli list --status pending
+hc-inbox-cli count --status pending        # exact total on this machine, as one integer
 hc-inbox-cli show $id
 hc-inbox-cli update $id --add-label ci --status triage
 hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done   # or: answer $id --dismiss

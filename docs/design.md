@@ -466,6 +466,7 @@ hc-inbox-cli publish --title T [--body - | --file F] [--url U] [--to bot:triage 
                      [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]
                       | --review-last]
 hc-inbox-cli list [--status pending] [--json | --markdown]   hc-inbox-cli show <id> [--json | --markdown]
+hc-inbox-cli count --status pending
 hc-inbox-cli update <id> --status pending --add-subscriber bot:me --add-question …
 hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done | --dismiss]
 hc-inbox-cli reply <id> --text …                    hc-inbox-cli watch [--status triage]  (NDJSON event stream)
@@ -479,6 +480,10 @@ message as a Markdown document, with its body and each question's context as blo
 sections after them, and their raw HTML written as text (every `<` in them, when finding the HTML takes more than a few
 parses); it can't be combined with `--json`. The `update` flags map one-to-one to PATCH operations and send `if_version`
 automatically, retrying once on a conflict after showing what changed.
+
+`count --status STATUS` prints just the decimal total and a newline (also with `--json`). It uses the server's
+health counts, so list limits don't apply. To count pending messages on another machine with `hc exec`, run
+`hc exec --on d7l -- hc-inbox-cli count --status pending`.
 
 `triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
 action per line: `d` dismiss (done, `dismissed`), `p` pending, `q` a question for the user (a prompt, then choices

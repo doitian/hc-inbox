@@ -170,6 +170,12 @@ doesn't.
 
 ## Follow the inbox
 
+`count` prints the exact total for a status on this machine, as one integer. List limits don't apply:
+
+```sh
+hc-inbox-cli count --status pending
+```
+
 `watch` prints each change as one JSON line (`seq`, `change`, `message`) until stopped:
 
 ```sh
