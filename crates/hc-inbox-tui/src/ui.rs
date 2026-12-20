@@ -70,7 +70,8 @@ fn border_keys(keys: &[(&'static str, &'static str)], width: u16) -> Line<'stati
 const HELP: &[(&str, &str)] = &[
     ("j/k  ↑/↓", "previous / next message (also ctrl-k / ctrl-j)"),
     ("g/G", "first / last message"),
-    ("space/b", "scroll down / up (also PgDn / PgUp)"),
+    ("space", "scroll down (also ctrl-f or PgDn)"),
+    ("shift+space", "scroll up (also ctrl-b, b or PgUp)"),
     ("a", "all messages / pending only"),
     ("p", "raw payload / message body"),
     ("enter", "answer questions (←/→ switch, tab for a note)"),
@@ -552,7 +553,9 @@ fn render_detail(frame: &mut Frame, app: &App, selected: Option<&Message>, area:
         let mut position = Line::raw(format!(" {start}–{end}/{rows} "));
         let available = width.saturating_sub(Line::raw(title).width() + 1);
         if position.width() <= available {
-            if position.width() + 8 <= available {
+            if position.width() + 18 <= available {
+                position.push_span("space/shift+space ");
+            } else if position.width() + 8 <= available {
                 position.push_span("space/b ");
             }
             block = block.title_top(position.right_aligned().cyan());
@@ -637,7 +640,7 @@ fn render_help(frame: &mut Frame) {
         .iter()
         .map(|(key, what)| {
             Line::from(vec![
-                Span::raw(format!("{key:>10}  ")).cyan().bold(),
+                Span::raw(format!("{key:>12}  ")).cyan().bold(),
                 Span::raw(*what),
             ])
         })

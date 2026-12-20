@@ -17,6 +17,7 @@ use hc_inbox_proto::Endpoint;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 
@@ -97,6 +98,26 @@ impl Drop for BracketedPaste {
     }
 }
 
+/// Shift+Space otherwise produces the same text as Space. Only request key codes in
+/// the inbox: editors need the terminal's composed text, not the physical keys.
+struct InboxKeys;
+
+impl InboxKeys {
+    fn enable() -> Self {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+            | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+        let _ = execute!(std::io::stdout(), PushKeyboardEnhancementFlags(flags));
+        Self
+    }
+}
+
+impl Drop for InboxKeys {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     options: &Options,
@@ -106,6 +127,7 @@ fn event_loop(
 ) -> Result<()> {
     let machines = options.servers.iter().map(|(machine, _)| machine.clone());
     let mut app = App::on(options.show_all, machines.collect());
+    let mut inbox_keys = None;
     let mut redraw = true;
     loop {
         while let Ok(update) = received.try_recv() {
@@ -117,6 +139,11 @@ fn event_loop(
             }
         }
         if redraw {
+            if app.mode == app::Mode::Normal {
+                inbox_keys.get_or_insert_with(InboxKeys::enable);
+            } else {
+                inbox_keys = None;
+            }
             let requests = app.take_title_requests();
             if !requests.is_empty() {
                 let hc = options.hc.clone();

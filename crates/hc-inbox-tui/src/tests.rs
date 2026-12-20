@@ -1389,6 +1389,46 @@ fn footer_only_offers_actions_for_the_selection() {
 }
 
 #[test]
+fn scroll_shortcuts_are_paired_and_never_open_forward() {
+    let mut app = app_with(vec![message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({"body":"line\n".repeat(40)}),
+    )]);
+    let first = screen_sized(&app, 90, 12);
+    let shift_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT);
+    for (down, up) in [
+        (key(KeyCode::Char(' ')), shift_space),
+        (ctrl('f'), ctrl('b')),
+        (key(KeyCode::PageDown), key(KeyCode::PageUp)),
+        (key(KeyCode::Char(' ')), key(KeyCode::Char('b'))),
+    ] {
+        assert!(app.handle_key(down).is_none());
+        let next = screen_sized(&app, 90, 12);
+        assert!(!next.contains("││title m"), "{next}");
+        assert!(app.handle_key(up).is_none());
+        assert_eq!(screen_sized(&app, 90, 12), first);
+    }
+}
+
+#[test]
+fn modified_letters_do_not_run_plain_inbox_actions() {
+    let mut app = app_with(vec![rollback()]);
+    for key in [
+        ctrl('d'),
+        ctrl('x'),
+        ctrl('r'),
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT),
+    ] {
+        assert!(app.handle_key(key).is_none());
+        assert_eq!(app.mode, Mode::Normal);
+    }
+    assert!(matches!(press(&mut app, "f"), Some(Effect::LoadAgents)));
+    press(&mut app, "b f");
+    assert!(screen(&app).contains("to: b f▏"));
+}
+
+#[test]
 fn scrolling_a_short_pane_never_skips_rows_or_loses_the_end() {
     let body = (1..=13)
         .map(|n| format!("row-{n:02}"))
@@ -1401,7 +1441,7 @@ fn scrolling_a_short_pane_never_skips_rows_or_loses_the_end() {
     )]);
     let small = |app: &App| screen_sized(app, 96, 8);
     let mut seen = small(&app);
-    assert!(seen.contains("space/b"), "{seen}");
+    assert!(seen.contains("space/shift+space"), "{seen}");
     for _ in 0..5 {
         press(&mut app, " ");
         seen.push_str(&small(&app));
@@ -1418,7 +1458,7 @@ fn scrolling_a_short_pane_never_skips_rows_or_loses_the_end() {
         tall.contains("title m1") && tall.contains("row-13"),
         "{tall}"
     );
-    assert!(!tall.contains("space/b"), "{tall}");
+    assert!(!tall.contains("space/shift+space"), "{tall}");
 }
 
 #[test]

@@ -387,7 +387,8 @@ The list on the left shows the pending messages (`a` adds triage and done); the 
 follows the server's event stream, so changes made elsewhere appear at once.
 Live terminal details appear indented below the sender or recipient. Use a Nerd Font to see the icons for agents,
 terminals, bots, users and webhooks. The footer shows shortcuts for the selection. When a message runs past the
-pane, the top border shows the visible rows and the total. `space` and `b` scroll down and up.
+pane, the top border shows the visible rows and the total. If your terminal sends `Shift+Space` as `Space`, use
+`b`, `Ctrl+B` or `PageUp` to scroll back.
 
 | Key                        | Does                                                                     |
 | -------------------------- | ------------------------------------------------------------------------ |
@@ -399,7 +400,8 @@ pane, the top border shows the visible rows and the total. `space` and `b` scrol
 | `p`                        | Switch between the message body and raw payload                         |
 | `a`                        | Switch between pending and all messages                                 |
 | `d` / `x`                  | Mark done / dismiss; an agent waiting on an answer is told               |
-| `space` / `b`              | Scroll the message                                                       |
+| `Space`, `Ctrl+F`, `PageDown` | Scroll the message down                                               |
+| `Shift+Space`, `Ctrl+B`, `PageUp`, `b` | Scroll the message up                                        |
 | `PageUp` / `PageDown`      | Scroll a long answer prompt, note or free text in the answer form        |
 | `ctrl-PageUp` / `PageDown` | Scroll a long answer prompt while typing in the note or free text        |
 | `?` / `q`                  | Keys / quit                                                              |
