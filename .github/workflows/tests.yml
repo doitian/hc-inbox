@@ -73,5 +73,7 @@ jobs:
         run: cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings
       - name: Install worker-build
         run: cargo install --locked worker-build@0.9.0
+      - name: Check the Worker deployment bundle
+        run: npx --yes wrangler@4.176.0 deploy --dry-run
       - name: Run the tests against wrangler dev
         run: scripts/e2e.sh --locked --no-fail-fast

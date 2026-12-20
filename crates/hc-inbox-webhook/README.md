@@ -62,6 +62,11 @@ Deploy with `npx wrangler@4.176.0 deploy` (or `mise run webhook:deploy` from the
 root). The build runs `worker-build`, which it installs with `cargo install` the first time. Then point each
 sender at `https://hc-inbox-webhook.<account>.workers.dev/hook/<channel>`.
 
+**Cloudflare Workers Builds.** Set **Root directory** to `crates/hc-inbox-webhook` so Wrangler
+finds `wrangler.toml`. Install Rust and the `wasm32-unknown-unknown` target in the build step.
+Use `PATH="$HOME/.cargo/bin:$PATH" npx wrangler@4.176.0 deploy` as the deploy command, without
+`--cwd`. To check the bundle locally without uploading it, run `mise run webhook:deploy -- --dry-run`.
+
 **The server.** Subscribe to the worker in `~/.config/hc-inbox/server.toml`, with the subscribe
 token in a file or the environment:
 
