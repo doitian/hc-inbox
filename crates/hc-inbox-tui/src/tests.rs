@@ -1522,7 +1522,7 @@ fn the_forward_target_enter_picks_is_the_one_highlighted() {
         let picked = forward_ops(app.handle_key(key(KeyCode::Enter)));
         assert_eq!(picked[0], Op::AddSubscriber("hc:t11".parse().unwrap()));
         assert!(
-            rows.iter().any(|row| row.starts_with("t11")),
+            rows.iter().any(|row| row.starts_with("\u{f120} t11")),
             "t11 is on screen and highlighted at height {height}: {rows:?}"
         );
     }
@@ -1811,21 +1811,30 @@ fn message_endpoints_resolve_live_terminals_on_the_right_machine() {
             }),
         )])),
     });
-    let screen = |app: &App| screen_sized(app, 180, 20);
+    let screen = |app: &App| {
+        screen_sized(app, 120, 20)
+            .lines()
+            .filter_map(|row| row.split_once("││"))
+            .map(|(_, detail)| detail.trim_end_matches('│').trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let raw = screen(&app);
     assert!(
-        raw.contains("from hc:t7 (publisher) via cli on remote"),
+        raw.contains(
+            "from \u{f120} hc:t7 (publisher) via cli on remote\nto   \u{f120} hc:local/t7"
+        ),
         "{raw}"
     );
     assert!(
-        raw.contains("to hc:local/t7, hc:review, hc:t404 (gone), bot:review"),
+        raw.contains("     \u{f120} hc:t404 (gone)\n     \u{f085} bot:review"),
         "{raw}"
     );
 
     app.update(Update::Terminals(
         serde_json::from_value(json!([
             {"address":"t7","where":"desk"},
-            {"address":"remote/t7","name":"fix","agent":"codex","where":"app"},
+            {"address":"remote/t7","name":"fix","agent":"codex","status":"idle","where":"app"},
             {"address":"remote/t8","name":"review","where":"repo\u{1b}"}
         ]))
         .unwrap(),
@@ -1845,18 +1854,50 @@ fn message_endpoints_resolve_live_terminals_on_the_right_machine() {
     );
     let shown = screen(&app);
     assert!(
-        shown.contains("from hc:t7 (publisher · fix · codex · app) via cli on remote"),
+        shown.contains(
+            "from \u{f06a9} hc:t7 (publisher) via cli on remote\n       fix · codex · app"
+        ),
         "{shown}"
     );
     assert!(
-        shown.contains(
-            "to hc:local/t7 (Inbox title · desk), hc:review (repo\\u{1b}), hc:t404 (gone), bot:review"
-        ),
+        shown.contains(concat!(
+            "to   \u{f120} hc:local/t7\n       Inbox title · desk\n",
+            "     \u{f120} hc:review\n       repo\\u{1b}\n",
+            "     \u{f120} hc:t404 (gone)\n     \u{f085} bot:review"
+        )),
         "{shown}"
     );
 
     app.update(Update::Terminals(vec![]));
     assert_eq!(screen(&app), raw);
+}
+
+#[test]
+fn participant_icons_distinguish_webhooks_users_and_shells() {
+    let mut app = app_with(vec![message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "source": "feed:builds",
+            "subscribers": [
+                {"kind":"user"},
+                {"kind":"http","address":"https://example.org/hook"},
+                {"kind":"hc","address":"t1","name":"zsh"}
+            ]
+        }),
+    )]);
+    app.update(Update::Terminals(
+        serde_json::from_value(json!([{"address":"t1","name":"zsh","agent":"zsh"}])).unwrap(),
+    ));
+    let shown = screen(&app);
+    assert!(shown.contains("from \u{f062f} feed:builds"), "{shown}");
+    assert!(shown.contains("to   \u{f007} user"), "{shown}");
+    assert!(
+        shown.contains("\u{f062f} http:https://example.org/hook"),
+        "{shown}"
+    );
+    assert!(shown.contains("\u{f120} hc:t1 (zsh)"), "{shown}");
+    assert_eq!(shown.matches("zsh").count(), 1, "{shown}");
 }
 
 #[test]
@@ -2327,7 +2368,7 @@ fn a_long_draft_shows_its_end_and_the_picked_agent() {
         assert!(shown.contains("@▏"), "the cursor shows: {shown}");
         let rows = highlighted(&app, 80, 24);
         assert!(
-            rows.iter().any(|row| row.starts_with("t2")),
+            rows.iter().any(|row| row.starts_with("\u{f06a9} t2")),
             "the highlighted agent shows: {rows:?}"
         );
         press(&mut app, "\n");
@@ -2350,9 +2391,9 @@ fn the_chat_box_shows_recipients_and_candidates() {
     let mut app = open_chat();
     press(&mut app, "@tri\nhi @");
     let shown = screen(&app);
-    assert!(shown.contains("to: @triage"), "{shown}");
+    assert!(shown.contains("to: \u{f085} @triage"), "{shown}");
+    assert!(shown.contains("\u{f06a9} t1  fix-login"), "{shown}");
     assert!(shown.contains("hi @"), "{shown}");
-    assert!(shown.contains("fix-login"), "{shown}");
     assert!(
         !shown.contains("hc-bot-triage"),
         "a recipient leaves the list: {shown}"

@@ -1,4 +1,4 @@
-use hc_inbox_proto::{Address, Message, ReviewRequest, Status, json};
+use hc_inbox_proto::{Address, AddressKind, Message, ReviewRequest, Status, json};
 use jiff::tz::TimeZone;
 use ratatui::Frame;
 use ratatui::buffer::CellWidth;
@@ -93,35 +93,69 @@ fn title_line(title: &str) -> String {
     }
 }
 
-fn address(app: &App, address: &Address, origin: &str) -> String {
+const BOT: char = '\u{f085}'; // nf-fa-gears
+const WEBHOOK: char = '\u{f062f}'; // nf-md-webhook
+
+fn terminal_icon(terminal: Option<&Agent>) -> char {
+    match terminal {
+        Some(t) if t.bot.is_some() => BOT,
+        Some(t) if t.is_agent() => '\u{f06a9}', // nf-md-robot
+        _ => '\u{f120}',                        // nf-fa-terminal
+    }
+}
+
+fn participant_icon(kind: AddressKind, terminal: Option<&Agent>) -> char {
+    match kind {
+        AddressKind::Hc => terminal_icon(terminal),
+        AddressKind::Bot => BOT,
+        AddressKind::Http => WEBHOOK,
+        AddressKind::User => '\u{f007}', // nf-fa-user
+    }
+}
+
+fn participant(
+    out: &mut Vec<Line<'static>>,
+    app: &App,
+    origin: &str,
+    address: &Address,
+    prefix: &str,
+    suffix: &str,
+) {
     let terminal = app.terminal(address, origin);
+    let icon = participant_icon(address.kind, terminal);
+    let mut text = format!("{prefix}{icon} {address}");
+    if let Some(name) = address.name.as_deref().filter(|s| !s.is_empty()) {
+        text.push_str(" (");
+        text.push_str(name);
+        text.push(')');
+    }
+    text.push_str(suffix);
+    out.push(Line::raw(clean(&text)).dark_gray());
+
+    let Some(terminal) = terminal else { return };
     let target = address
         .address
         .as_deref()
         .and_then(|a| a.rsplit('/').next());
     let parts = [
-        address.name.as_deref(),
-        terminal
-            .and_then(|t| app.terminal_label(t))
-            .filter(|label| Some(*label) != target),
-        terminal.and_then(|t| t.agent.as_deref()),
-        terminal.and_then(|t| t.place.as_deref()),
+        app.terminal_label(terminal).filter(|s| Some(*s) != target),
+        terminal.agent.as_deref(),
+        terminal.place.as_deref(),
     ];
-    let mut text = address.to_string();
-    let mut first = true;
-    for (i, part) in parts.iter().enumerate() {
-        if let Some(part) =
-            part.filter(|part| !part.is_empty() && !parts[..i].contains(&Some(part)))
+    text.clear();
+    for (i, part) in parts.iter().copied().enumerate() {
+        if let Some(value) = part
+            && !value.is_empty()
+            && part != address.name.as_deref()
+            && !parts[..i].contains(&part)
         {
-            text.push_str(if first { " (" } else { " · " });
-            text.push_str(part);
-            first = false;
+            text.push_str(if text.is_empty() { "       " } else { " · " });
+            text.push_str(value);
         }
     }
-    if !first {
-        text.push(')');
+    if !text.is_empty() {
+        out.push(Line::raw(clean(&text)).dark_gray());
     }
-    clean(&text)
 }
 
 fn status_style(status: Status) -> Style {
@@ -246,24 +280,29 @@ fn detail_lines(app: &App, message: &Message, indent: bool) -> Vec<Line<'static>
     ));
     out.push(Line::from(state));
     let machine = app.machine_of(&message.id);
-    let display = |a: &Address| address(app, a, machine);
-    let from = message
-        .sender
-        .as_ref()
-        .map(display)
-        .unwrap_or_else(|| "unknown".into());
     let on = if app.several() {
-        format!(" on {}", clean(machine))
+        format!(" on {machine}")
     } else {
         String::new()
     };
-    out.push(Line::styled(
-        format!("from {from} via {}{on}", clean(&message.source)),
-        dim,
-    ));
-    if !message.subscribers.is_empty() {
-        let to: Vec<String> = message.subscribers.iter().map(display).collect();
-        out.push(Line::styled(format!("to {}", to.join(", ")), dim));
+    let source = &message.source;
+    if let Some(sender) = &message.sender {
+        let via = format!(" via {source}{on}");
+        participant(&mut out, app, machine, sender, "from ", &via);
+    } else if source.starts_with("feed:") {
+        out.push(Line::styled(
+            clean(&format!("from {WEBHOOK} {source}{on}")),
+            dim,
+        ));
+    } else {
+        out.push(Line::styled(
+            clean(&format!("from unknown via {source}{on}")),
+            dim,
+        ));
+    }
+    for (i, subscriber) in message.subscribers.iter().enumerate() {
+        let prefix = if i == 0 { "to   " } else { "     " };
+        participant(&mut out, app, machine, subscriber, prefix, "");
     }
     if !message.labels.is_empty() {
         let labels: Vec<String> = message.labels.iter().map(|l| clean(l)).collect();
@@ -523,9 +562,10 @@ fn wrapped(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
 
 /// A candidate to forward or send to: a bot by its name, any other agent by its terminal.
 fn agent_line(agent: &Agent) -> Line<'static> {
+    let icon = terminal_icon(Some(agent));
     let mut text = match &agent.bot {
-        Some(bot) => format!("@{}  bot", clean(bot)),
-        None => clean(&agent.address),
+        Some(bot) => format!("{icon} @{bot}  bot"),
+        None => format!("{icon} {}", agent.address),
     };
     let address = agent.bot.as_ref().map(|_| &agent.address);
     for part in [&agent.name, &agent.agent, &agent.place]
@@ -534,9 +574,9 @@ fn agent_line(agent: &Agent) -> Line<'static> {
         .chain(address)
     {
         text.push_str("  ");
-        text.push_str(&clean(part));
+        text.push_str(part);
     }
-    Line::raw(text)
+    Line::raw(clean(&text))
 }
 
 /// The rows of a list shown in `rows` lines: a window that always holds `cursor`.
@@ -579,9 +619,22 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
             let to = if chat.recipients.is_empty() {
                 "to: type @ to add a recipient".to_string()
             } else {
-                let names: Vec<String> =
-                    chat.recipients.iter().map(|r| clean(&mention(r))).collect();
-                format!("to: {}", names.join(" "))
+                let agents = chat.agents.as_ref().and_then(|r| r.as_ref().ok());
+                let mut to = String::from("to:");
+                for recipient in &chat.recipients {
+                    let terminal = agents
+                        .filter(|_| recipient.kind == AddressKind::Hc)
+                        .and_then(|agents| {
+                            agents
+                                .iter()
+                                .find(|t| recipient.address.as_ref() == Some(&t.address))
+                        });
+                    to.push(' ');
+                    to.push(participant_icon(recipient.kind, terminal));
+                    to.push(' ');
+                    to.push_str(&mention(recipient));
+                }
+                clean(&to)
             };
             let mut below = Vec::new();
             let picking = chat.mention().is_some();

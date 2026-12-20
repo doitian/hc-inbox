@@ -558,10 +558,12 @@ at LF, CRLF or a lone CR) shows its first line, marked `…`, in the list, and e
 appear without a refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message
 becomes pending.
 
-The detail keeps the original `from` and `to` addresses. For an `hc` address it adds the live terminal's name (or its
-title if unnamed), agent and location when available, refreshed in the background. An unqualified terminal is
-looked up on the message's machine. When there is no match or hc is unavailable, the address and any name on the
-message still show.
+The detail shows each `from` and `to` address with its original name on its own line. An indented line below an `hc`
+address adds the live terminal's name (or its title if unnamed), agent and location when available, refreshed in the
+background. Nerd Font icons distinguish agents, plain terminals, bots, users and webhooks in the detail, forward list
+and chat box. A terminal reporting agent status gets the agent icon; an unmatched terminal keeps the terminal icon.
+An unqualified terminal is looked up on the message's machine. When there is no match or hc is unavailable, the
+address and any name on the message still show.
 
 The forward list and the chat box offer the live terminals of `hc ls --json`, leaving out `$HC_TERMINAL_ID`. A terminal
 that `hc-bot list --json` names as a bot's is that bot, shown by its folder's name (`@triage`) and addressed as

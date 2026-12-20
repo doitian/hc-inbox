@@ -385,6 +385,8 @@ hc-inbox-tui [--all] [--on local,d7l]
 
 The list on the left shows the pending messages (`a` adds triage and done); the right shows the selected one. It
 follows the server's event stream, so changes made elsewhere appear at once.
+Live terminal details appear indented below the sender or recipient. Use a Nerd Font to see the icons for agents,
+terminals, bots, users and webhooks.
 
 | Key                        | Does                                                                     |
 | -------------------------- | ------------------------------------------------------------------------ |
