@@ -20,38 +20,65 @@ fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
         .title(title.into().cyan().bold())
 }
 
+fn selection() -> Style {
+    Style::new().cyan().bold().reversed()
+}
+
+fn divider(label: &str, width: usize, active: bool) -> Line<'static> {
+    let style = if active {
+        Style::new().cyan().bold()
+    } else {
+        Style::new().dark_gray()
+    };
+    let mut line = Line::from(Span::styled(format!("─ {label} "), style));
+    if line.width() > width {
+        return Line::raw("─".repeat(width)).dark_gray();
+    }
+    line.push_span(Span::raw("─".repeat(width - line.width())).dark_gray());
+    line
+}
+
 /// Leave out whole shortcuts when the terminal is narrow.
 fn shortcuts(keys: &[(&'static str, &'static str)], width: u16) -> Line<'static> {
     let mut line = Line::default();
+    let mut remaining = usize::from(width);
     for &(key, action) in keys {
         let gap = if line.spans.is_empty() { "" } else { "  " };
-        let key = Span::styled(format!("{gap}{key}"), Style::new().cyan().bold());
-        let label = Span::raw(format!(" {action}"));
-        if line.width() + key.width() + label.width() <= usize::from(width) {
+        let key = Span::raw(key).cyan().bold();
+        let label = Span::raw(action);
+        let size = gap.len() + key.width() + 1 + label.width();
+        if size <= remaining {
+            if !gap.is_empty() {
+                line.push_span(gap);
+            }
             line.push_span(key);
+            line.push_span(" ");
             line.push_span(label);
+            remaining -= size;
         }
     }
     line
 }
 
+fn border_keys(keys: &[(&'static str, &'static str)], width: u16) -> Line<'static> {
+    let mut line = shortcuts(keys, width.saturating_sub(2)).fg(Color::Reset);
+    line.spans.insert(0, Span::raw(" "));
+    line.push_span(" ");
+    line
+}
+
 const HELP: &[(&str, &str)] = &[
-    ("j/k ctrl-j/ctrl-k", "move"),
-    (
-        "enter",
-        "answer the questions (←/→ move between them, tab a note)",
-    ),
-    (
-        "r",
-        "open the review in plannotator-tui (again: stop waiting)",
-    ),
+    ("j/k  ↑/↓", "previous / next message (also ctrl-k / ctrl-j)"),
+    ("g/G", "first / last message"),
+    ("space/b", "scroll down / up (also PgDn / PgUp)"),
+    ("a", "all messages / pending only"),
+    ("p", "raw payload / message body"),
+    ("enter", "answer questions (←/→ switch, tab for a note)"),
+    ("r", "review in plannotator-tui; again to stop waiting"),
     ("f", "forward to an hc agent or bot"),
-    ("c", "chat: send text to agents picked with @"),
+    ("c", "chat with agents picked with @"),
     ("d", "mark done"),
     ("x", "dismiss"),
-    ("p", "show the raw payload, or the body again"),
-    ("a", "show triage and done too"),
-    ("space/b", "scroll the message"),
     ("q", "quit"),
 ];
 
@@ -118,19 +145,27 @@ fn participant(
     app: &App,
     origin: &str,
     address: &Address,
-    prefix: &str,
+    prefix: &'static str,
     suffix: &str,
+    width: usize,
 ) {
     let terminal = app.terminal(address, origin);
     let icon = participant_icon(address.kind, terminal);
-    let mut text = format!("{prefix}{icon} {address}");
+    let mut text = address.to_string();
     if let Some(name) = address.name.as_deref().filter(|s| !s.is_empty()) {
         text.push_str(" (");
         text.push_str(name);
         text.push(')');
     }
-    text.push_str(suffix);
-    out.push(Line::raw(clean(&text)).dark_gray());
+    let mut line = Line::from(vec![
+        Span::raw(prefix).dark_gray(),
+        Span::raw(format!("{icon} ")).cyan(),
+        Span::raw(clean(&text)),
+    ]);
+    if !suffix.is_empty() {
+        line.push_span(Span::raw(clean(suffix)).dark_gray());
+    }
+    out.push(line);
 
     let Some(terminal) = terminal else { return };
     let target = address
@@ -149,12 +184,40 @@ fn participant(
             && part != address.name.as_deref()
             && !parts[..i].contains(&part)
         {
-            text.push_str(if text.is_empty() { "       " } else { " · " });
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
             text.push_str(value);
         }
     }
     if !text.is_empty() {
-        out.push(Line::raw(clean(&text)).dark_gray());
+        terminal_lines(out, &clean(&text), width);
+    }
+}
+
+fn terminal_lines(out: &mut Vec<Line<'static>>, mut text: &str, width: usize) {
+    let indent = "       ";
+    let indent = &indent[..indent.len().min(width.saturating_sub(2))];
+    let columns = width.saturating_sub(indent.len()).max(2);
+    while !text.is_empty() {
+        let mut used = 0;
+        let mut end = 0;
+        for grapheme in Span::raw(text).styled_graphemes(Style::new()) {
+            used += usize::from(grapheme.symbol.cell_width());
+            if used > columns && end > 0 {
+                break;
+            }
+            end += grapheme.symbol.len();
+        }
+        if end < text.len()
+            && !text[end..].starts_with(' ')
+            && let Some(space) = text[..end].rfind(' ').filter(|&i| i > 0)
+        {
+            end = space;
+        }
+        let (line, rest) = text.split_at(end);
+        out.push(Line::raw(format!("{indent}{line}")).dark_gray());
+        text = rest.trim_start();
     }
 }
 
@@ -163,23 +226,28 @@ fn status_style(status: Status) -> Style {
         Status::New => Style::new().fg(Color::Blue),
         Status::Triage => Style::new().fg(Color::Magenta),
         Status::Pending => Style::new().fg(Color::Yellow),
-        Status::Done => Style::new().fg(Color::DarkGray),
+        Status::Done => Style::new().green(),
     }
 }
 
 pub fn render(frame: &mut Frame, app: &App) {
     let [main, footer] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
-    let [list, detail] =
-        Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)]).areas(main);
+    let list_width = (u32::from(main.width) * 38 + 50) / 100;
+    let [list, detail] = Layout::horizontal([
+        Constraint::Length(list_width.min(48) as u16),
+        Constraint::Min(0),
+    ])
+    .areas(main);
+    let selected = app.selected();
     render_list(frame, app, list);
-    render_detail(frame, app, detail);
+    render_detail(frame, app, selected, detail);
     if app.mode != Mode::Normal {
         frame
             .buffer_mut()
             .set_style(main, Style::new().dim().not_reversed());
     }
-    render_footer(frame, app, footer);
+    render_footer(frame, app, selected, footer);
     match &app.mode {
         Mode::Normal => {}
         Mode::Help => render_help(frame),
@@ -189,11 +257,8 @@ pub fn render(frame: &mut Frame, app: &App) {
 
 fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     let visible = app.visible();
-    let title = if app.show_all {
-        format!(" All ({}) ", visible.len())
-    } else {
-        format!(" Pending ({}) ", visible.len())
-    };
+    let filter = if app.show_all { "All" } else { "Pending" };
+    let title = format!(" \u{f01c} {filter} ({}) ", visible.len());
     let items: Vec<ListItem> = visible
         .iter()
         .map(|message| {
@@ -215,32 +280,38 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
                 .iter()
                 .filter(|q| !message.answers.iter().any(|a| a.question == q.id))
                 .count();
-            let mut marks = String::new();
             if open > 0 {
-                marks.push_str(&format!("?{open} "));
-            }
-            if message.review.is_some() {
-                marks.push_str("R ");
+                spans.push(Span::raw(format!("?{open} ")).yellow().bold());
             }
             if app.is_reviewing(&message.id) {
-                marks.push_str("… ");
+                spans.push(Span::raw("\u{f252} ").yellow());
+            } else if message.review.is_some() {
+                spans.push(Span::raw("\u{f0f6} ").magenta());
             }
-            spans.push(Span::styled(marks, Style::new().fg(Color::Cyan)));
             spans.push(Span::raw(title_line(&message.title)));
             ListItem::new(Line::from(spans))
         })
         .collect();
     let mut state = ListState::default().with_selected(app.selected_position());
     let empty = items.is_empty();
+    let mut block = panel(title);
+    if let Some(index) = state.selected()
+        && visible.len() > usize::from(block.inner(area).height)
+    {
+        block = block
+            .title_bottom(Line::from(format!(" {}/{} ", index + 1, visible.len())).right_aligned());
+    }
     let list = List::new(items)
-        .block(panel(title))
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        .block(block)
+        .highlight_symbol("▌ ")
+        .highlight_style(selection());
     frame.render_stateful_widget(list, area, &mut state);
     if empty {
         let inner = area.inner(ratatui::layout::Margin::new(2, 1));
         let text = match &app.connection {
             Connection::Connecting => "Connecting…",
             Connection::Lost(_) => "Not connected",
+            Connection::Live if app.show_all => "No messages",
             Connection::Live => "Nothing pending",
         };
         frame.render_widget(
@@ -252,7 +323,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
 
 /// With `indent`, JSON bodies and payloads show indented; without, as written (a payload
 /// compact), which wraps to fewer rows.
-fn detail_lines(app: &App, message: &Message, indent: bool) -> Vec<Line<'static>> {
+fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Vec<Line<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let mut out: Vec<Line> = title_lines(&message.title)
@@ -260,7 +331,7 @@ fn detail_lines(app: &App, message: &Message, indent: bool) -> Vec<Line<'static>
         .collect();
     let mut state = vec![Span::styled(
         message.status.as_str(),
-        status_style(message.status),
+        status_style(message.status).bold(),
     )];
     if let Some(resolution) = message.resolution {
         let name = serde_json::to_value(resolution)
@@ -275,7 +346,7 @@ fn detail_lines(app: &App, message: &Message, indent: bool) -> Vec<Line<'static>
         .strftime("%Y-%m-%d %H:%M")
         .to_string();
     state.push(Span::styled(
-        format!("  v{}  {updated}  {}", message.version, clean(&message.id)),
+        format!("  {updated}  v{}", message.version),
         dim,
     ));
     out.push(Line::from(state));
@@ -288,12 +359,14 @@ fn detail_lines(app: &App, message: &Message, indent: bool) -> Vec<Line<'static>
     let source = &message.source;
     if let Some(sender) = &message.sender {
         let via = format!(" via {source}{on}");
-        participant(&mut out, app, machine, sender, "from ", &via);
+        participant(&mut out, app, machine, sender, "from ", &via, width);
     } else if source.starts_with("feed:") {
-        out.push(Line::styled(
-            clean(&format!("from {WEBHOOK} {source}{on}")),
-            dim,
-        ));
+        out.push(Line::from(vec![
+            Span::styled("from ", dim),
+            Span::raw(format!("{WEBHOOK} ")).cyan(),
+            Span::raw(clean(source)),
+            Span::styled(clean(&on), dim),
+        ]));
     } else {
         out.push(Line::styled(
             clean(&format!("from unknown via {source}{on}")),
@@ -302,17 +375,23 @@ fn detail_lines(app: &App, message: &Message, indent: bool) -> Vec<Line<'static>
     }
     for (i, subscriber) in message.subscribers.iter().enumerate() {
         let prefix = if i == 0 { "to   " } else { "     " };
-        participant(&mut out, app, machine, subscriber, prefix, "");
+        participant(&mut out, app, machine, subscriber, prefix, "", width);
     }
     if !message.labels.is_empty() {
         let labels: Vec<String> = message.labels.iter().map(|l| clean(l)).collect();
-        out.push(Line::styled(format!("labels {}", labels.join(", ")), dim));
+        out.push(Line::raw(format!("\u{f02c} {}", labels.join(" · "))).magenta());
     }
     if let Some(review) = &message.review {
-        out.push(Line::styled(
-            format!("review: {}  (r opens it)", describe_review(review)),
-            Style::new().fg(Color::Cyan),
-        ));
+        let hint = if app.is_reviewing(&message.id) {
+            "stop waiting"
+        } else {
+            "review"
+        };
+        out.push(Line::from(vec![
+            Span::raw(format!("\u{f0f6} {}  ", describe_review(review))).magenta(),
+            Span::raw("r ").cyan().bold(),
+            Span::raw(hint),
+        ]));
     }
     if let Some(url) = &message.url {
         out.push(Line::styled(
@@ -323,10 +402,9 @@ fn detail_lines(app: &App, message: &Message, indent: bool) -> Vec<Line<'static>
         ));
     }
     if app.shows_payload(&message.id) {
-        out.push(Line::raw(""));
         match &message.payload {
             Some(payload) => {
-                out.push(Line::styled("payload (p shows the body)", dim));
+                out.push(divider("Payload", width, true));
                 if indent {
                     out.extend(lines(&pretty::payload(payload.get())));
                 } else {
@@ -336,40 +414,48 @@ fn detail_lines(app: &App, message: &Message, indent: bool) -> Vec<Line<'static>
             None => out.push(Line::styled("no payload (p shows the body)", dim)),
         }
     } else if !message.body.trim().is_empty() {
-        out.push(Line::raw(""));
-        match pretty::json_text(&message.body).filter(|_| indent) {
+        out.push(divider("Body", width, false));
+        match indent.then(|| pretty::json_text(&message.body)).flatten() {
             Some(json) => out.extend(lines(&json)),
             None => out.extend(lines(&message.body)),
         }
     }
-    let current = current_question(message).map(|q| q.id.clone());
-    for question in &message.questions {
-        out.push(Line::raw(""));
-        let marker = if current.as_ref() == Some(&question.id) {
-            "▶ "
+    let current = current_question(message);
+    for (index, question) in message.questions.iter().enumerate() {
+        if index == 0 {
+            out.push(divider("Questions", width, false));
         } else {
-            "  "
+            out.push(Line::raw(""));
+        }
+        let answer = message.answers.iter().find(|a| a.question == question.id);
+        let marker = if answer.is_some() {
+            Span::raw("✓ ").green()
+        } else if current.is_some_and(|q| q.id == question.id) && message.status != Status::Done {
+            Span::raw("▶ ").yellow()
+        } else {
+            Span::raw("○ ").dark_gray()
         };
-        out.push(Line::styled(
-            format!(
-                "{marker}{}: {}",
+        out.push(Line::from(vec![
+            marker,
+            Span::raw(format!(
+                "{}: {}",
                 clean(&question.id),
                 clean(&question.prompt)
-            ),
-            Style::new().add_modifier(Modifier::BOLD),
-        ));
+            ))
+            .bold(),
+        ]));
         if let Some(context) = &question.context {
             out.extend(lines(context).map(|line| line.style(dim)));
         }
         for choice in &question.choices {
             let recommended = question.recommended.as_ref() == Some(choice);
-            out.push(Line::raw(format!(
-                "    • {}{}",
-                clean(choice),
-                if recommended { "  (recommended)" } else { "" }
-            )));
+            let mut line = Line::raw(format!("    • {}", clean(choice)));
+            if recommended {
+                line.push_span(Span::raw("  (recommended)").cyan());
+            }
+            out.push(line);
         }
-        if let Some(answer) = message.answers.iter().find(|a| a.question == question.id) {
+        if let Some(answer) = answer {
             let mut parts: Vec<String> = answer.selected.iter().map(|s| clean(s)).collect();
             if let Some(other) = &answer.other {
                 parts.push(clean(other));
@@ -428,48 +514,61 @@ fn describe_review(review: &ReviewRequest) -> String {
     }
 }
 
-fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
-    let block = panel(" Message ");
-    let Some(message) = app.selected() else {
+fn render_detail(frame: &mut Frame, app: &App, selected: Option<&Message>, area: Rect) {
+    let title = " \u{f0e0} Message ";
+    let mut block = panel(title);
+    let Some(message) = selected else {
         frame.render_widget(block, area);
         return;
     };
-    let width = block.inner(area).width;
-    let mut lines = detail_lines(app, message, true);
-    if !scrolls_through(&lines, width) {
-        lines = detail_lines(app, message, false);
+    let inner = block.inner(area);
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let id = Line::raw(format!(" {} ", clean(&message.id))).dark_gray();
+    let id_fits = id.width() <= width;
+    let content = |indent| {
+        let mut lines = detail_lines(app, message, width, indent);
+        if !id_fits {
+            lines.push(id.clone());
+        }
+        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let rows = paragraph.line_count(inner.width);
+        (paragraph, rows)
+    };
+    let (mut paragraph, mut rows) = content(true);
+    if rows > usize::from(u16::MAX) {
+        (paragraph, rows) = content(false);
     }
-    let paragraph = detail_paragraph(lines)
-        .block(block)
-        .scroll((app.detail_scroll, 0));
-    frame.render_widget(paragraph, area);
+    if id_fits {
+        block = block.title_bottom(id.right_aligned());
+    }
+    let max = rows.saturating_sub(height).min(usize::from(u16::MAX)) as u16;
+    let top = app.detail_scroll.get().min(max);
+    app.detail_scroll.set(top);
+    app.detail_page.set(inner.height.clamp(1, 10));
+    if max > 0 {
+        let start = usize::from(top) + 1;
+        let end = usize::from(top) + height;
+        let mut position = Line::raw(format!(" {start}–{end}/{rows} "));
+        let available = width.saturating_sub(Line::raw(title).width() + 1);
+        if position.width() <= available {
+            if position.width() + 8 <= available {
+                position.push_span("space/b ");
+            }
+            block = block.title_top(position.right_aligned().cyan());
+        }
+    }
+    frame.render_widget(paragraph.block(block).scroll((top, 0)), area);
 }
 
-fn detail_paragraph(lines: Vec<Line<'static>>) -> Paragraph<'static> {
-    Paragraph::new(lines).wrap(Wrap { trim: false })
-}
-
-/// Whether every row of `lines`, wrapped to `width`, is in reach of the `u16` scroll offset.
-/// A row holds at least one character, so short text needs no wrapping to tell.
-fn scrolls_through(lines: &[Line<'static>], width: u16) -> bool {
-    let limit = usize::from(u16::MAX);
-    let most_rows: usize = lines
-        .iter()
-        .map(|line| {
-            1 + line
-                .spans
-                .iter()
-                .map(|span| span.content.chars().count())
-                .sum::<usize>()
-        })
-        .sum();
-    most_rows <= limit || detail_paragraph(lines.to_vec()).line_count(width) <= limit
-}
-
-fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+fn render_footer(frame: &mut Frame, app: &App, selected: Option<&Message>, area: Rect) {
     let (text, style) = match (&app.notice, &app.connection) {
         (Some(notice), _) => (
-            clean(&notice.text),
+            format!(
+                "{} {}",
+                if notice.error { "\u{f071}" } else { "\u{f05a}" },
+                clean(&notice.text)
+            ),
             if notice.error {
                 Style::new().fg(Color::Red)
             } else {
@@ -477,32 +576,44 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             },
         ),
         (None, Connection::Lost(reason)) => (
-            format!("Not connected: {}; retrying", clean(reason)),
+            format!("\u{f071} Not connected: {}; retrying", clean(reason)),
             Style::new().fg(Color::Red),
         ),
         (None, _) if app.mode == Mode::Help => ("Press any key to close".into(), Style::new()),
         (None, _) if app.mode != Mode::Normal => return,
         (None, _) => {
-            let keys = [
-                ("enter", "answer"),
-                ("?", "help"),
-                ("j/k", "move"),
-                ("r", "review"),
-                ("f", "forward"),
-                ("c", "chat"),
-                ("d", "done"),
-                ("x", "dismiss"),
-                (
-                    "p",
-                    if app.selected().is_some_and(|m| app.shows_payload(&m.id)) {
-                        "body"
-                    } else {
-                        "payload"
-                    },
-                ),
-                ("a", if app.show_all { "pending" } else { "all" }),
-                ("q", "quit"),
-            ];
+            let mut keys = Vec::with_capacity(11);
+            let open = selected.filter(|m| m.status != Status::Done);
+            if open.is_some_and(|m| !m.questions.is_empty()) {
+                keys.push(("enter", "answer"));
+            }
+            keys.push(("?", "help"));
+            if let Some(message) = selected {
+                keys.push(("j/k", "move"));
+                if app.is_reviewing(&message.id) {
+                    keys.push(("r", "stop waiting"));
+                } else if app.machine_of(&message.id) == hc_inbox_proto::machine::LOCAL
+                    && (message.review.is_some()
+                        || !message.body.trim().is_empty()
+                        || message.payload.is_some())
+                {
+                    keys.push(("r", "review"));
+                }
+                keys.push(("f", "forward"));
+            }
+            keys.push(("c", "chat"));
+            if open.is_some() {
+                keys.extend([("d", "done"), ("x", "dismiss")]);
+            }
+            if let Some(message) = selected {
+                if app.shows_payload(&message.id) {
+                    keys.push(("p", "body"));
+                } else if message.payload.is_some() {
+                    keys.push(("p", "payload"));
+                }
+            }
+            keys.push(("a", if app.show_all { "pending" } else { "all" }));
+            keys.push(("q", "quit"));
             frame.render_widget(shortcuts(&keys, area.width), area);
             return;
         }
@@ -526,14 +637,15 @@ fn render_help(frame: &mut Frame) {
         .iter()
         .map(|(key, what)| {
             Line::from(vec![
-                Span::styled(format!("{key:>18}  "), Style::new().fg(Color::Cyan)),
+                Span::raw(format!("{key:>10}  ")).cyan().bold(),
                 Span::raw(*what),
             ])
         })
         .collect();
     let area = popup(frame.area(), lines.len() as u16 + 2);
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(panel(" Keys ")), area);
+    let block = panel(" \u{f11c} Keys ").border_style(Style::new().cyan());
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// The most rows the chat box gives the agents to pick from, and its recipients.
@@ -563,20 +675,23 @@ fn wrapped(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
 /// A candidate to forward or send to: a bot by its name, any other agent by its terminal.
 fn agent_line(agent: &Agent) -> Line<'static> {
     let icon = terminal_icon(Some(agent));
-    let mut text = match &agent.bot {
-        Some(bot) => format!("{icon} @{bot}  bot"),
-        None => format!("{icon} {}", agent.address),
-    };
+    let mut line = Line::from(vec![
+        Span::raw(format!("{icon} ")).cyan(),
+        match &agent.bot {
+            Some(bot) => Span::raw(format!("@{}  bot", clean(bot))).bold(),
+            None => Span::raw(clean(&agent.address)).bold(),
+        },
+    ]);
     let address = agent.bot.as_ref().map(|_| &agent.address);
     for part in [&agent.name, &agent.agent, &agent.place]
         .into_iter()
         .flatten()
         .chain(address)
     {
-        text.push_str("  ");
-        text.push_str(part);
+        line.push_span("  ");
+        line.push_span(clean(part));
     }
-    Line::raw(clean(&text))
+    line
 }
 
 /// The rows of a list shown in `rows` lines: a window that always holds `cursor`.
@@ -587,35 +702,60 @@ pub fn window(len: usize, cursor: usize, rows: usize) -> std::ops::Range<usize> 
 }
 
 fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
-    let reversed = Style::new().add_modifier(Modifier::REVERSED);
     let dim = Style::new().fg(Color::DarkGray);
     let mut head: Vec<Line> = Vec::new();
-    let mut items: Vec<Line> = Vec::new();
+    let mut items: Vec<&Agent> = Vec::new();
     let mut cursor = None;
-    let mut prewrapped = false;
     let screen = frame.area();
     let max_height = screen.height.saturating_sub(2).max(3);
+    let columns = popup(screen, 1).width.saturating_sub(2);
+    let inset = u16::from(columns >= 40);
+    let width = usize::from(columns - 2 * inset);
+    let hint = |keys: &[(&'static str, &'static str)]| border_keys(keys, columns);
     let (title, hint) = match mode {
         Mode::Answer(form) => return answer::render(frame, form),
         Mode::Forward(forward) => {
-            head.push(Line::raw(format!("to: {}▏", clean(&forward.query))));
+            let mut query = Line::from(vec![
+                Span::raw("to: ").cyan(),
+                Span::raw(clean(&forward.query)),
+                Span::raw("▏").cyan(),
+            ]);
+            if forward.query.is_empty() {
+                query.push_span(Span::raw(" filter or type hc:t12, bot:name").dark_gray());
+            } else if query.width() > width {
+                query = query.right_aligned();
+            }
+            head.push(query);
             match &forward.agents {
                 None => head.push(Line::styled("listing hc terminals…", dim)),
                 Some(Err(err)) => head.push(Line::styled(clean(err), Style::new().fg(Color::Red))),
                 Some(Ok(_)) => {
-                    items.extend(forward.matches().into_iter().map(agent_line));
-                    cursor = Some(forward.cursor);
+                    if !forward.query.contains(':') {
+                        items = forward.matches();
+                    }
+                    if !items.is_empty() {
+                        cursor = Some(forward.cursor);
+                    } else if let Some(target) = forward.target() {
+                        head.push(
+                            Line::raw(format!("Direct to {}", clean(&target.to_string()))).yellow(),
+                        );
+                    } else if !forward.query.trim().is_empty() {
+                        head.push(Line::raw("Invalid address").red());
+                    } else {
+                        head.push(Line::styled("No live terminals", dim));
+                    }
                 }
             }
             (
-                "Forward".to_string(),
-                "type to filter or bot:name, hc:t12  ctrl-j/ctrl-k move  enter forward  esc cancel"
-                    .to_string(),
+                "\u{f064} Forward",
+                hint(&[
+                    ("enter", "forward"),
+                    ("esc", "cancel"),
+                    ("ctrl-j/k", "move"),
+                ]),
             )
         }
         Mode::Chat(chat) => {
-            prewrapped = true;
-            let width = usize::from(popup(screen, 1).width.saturating_sub(2));
             let to = if chat.recipients.is_empty() {
                 "to: type @ to add a recipient".to_string()
             } else {
@@ -645,7 +785,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
                         below.push(Line::styled(clean(err), Style::new().fg(Color::Red)))
                     }
                     Some(Ok(_)) => {
-                        items.extend(chat.candidates().into_iter().map(agent_line));
+                        items = chat.candidates();
                         if items.is_empty() {
                             below.push(Line::styled("no running agent matches", dim));
                         } else {
@@ -664,9 +804,8 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
                     Style::new().fg(Color::Red),
                 ));
             }
-            // Rows inside the borders, less the hint, the picker's rows and the lines below the text.
             let picker = items.len().min(PICKER_ROWS);
-            let free = usize::from(max_height).saturating_sub(3 + picker + below.len());
+            let free = usize::from(max_height).saturating_sub(2 + picker + below.len());
             let to = wrapped(&to, width, Style::new().fg(Color::Cyan));
             let to_rows = to.len().min(TO_ROWS).min(free.saturating_sub(1)).max(1);
             head.extend(to.into_iter().rev().take(to_rows).rev());
@@ -679,39 +818,51 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
             );
             head.extend(below);
             let hint = if picking {
-                "ctrl-j/k move  enter/tab add  or @bot:name, @hc:t12  esc close"
+                hint(&[
+                    ("enter/tab", "add"),
+                    ("esc", "close"),
+                    ("ctrl-j/k", "move"),
+                    ("@", "bot:name or hc:t12"),
+                ])
             } else {
-                "enter send  backspace on empty text drops a recipient  esc close"
-            }
-            .to_string();
-            ("Chat".to_string(), hint)
+                hint(&[
+                    ("enter", "send"),
+                    ("esc", "close"),
+                    ("backspace", "on empty text drops a recipient"),
+                ])
+            };
+            ("\u{f086} Chat", hint)
         }
         Mode::Normal | Mode::Help => return,
     };
-    let fixed = (head.len()) as u16 + 3;
-    let rows = usize::from(max_height.saturating_sub(fixed).max(1));
-    let mut body = head;
-    if !items.is_empty() {
-        let shown = window(items.len(), cursor.unwrap_or(0), rows);
-        for (index, line) in items.into_iter().enumerate() {
-            if shown.contains(&index) {
-                body.push(if Some(index) == cursor {
-                    line.style(reversed)
-                } else {
-                    line
-                });
-            }
+    let rows = usize::from(max_height)
+        .saturating_sub(head.len() + 2)
+        .max(1);
+    let mut block = panel(format!(" {title} "))
+        .padding(ratatui::widgets::Padding::horizontal(inset))
+        .border_style(Style::new().cyan())
+        .title_bottom(hint);
+    if let Some(cursor) = cursor {
+        let shown = window(items.len(), cursor, rows);
+        if shown.len() < items.len() {
+            block = block
+                .title_top(Line::raw(format!(" {}/{} ", cursor + 1, items.len())).right_aligned());
+        }
+        for (index, agent) in items
+            .into_iter()
+            .enumerate()
+            .skip(shown.start)
+            .take(shown.len())
+        {
+            let line = agent_line(agent);
+            head.push(if index == cursor {
+                line.style(selection())
+            } else {
+                line
+            });
         }
     }
-    body.push(Line::styled(hint, dim));
-    let area = popup(screen, (body.len() as u16 + 2).min(max_height));
+    let area = popup(screen, (head.len() as u16 + 2).min(max_height));
     frame.render_widget(Clear, area);
-    let block = panel(format!(" {title} "));
-    let paragraph = Paragraph::new(body).block(block);
-    let paragraph = if cursor.is_none() && !prewrapped {
-        paragraph.wrap(Wrap { trim: false })
-    } else {
-        paragraph
-    };
-    frame.render_widget(paragraph, area);
+    frame.render_widget(Paragraph::new(head).block(block), area);
 }

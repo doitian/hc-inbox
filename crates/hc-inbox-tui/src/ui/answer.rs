@@ -2,11 +2,11 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use ratatui::Frame;
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 
-use super::{clean, panel, popup, shortcuts, window, wrapped};
+use super::{border_keys, clean, divider, panel, popup, window, wrapped};
 use crate::app::{Answering, Focus};
 
 fn hint(
@@ -73,21 +73,7 @@ fn hint(
     }
     let back = form.focus != Focus::Choices && !question.choices.is_empty();
     keys.push(("esc", if back { "back" } else { "cancel" }));
-    let mut line = shortcuts(&keys, width.saturating_sub(2)).fg(Color::Reset);
-    line.spans.insert(0, Span::raw(" "));
-    line.push_span(" ");
-    line
-}
-
-fn divider(label: &str, width: usize, active: bool) -> Line<'static> {
-    let style = if active {
-        Style::new().cyan().bold()
-    } else {
-        Style::new().dark_gray()
-    };
-    let mut line = Line::from(Span::styled(format!("─ {label} "), style));
-    line.push_span(Span::raw("─".repeat(width.saturating_sub(line.width()))).dark_gray());
-    line
+    border_keys(&keys, width)
 }
 
 fn input(text: &str, focused: bool, width: usize) -> Vec<Line<'static>> {
@@ -340,6 +326,8 @@ fn border(
             let tab = Span::raw(format!(" {}{mark} ", index + 1));
             if index == form.current {
                 tab.reversed().bold()
+            } else if form.answered[index] {
+                tab.green()
             } else {
                 tab
             }

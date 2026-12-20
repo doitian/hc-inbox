@@ -558,6 +558,11 @@ at LF, CRLF or a lone CR) shows its first line, marked `…`, in the list, and e
 appear without a refresh. With `$HC_TERMINAL_ID` set it can be opened by the server in a Herdr pane when a message
 becomes pending.
 
+The footer offers shortcuts for the selected message. The detail separates the body or payload from the questions
+and keeps the message id on the bottom border when it fits. When content runs past the pane, the top border shows
+the visible row range and total where they fit. `space`/`b` or `PageDown`/`PageUp` scroll down/up by at most ten
+rows, never more than a screenful, stopping at the last or first page.
+
 The detail shows each `from` and `to` address with its original name on its own line. An indented line below an `hc`
 address adds the live terminal's name (or its title if unnamed), agent and location when available, refreshed in the
 background. Nerd Font icons distinguish agents, plain terminals, bots, users and webhooks in the detail, forward list

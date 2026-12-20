@@ -386,7 +386,8 @@ hc-inbox-tui [--all] [--on local,d7l]
 The list on the left shows the pending messages (`a` adds triage and done); the right shows the selected one. It
 follows the server's event stream, so changes made elsewhere appear at once.
 Live terminal details appear indented below the sender or recipient. Use a Nerd Font to see the icons for agents,
-terminals, bots, users and webhooks.
+terminals, bots, users and webhooks. The footer shows shortcuts for the selection. When a message runs past the
+pane, the top border shows the visible rows and the total. `space` and `b` scroll down and up.
 
 | Key                        | Does                                                                     |
 | -------------------------- | ------------------------------------------------------------------------ |
@@ -394,6 +395,9 @@ terminals, bots, users and webhooks.
 | `enter`                    | Answer the first open question: a choice and an optional note, or text   |
 | `r`                        | Open the review request in plannotator-tui (again: stop waiting for it)  |
 | `f`                        | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
+| `c`                        | Chat with agents or bots picked with `@`                                 |
+| `p`                        | Switch between the message body and raw payload                         |
+| `a`                        | Switch between pending and all messages                                 |
 | `d` / `x`                  | Mark done / dismiss; an agent waiting on an answer is told               |
 | `space` / `b`              | Scroll the message                                                       |
 | `PageUp` / `PageDown`      | Scroll a long answer prompt, note or free text in the answer form        |

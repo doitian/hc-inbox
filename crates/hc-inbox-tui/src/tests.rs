@@ -1365,6 +1365,63 @@ fn the_inbox_footer_shows_whole_shortcuts_and_the_next_toggle_action() {
 }
 
 #[test]
+fn footer_only_offers_actions_for_the_selection() {
+    let mut app = app_with(vec![message(
+        "done",
+        "2026-01-02T03:00:00Z",
+        json!({"status":"done","body":"Finished."}),
+    )]);
+    let empty = screen(&app);
+    let keys = empty.lines().last().unwrap();
+    assert!(keys.contains("a all") && keys.contains("c chat"), "{empty}");
+    assert!(!keys.contains("f forward"), "{empty}");
+
+    press(&mut app, "a");
+    let done = screen(&app);
+    let keys = done.lines().last().unwrap();
+    assert!(
+        keys.contains("r review") && keys.contains("f forward"),
+        "{done}"
+    );
+    for action in ["enter answer", "p payload", "d done", "x dismiss"] {
+        assert!(!keys.contains(action), "{done}");
+    }
+}
+
+#[test]
+fn scrolling_a_short_pane_never_skips_rows_or_loses_the_end() {
+    let body = (1..=13)
+        .map(|n| format!("row-{n:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut app = app_with(vec![message(
+        "m1",
+        "2026-01-02T03:00:00Z",
+        json!({"body":body}),
+    )]);
+    let small = |app: &App| screen_sized(app, 96, 8);
+    let mut seen = small(&app);
+    assert!(seen.contains("space/b"), "{seen}");
+    for _ in 0..5 {
+        press(&mut app, " ");
+        seen.push_str(&small(&app));
+    }
+    for n in 1..=13 {
+        assert!(seen.contains(&format!("row-{n:02}")), "{seen}");
+    }
+    let last = small(&app);
+    assert!(last.contains("row-13"), "{last}");
+    press(&mut app, "b");
+    assert!(!small(&app).contains("row-13"));
+    let tall = screen(&app);
+    assert!(
+        tall.contains("title m1") && tall.contains("row-13"),
+        "{tall}"
+    );
+    assert!(!tall.contains("space/b"), "{tall}");
+}
+
+#[test]
 fn an_arrow_at_either_end_keeps_the_note_focused() {
     let mut app = app_with(vec![rollback()]);
     press(&mut app, "\n\t");
@@ -1537,6 +1594,20 @@ fn a_window_always_holds_the_cursor() {
     assert_eq!(window(12, 11, 8), 4..12);
     assert_eq!(window(3, 2, 8), 0..3);
     assert_eq!(window(5, 4, 0), 4..5);
+}
+
+#[test]
+fn forwarding_to_an_unlisted_address_shows_the_actual_destination() {
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "f");
+    app.update(Update::Agents(Ok(agents())));
+    press(&mut app, "bot:nightly");
+    let shown = screen(&app);
+    assert!(shown.contains("Direct to bot:nightly"), "{shown}");
+    assert_eq!(
+        forward_ops(press(&mut app, "\n"))[0],
+        Op::AddSubscriber("bot:nightly".parse().unwrap())
+    );
 }
 
 #[test]
@@ -1873,6 +1944,28 @@ fn message_endpoints_resolve_live_terminals_on_the_right_machine() {
 }
 
 #[test]
+fn wrapped_terminal_metadata_stays_under_its_address() {
+    let mut app = app_with(vec![message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({"sender":{"kind":"hc","address":"t7"}}),
+    )]);
+    app.update(Update::Terminals(
+        serde_json::from_value(json!([{
+            "address":"t7","name":"Build release notes for the deployment","where":"東京"
+        }]))
+        .unwrap(),
+    ));
+    let shown = screen_sized(&app, 60, 16);
+    assert!(
+        shown.contains("││       Build release notes for the "),
+        "{shown}"
+    );
+    assert!(shown.contains("││       deployment · 東"), "{shown}");
+    assert!(shown.contains('京'), "{shown}");
+}
+
+#[test]
 fn participant_icons_distinguish_webhooks_users_and_shells() {
     let mut app = app_with(vec![message(
         "m",
@@ -1933,7 +2026,8 @@ fn p_shows_the_raw_payload_in_place_of_the_body_until_the_selection_moves() {
     press(&mut app, "p");
     let shown = screen(&app);
     assert!(!shown.contains("││the body"), "{shown}");
-    assert!(shown.contains("payload (p shows the body)"), "{shown}");
+    assert!(shown.contains("─ Payload ─"), "{shown}");
+    assert!(shown.contains("p body"), "{shown}");
     assert!(shown.contains("  \"n\": 18446744073709551617,"), "{shown}");
     assert!(shown.contains("  \"s\": \"x\""), "{shown}");
 
@@ -1941,7 +2035,7 @@ fn p_shows_the_raw_payload_in_place_of_the_body_until_the_selection_moves() {
     changed.version += 1;
     app.update(Update::Event(Box::new(event(changed))));
     assert!(
-        screen(&app).contains("payload (p shows the body)"),
+        screen(&app).contains("─ Payload ─"),
         "a change to the selected message keeps the view"
     );
 
@@ -2047,7 +2141,7 @@ fn a_title_of_several_lines_shows_its_first_in_the_list_and_all_in_the_detail() 
     )]);
     let shown = screen(&app);
     assert!(!shown.contains("\\u{"), "{shown}");
-    assert!(shown.contains("│Deploy failed …"), "{shown}");
+    assert!(shown.contains("▌ Deploy failed …"), "{shown}");
     assert!(shown.contains("││Deploy failed "), "{shown}");
     assert!(shown.contains("││at step 3 "), "{shown}");
     assert!(shown.contains("││retrying "), "{shown}");

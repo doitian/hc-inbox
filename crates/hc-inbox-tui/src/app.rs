@@ -299,7 +299,7 @@ impl Forward {
 
     /// The highlighted agent, else the query read as an address (`bot:triage`, `hc:t12`) or as
     /// an hc terminal.
-    fn target(&self) -> Option<Address> {
+    pub(crate) fn target(&self) -> Option<Address> {
         let query = self.query.trim();
         if query.contains(':') {
             return query.parse().ok();
@@ -497,7 +497,8 @@ pub struct App {
     pub connection: Connection,
     reviews: HashMap<String, Waiting>,
     next_token: u64,
-    pub detail_scroll: u16,
+    pub detail_scroll: Cell<u16>,
+    pub detail_page: Cell<u16>,
     /// The selected message, when it shows its raw payload in place of its body.
     payload_shown: Option<String>,
     /// The recipients of the chat box when it was last closed, for when it opens again.
@@ -543,7 +544,8 @@ impl App {
             connection: Connection::Connecting,
             reviews: HashMap::new(),
             next_token: 0,
-            detail_scroll: 0,
+            detail_scroll: Cell::new(0),
+            detail_page: Cell::new(1),
             payload_shown: None,
             chat_recipients: Vec::new(),
             sending: HashMap::new(),
@@ -718,7 +720,7 @@ impl App {
         let position = position.min(visible.len() - 1);
         let id = visible[position].id.clone();
         if self.selected.as_ref() != Some(&id) {
-            self.detail_scroll = 0;
+            self.detail_scroll.set(0);
         }
         self.selected = Some(id);
         self.selected_index = position;
@@ -1089,16 +1091,20 @@ impl App {
             }
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
-            KeyCode::PageDown | KeyCode::Char(' ') => {
-                self.detail_scroll = self.detail_scroll.saturating_add(10)
-            }
-            KeyCode::PageUp | KeyCode::Char('b') => {
-                self.detail_scroll = self.detail_scroll.saturating_sub(10)
-            }
+            KeyCode::PageDown | KeyCode::Char(' ') => self.detail_scroll.set(
+                self.detail_scroll
+                    .get()
+                    .saturating_add(self.detail_page.get()),
+            ),
+            KeyCode::PageUp | KeyCode::Char('b') => self.detail_scroll.set(
+                self.detail_scroll
+                    .get()
+                    .saturating_sub(self.detail_page.get()),
+            ),
             KeyCode::Char('p') => {
                 let id = self.selected()?.id.clone();
                 self.payload_shown = (self.payload_shown.as_ref() != Some(&id)).then_some(id);
-                self.detail_scroll = 0;
+                self.detail_scroll.set(0);
             }
             KeyCode::Esc => self.notice = None,
             KeyCode::Enter => return self.start_answer(),
