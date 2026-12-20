@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.4.0](https://github.com/doitian/hc-inbox/releases/tag/v0.4.0) - 2026-12-20
+
+### Added
+
+- Add hc terminal details to TUI sender and recipient lines ([1a7b2a8](https://github.com/doitian/hc-inbox/commit/1a7b2a87d2cac4e460be4828731e570aeb4e8c67))
+- Add participant icons and indent live terminal details in the inbox ([0e655c5](https://github.com/doitian/hc-inbox/commit/0e655c5600f489fc9fd3f9cf87a75916fe94d012))
+- Add Ctrl+Y to copy an agent prompt for the selected inbox message ([90edcd1](https://github.com/doitian/hc-inbox/commit/90edcd1d7128d275395307102b7d7abcad5c8945))
+- Add exact message counts by status to hc-inbox-cli ([c59a213](https://github.com/doitian/hc-inbox/commit/c59a2133d5ca5d740c4049612c09933bb511be89))
+
+### Changed
+
+- Rework inbox layout, action hints and message scrolling ([adce228](https://github.com/doitian/hc-inbox/commit/adce22808d5214483303d80c6db166e7d668b75e))
+
+### Fixed
+
+- Fix paired scrolling shortcuts and prevent modified keys from running inbox actions ([09754aa](https://github.com/doitian/hc-inbox/commit/09754aad7f0f7b9606f6071a56cf9c310606a3df))
+- Fix accidental closure of question threads before answers are sent ([994960f](https://github.com/doitian/hc-inbox/commit/994960f4bd704eff2390e5f1de280c344f0b3e60))
+
+### ⚠️ Breaking Changes
+
+- Drop --on from hc-inbox-cli and hc-inbox-tui ([1cc7dd1](https://github.com/doitian/hc-inbox/commit/1cc7dd155a9d36048ae881f9b5c7348cb5ee3c17))
+
 ## [0.3.0](https://github.com/doitian/hc-inbox/releases/tag/v0.3.0) - 2026-12-19
 
 ### Added
