@@ -511,10 +511,19 @@ pub struct App {
     pub unsent: Vec<Outgoing>,
     /// The machines whose servers it follows, as `--on` named them.
     machines: Vec<String>,
+    terminals: Vec<Agent>,
+    terminal_titles: HashMap<String, CachedTitle>,
+    loading_titles: bool,
     /// The machine of each message not on [`App::home`].
     origins: HashMap<String, String>,
     /// Each machine's connection, of which [`App::connection`] is the sum.
     links: HashMap<String, Connection>,
+}
+
+#[derive(Debug)]
+struct CachedTitle {
+    value: Option<String>,
+    fresh: bool,
 }
 
 impl App {
@@ -541,6 +550,9 @@ impl App {
             held: None,
             unsent: Vec::new(),
             machines,
+            terminals: Vec::new(),
+            terminal_titles: HashMap::new(),
+            loading_titles: false,
             origins: HashMap::new(),
             links: HashMap::new(),
         }
@@ -568,6 +580,60 @@ impl App {
             Some(machine) => machine,
             None => self.home(),
         }
+    }
+
+    pub(crate) fn terminal(&self, address: &Address, origin: &str) -> Option<&Agent> {
+        if address.kind != AddressKind::Hc {
+            return None;
+        }
+        let target = address.address.as_deref()?;
+        let (machine, target) = target.split_once('/').unwrap_or((origin, target));
+        let mut terminals = self
+            .terminals
+            .iter()
+            .filter(|agent| agent.machine() == machine);
+        terminals
+            .clone()
+            .find(|agent| agent.address.rsplit('/').next() == Some(target))
+            .or_else(|| terminals.find(|agent| agent.name.as_deref() == Some(target)))
+    }
+
+    pub(crate) fn terminal_label<'a>(&'a self, terminal: &'a Agent) -> Option<&'a str> {
+        terminal
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.terminal_titles
+                    .get(&terminal.address)?
+                    .value
+                    .as_deref()
+            })
+    }
+
+    pub(crate) fn take_title_requests(&mut self) -> Vec<String> {
+        if self.loading_titles {
+            return Vec::new();
+        }
+        let Some(message) = self.selected() else {
+            return Vec::new();
+        };
+        let origin = self.machine_of(&message.id);
+        let mut requests = Vec::new();
+        for endpoint in message.sender.iter().chain(&message.subscribers) {
+            if let Some(terminal) = self.terminal(endpoint, origin)
+                && terminal.name.as_deref().is_none_or(str::is_empty)
+                && !self
+                    .terminal_titles
+                    .get(&terminal.address)
+                    .is_some_and(|title| title.fresh)
+                && !requests.contains(&terminal.address)
+            {
+                requests.push(terminal.address.clone());
+            }
+        }
+        self.loading_titles = !requests.is_empty();
+        requests
     }
 
     fn set_origin(&mut self, id: &str, machine: &str) {
@@ -776,6 +842,22 @@ impl App {
                 }
             }
             Update::Review(event) => return self.review_event(event),
+            Update::Terminals(terminals) => {
+                self.terminal_titles.retain(|address, title| {
+                    title.fresh = false;
+                    terminals
+                        .iter()
+                        .any(|terminal| &terminal.address == address)
+                });
+                self.terminals = terminals;
+            }
+            Update::TerminalTitles(titles) => {
+                self.loading_titles = false;
+                for (address, value) in titles {
+                    self.terminal_titles
+                        .insert(address, CachedTitle { value, fresh: true });
+                }
+            }
             Update::Agents(agents) => {
                 let held = self.held.take().map(|mut outgoing| {
                     if let Ok(agents) = &agents {

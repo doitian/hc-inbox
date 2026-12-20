@@ -159,6 +159,8 @@ pub enum Update {
         ticket: Option<u64>,
     },
     Review(ReviewEvent),
+    Terminals(Vec<Agent>),
+    TerminalTitles(Vec<(String, Option<String>)>),
     Agents(Result<Vec<Agent>, String>),
     Sent {
         token: u64,
@@ -430,15 +432,35 @@ fn connect(
     Ok((messages, events))
 }
 
-/// The live terminals in hc on `machines`, from `hc ls --json`, without `own`, each bot among
-/// them marked from `hc-bot list --json` run on its machine (through `hc exec` on another).
-/// Without a working hc-bot, bots are listed as plain terminals.
-pub fn agents(
-    hc: &Path,
-    hc_bot: &Path,
-    own: Option<&str>,
-    machines: &[String],
-) -> Result<Vec<Agent>, String> {
+pub(crate) fn follow_terminals(hc: &Path, updates: Sender<Update>) {
+    let refresh = Duration::from_secs(30);
+    while updates
+        .send(Update::Terminals(terminals(hc).unwrap_or_default()))
+        .is_ok()
+    {
+        std::thread::sleep(refresh);
+    }
+}
+
+pub(crate) fn terminal_title(hc: &Path, address: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Terminal {
+        title: Option<String>,
+    }
+    let output = Command::new(hc)
+        .args(["get", "--json", "--", address])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<Terminal>(&output.stdout)
+        .ok()?
+        .title
+}
+
+fn terminals(hc: &Path) -> Result<Vec<Agent>, String> {
     let output = Command::new(hc)
         .args(["ls", "--json"])
         .stdin(Stdio::null())
@@ -448,8 +470,23 @@ pub fn agents(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("hc ls failed: {}", stderr.trim()));
     }
-    let mut agents = parse_agents(&output.stdout, own)?;
-    agents.retain(|agent| machines.iter().any(|machine| machine == agent.machine()));
+    parse_agents(&output.stdout)
+}
+
+/// The live terminals in hc on `machines`, from `hc ls --json`, without `own`, each bot among
+/// them marked from `hc-bot list --json` run on its machine (through `hc exec` on another).
+/// Without a working hc-bot, bots are listed as plain terminals.
+pub fn agents(
+    hc: &Path,
+    hc_bot: &Path,
+    own: Option<&str>,
+    machines: &[String],
+) -> Result<Vec<Agent>, String> {
+    let mut agents = terminals(hc)?;
+    agents.retain(|agent| {
+        Some(agent.address.as_str()) != own
+            && machines.iter().any(|machine| machine == agent.machine())
+    });
     for machine in machines {
         let mut command = if machine == LOCAL {
             let mut command = Command::new(hc_bot);
@@ -513,18 +550,14 @@ fn mark_bots(agents: &mut [Agent], json: &[u8], on: Option<&str>) {
     }
 }
 
-fn parse_agents(json: &[u8], own: Option<&str>) -> Result<Vec<Agent>, String> {
+fn parse_agents(json: &[u8]) -> Result<Vec<Agent>, String> {
     #[derive(Deserialize)]
     struct Listing {
         terminals: Vec<Agent>,
     }
     let listing: Listing =
         serde_json::from_slice(json).map_err(|err| format!("unreadable hc ls output: {err}"))?;
-    Ok(listing
-        .terminals
-        .into_iter()
-        .filter(|agent| Some(agent.address.as_str()) != own)
-        .collect())
+    Ok(listing.terminals)
 }
 
 #[cfg(test)]
@@ -532,27 +565,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agents_come_from_hc_ls_without_this_terminal() {
+    fn terminal_metadata_comes_from_hc_ls() {
         let json = br#"{"terminals":[
             {"address":"t1","agent":"claude-code","where":"app","status":"idle"},
             {"address":"t2","name":"fix-login"},
             {"address":"t3"}
         ]}"#;
-        let agents = parse_agents(json, Some("t3")).unwrap();
-        assert_eq!(agents.len(), 2);
+        let agents = parse_agents(json).unwrap();
         assert_eq!(agents[0].agent.as_deref(), Some("claude-code"));
         assert_eq!(agents[0].place.as_deref(), Some("app"));
         assert_eq!(agents[1].name.as_deref(), Some("fix-login"));
-        assert!(parse_agents(b"nope", None).is_err());
+        assert!(parse_agents(b"nope").is_err());
     }
 
     #[test]
     fn another_machines_bots_are_named_with_it() {
-        let mut agents = parse_agents(
-            br#"{"terminals":[{"address":"t2"},{"address":"d7l/t2"}]}"#,
-            None,
-        )
-        .unwrap();
+        let mut agents =
+            parse_agents(br#"{"terminals":[{"address":"t2"},{"address":"d7l/t2"}]}"#).unwrap();
         assert_eq!(agents[1].machine(), "d7l");
         mark_bots(
             &mut agents,
@@ -565,11 +594,8 @@ mod tests {
 
     #[test]
     fn running_bots_are_marked_by_their_terminal() {
-        let mut agents = parse_agents(
-            br#"{"terminals":[{"address":"t1"},{"address":"t2"}]}"#,
-            None,
-        )
-        .unwrap();
+        let mut agents =
+            parse_agents(br#"{"terminals":[{"address":"t1"},{"address":"t2"}]}"#).unwrap();
         mark_bots(
             &mut agents,
             br#"[{"name":"triage","terminal":{"address":"t2","status":"idle"}},

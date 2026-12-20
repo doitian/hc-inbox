@@ -93,11 +93,35 @@ fn title_line(title: &str) -> String {
     }
 }
 
-fn address(address: &Address) -> String {
-    match &address.name {
-        Some(name) => clean(&format!("{address} ({name})")),
-        None => clean(&address.to_string()),
+fn address(app: &App, address: &Address, origin: &str) -> String {
+    let terminal = app.terminal(address, origin);
+    let target = address
+        .address
+        .as_deref()
+        .and_then(|a| a.rsplit('/').next());
+    let parts = [
+        address.name.as_deref(),
+        terminal
+            .and_then(|t| app.terminal_label(t))
+            .filter(|label| Some(*label) != target),
+        terminal.and_then(|t| t.agent.as_deref()),
+        terminal.and_then(|t| t.place.as_deref()),
+    ];
+    let mut text = address.to_string();
+    let mut first = true;
+    for (i, part) in parts.iter().enumerate() {
+        if let Some(part) =
+            part.filter(|part| !part.is_empty() && !parts[..i].contains(&Some(part)))
+        {
+            text.push_str(if first { " (" } else { " · " });
+            text.push_str(part);
+            first = false;
+        }
     }
+    if !first {
+        text.push(')');
+    }
+    clean(&text)
 }
 
 fn status_style(status: Status) -> Style {
@@ -193,14 +217,8 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// With `indent`, JSON bodies and payloads show indented; without, as written (a payload
-/// compact), which wraps to fewer rows. `machine` is where the message is, when the inbox
-/// follows several.
-fn detail_lines(
-    message: &Message,
-    machine: Option<&str>,
-    show_payload: bool,
-    indent: bool,
-) -> Vec<Line<'static>> {
+/// compact), which wraps to fewer rows.
+fn detail_lines(app: &App, message: &Message, indent: bool) -> Vec<Line<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let mut out: Vec<Line> = title_lines(&message.title)
@@ -227,18 +245,24 @@ fn detail_lines(
         dim,
     ));
     out.push(Line::from(state));
+    let machine = app.machine_of(&message.id);
+    let display = |a: &Address| address(app, a, machine);
     let from = message
         .sender
         .as_ref()
-        .map(address)
+        .map(display)
         .unwrap_or_else(|| "unknown".into());
-    let on = machine.map_or_else(String::new, |machine| format!(" on {}", clean(machine)));
+    let on = if app.several() {
+        format!(" on {}", clean(machine))
+    } else {
+        String::new()
+    };
     out.push(Line::styled(
         format!("from {from} via {}{on}", clean(&message.source)),
         dim,
     ));
     if !message.subscribers.is_empty() {
-        let to: Vec<String> = message.subscribers.iter().map(address).collect();
+        let to: Vec<String> = message.subscribers.iter().map(display).collect();
         out.push(Line::styled(format!("to {}", to.join(", ")), dim));
     }
     if !message.labels.is_empty() {
@@ -259,7 +283,7 @@ fn detail_lines(
                 .add_modifier(Modifier::UNDERLINED),
         ));
     }
-    if show_payload {
+    if app.shows_payload(&message.id) {
         out.push(Line::raw(""));
         match &message.payload {
             Some(payload) => {
@@ -371,12 +395,10 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(block, area);
         return;
     };
-    let show_payload = app.shows_payload(&message.id);
     let width = block.inner(area).width;
-    let machine = app.several().then(|| app.machine_of(&message.id));
-    let mut lines = detail_lines(message, machine, show_payload, true);
+    let mut lines = detail_lines(app, message, true);
     if !scrolls_through(&lines, width) {
-        lines = detail_lines(message, machine, show_payload, false);
+        lines = detail_lines(app, message, false);
     }
     let paragraph = detail_paragraph(lines)
         .block(block)

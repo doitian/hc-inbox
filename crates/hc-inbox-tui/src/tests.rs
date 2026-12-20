@@ -1793,6 +1793,73 @@ fn the_screen_shows_the_list_detail_and_questions() {
 }
 
 #[test]
+fn message_endpoints_resolve_live_terminals_on_the_right_machine() {
+    let mut app = App::on(false, vec!["local".into(), "remote".into()]);
+    app.update(Update::On {
+        machine: "remote".into(),
+        update: Box::new(Update::Connected(vec![message(
+            "m",
+            "2026-01-02T03:04:00Z",
+            json!({
+                "sender": {"kind":"hc","address":"t7","name":"publisher"},
+                "subscribers": [
+                    {"kind":"hc","address":"local/t7"},
+                    {"kind":"hc","address":"review"},
+                    {"kind":"hc","address":"t404","name":"gone"},
+                    {"kind":"bot","address":"review"}
+                ]
+            }),
+        )])),
+    });
+    let screen = |app: &App| screen_sized(app, 180, 20);
+    let raw = screen(&app);
+    assert!(
+        raw.contains("from hc:t7 (publisher) via cli on remote"),
+        "{raw}"
+    );
+    assert!(
+        raw.contains("to hc:local/t7, hc:review, hc:t404 (gone), bot:review"),
+        "{raw}"
+    );
+
+    app.update(Update::Terminals(
+        serde_json::from_value(json!([
+            {"address":"t7","where":"desk"},
+            {"address":"remote/t7","name":"fix","agent":"codex","where":"app"},
+            {"address":"remote/t8","name":"review","where":"repo\u{1b}"}
+        ]))
+        .unwrap(),
+    ));
+    assert_eq!(
+        app.take_title_requests(),
+        ["t7"],
+        "only the unnamed endpoint needs a title"
+    );
+    app.update(Update::TerminalTitles(vec![
+        ("t7".into(), Some("Inbox title".into())),
+        ("remote/t7".into(), Some("old title".into())),
+    ]));
+    assert!(
+        app.take_title_requests().is_empty(),
+        "a fetched title is cached"
+    );
+    let shown = screen(&app);
+    assert!(
+        shown.contains("from hc:t7 (publisher · fix · codex · app) via cli on remote"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "to hc:local/t7 (Inbox title · desk), hc:review (repo\\u{1b}), hc:t404 (gone), bot:review"
+        ),
+        "{shown}"
+    );
+
+    app.update(Update::Terminals(vec![]));
+    assert_eq!(screen(&app), raw);
+}
+
+#[test]
 fn control_characters_in_messages_are_escaped() {
     let app = app_with(vec![message(
         "m",

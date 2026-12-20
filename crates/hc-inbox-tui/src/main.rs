@@ -35,7 +35,7 @@ struct Cli {
     /// The plannotator-tui that opens review requests
     #[arg(long, value_name = "PATH", default_value = "plannotator-tui")]
     plannotator: PathBuf,
-    /// The hc that lists terminals to forward to (default: $HC_INBOX_HC, else hc)
+    /// The hc that lists terminals (default: $HC_INBOX_HC, else hc)
     #[arg(long, value_name = "PATH")]
     hc: Option<PathBuf>,
     /// The hc-bot that tells which terminals are bots

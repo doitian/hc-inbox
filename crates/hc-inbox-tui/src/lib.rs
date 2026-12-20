@@ -65,6 +65,11 @@ pub fn run(options: Options) -> Result<()> {
             }
         });
     }
+    {
+        let hc = options.hc.clone();
+        let updates = updates.clone();
+        std::thread::spawn(move || worker::follow_terminals(&hc, updates));
+    }
     let mut terminal = ratatui::init();
     let paste = BracketedPaste::enable();
     let result = event_loop(&mut terminal, &options, &received, &updates, &jobs);
@@ -112,6 +117,21 @@ fn event_loop(
             }
         }
         if redraw {
+            let requests = app.take_title_requests();
+            if !requests.is_empty() {
+                let hc = options.hc.clone();
+                let updates = updates.clone();
+                std::thread::spawn(move || {
+                    let titles = requests
+                        .into_iter()
+                        .map(|address| {
+                            let title = worker::terminal_title(&hc, &address);
+                            (address, title)
+                        })
+                        .collect();
+                    let _ = updates.send(Update::TerminalTitles(titles));
+                });
+            }
             terminal.draw(|frame| ui::render(frame, &app))?;
             redraw = false;
         }
