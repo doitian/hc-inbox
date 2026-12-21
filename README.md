@@ -19,7 +19,9 @@ wait in a terminal inbox until they are answered. Each answer goes back to whoev
 ## Install
 
 hc-inbox runs on Linux and macOS. It delivers to agents through herdr-core (`hc`), and the terminal inbox opens
-reviews in plannotator-tui when it is installed.
+reviews in plannotator-tui when it is installed. In the Herdr app, the
+[Command Center](https://github.com/doitian/herdr-plugins) mod shows pending messages in its Inbox bar and opens
+the terminal inbox.
 
 With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which downloads the release binaries:
 
