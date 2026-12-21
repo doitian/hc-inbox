@@ -517,6 +517,18 @@ scroll down/up by at most ten rows, never more than a screenful, stopping at the
 for enhanced key reporting outside prompts so compatible terminals distinguish `Shift+Space` from `Space`. Plain
 `b` also scrolls up. A modified letter such as `Ctrl+D` does not run the plain letter's action.
 
+While the TUI runs it enables terminal mouse capture unless `--no-mouse` is passed, which leaves plain mouse drag to
+the terminal's text selection. In the inbox, clicking a row in the message list selects it and the wheel over the list
+moves the selection up or down; over the detail pane the wheel scrolls up or down by at most three rows (never more
+than a screenful), clicking the review line runs `r`, clicking a question opens the answer form on that question,
+clicking a shortcut in the footer runs its action, and clicking a notice clears it. In popups and confirmations,
+clicking a bottom-border action hint runs it and clicking outside cancels or closes the popup (clicking anywhere closes
+the help popup or a cancelled confirmation). In the answer form, clicking a question tab switches to it, clicking a
+choice highlights it (and toggles it under `multi`) without sending, clicking "Other…" or the note focuses that field,
+and the wheel scrolls the prompt or editor under the pointer or moves among choices (`Ctrl`+wheel scrolls the prompt
+from anywhere in the form). In the forward list, clicking or scrolling highlights an agent without sending; in the chat
+`@` picker, scrolling moves the highlight and clicking adds the agent to the recipients.
+
 `Ctrl+Y` copies a one-line prompt to give an agent. It asks the agent to inspect the selected message and history
 with `hc-inbox-cli show <id> --json` and report back without
 replying or changing the message. It includes no message contents and sends nothing to the inbox. Copy uses

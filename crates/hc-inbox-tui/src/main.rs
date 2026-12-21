@@ -22,6 +22,9 @@ struct Cli {
     /// Start with triage and done messages shown too
     #[arg(long)]
     all: bool,
+    /// Leave terminal mouse capture off so plain mouse drag selects text
+    #[arg(long)]
+    no_mouse: bool,
     /// The plannotator-tui that opens review requests
     #[arg(long, value_name = "PATH", default_value = "plannotator-tui")]
     plannotator: PathBuf,
@@ -52,6 +55,7 @@ fn main() -> ExitCode {
         }),
         hc_bot: cli.hc_bot,
         show_all: cli.all,
+        mouse: !cli.no_mouse,
     };
     match hc_inbox_tui::run(options) {
         Ok(()) => ExitCode::SUCCESS,
@@ -59,5 +63,21 @@ fn main() -> ExitCode {
             eprintln!("hc-inbox-tui: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::Cli;
+
+    #[test]
+    fn mouse_capture_is_enabled_until_no_mouse_is_passed() {
+        let defaults = Cli::try_parse_from(["hc-inbox-tui"]).unwrap();
+        assert!(!defaults.no_mouse);
+
+        let opted_out = Cli::try_parse_from(["hc-inbox-tui", "--no-mouse"]).unwrap();
+        assert!(opted_out.no_mouse);
     }
 }

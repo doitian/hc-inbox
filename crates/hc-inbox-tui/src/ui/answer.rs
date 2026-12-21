@@ -2,27 +2,45 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use ratatui::Frame;
+use ratatui::layout::Rect;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 
-use super::{border_keys, clean, divider, panel, popup, window, wrapped};
+use super::{border_keys, clean, divider, hint_item, panel, popup, window, wrapped};
 use crate::app::{Answering, Focus};
+use crate::mouse::{HitMap, ModalKind, ScrollTarget, Shortcut, Target};
 
 fn hint(
     form: &Answering,
-    width: u16,
+    area: Rect,
     prompt_scrollable: bool,
     editor_scrollable: bool,
+    hits: &mut HitMap,
 ) -> Line<'static> {
     if form.sending.is_some() {
+        let prefix = "sending…  ";
+        let close = "esc close";
+        let width = usize::from(area.width.saturating_sub(2));
+        let prefix_width = Line::raw(prefix).width();
+        if area.height >= 2 && width >= prefix_width + close.len() {
+            hits.click(
+                Rect::new(
+                    area.x + 1 + prefix_width as u16,
+                    area.y + area.height - 1,
+                    close.len() as u16,
+                    1,
+                ),
+                Target::Shortcut(Shortcut::Escape),
+            );
+        }
         return Line::from("sending…  esc close").yellow();
     }
     let question = form.question();
     let blank_free_text = question.choices.is_empty() && form.entry().other.trim().is_empty();
     let on_other = !question.choices.is_empty() && form.entry().cursor == form.other_index();
     let needs_text = on_other && form.entry().other.trim().is_empty();
-    let mut keys = vec![(
+    let mut keys = vec![hint_item(
         "enter",
         if blank_free_text {
             if form.finishes_here() {
@@ -35,45 +53,51 @@ fn hint(
         } else {
             "send"
         },
+        Some(Shortcut::Submit),
     )];
     if !question.choices.is_empty() {
         if form.focus == Focus::Choices {
             if on_other {
-                keys.push(("space", "edit"));
+                keys.push(hint_item("space", "edit", Some(Shortcut::AnswerSpace)));
             } else if question.multi {
-                keys.push(("space", "pick"));
+                keys.push(hint_item("space", "pick", Some(Shortcut::AnswerSpace)));
             }
         }
-        keys.push((
+        keys.push(hint_item(
             "tab",
             if form.focus == Focus::Note {
                 "choices"
             } else {
                 "note"
             },
+            Some(Shortcut::AnswerTab),
         ));
     }
     if form.questions.len() > 1 {
-        keys.push(("←/→", "question"));
+        keys.push(hint_item("←/→", "question", None));
     }
     if form.focus == Focus::Choices {
         if prompt_scrollable {
-            keys.push(("pgup/pgdn", "scroll"));
+            keys.push(hint_item("pgup/pgdn", "scroll", None));
         }
     } else {
         if editor_scrollable {
-            keys.push(("pgup/pgdn", "scroll"));
+            keys.push(hint_item("pgup/pgdn", "scroll", None));
         }
         if prompt_scrollable {
-            keys.push(("ctrl-pgup/pgdn", "prompt"));
+            keys.push(hint_item("ctrl-pgup/pgdn", "prompt", None));
         }
     }
     if form.focus == Focus::Choices {
-        keys.push(("j/k", "move"));
+        keys.push(hint_item("j/k", "move", None));
     }
     let back = form.focus != Focus::Choices && !question.choices.is_empty();
-    keys.push(("esc", if back { "back" } else { "cancel" }));
-    border_keys(&keys, width)
+    keys.push(hint_item(
+        "esc",
+        if back { "back" } else { "cancel" },
+        Some(Shortcut::Escape),
+    ));
+    border_keys(&keys, area, hits)
 }
 
 fn input(text: &str, focused: bool, width: usize) -> Vec<Line<'static>> {
@@ -119,6 +143,7 @@ fn tail_window(
 
 struct ChoiceLines {
     lines: Vec<Line<'static>>,
+    owners: Vec<usize>,
     current: Range<usize>,
     other: Range<usize>,
 }
@@ -127,6 +152,7 @@ fn choice_lines(form: &Answering, width: usize) -> ChoiceLines {
     let q = form.question();
     let entry = form.entry();
     let mut lines = Vec::new();
+    let mut owners = Vec::new();
     let mut current = 0..0;
     let mut other = 0..0;
     for index in 0..=form.other_index() {
@@ -173,6 +199,7 @@ fn choice_lines(form: &Answering, width: usize) -> ChoiceLines {
             };
             part.spans.insert(0, Span::styled(prefix, style));
             lines.push(part);
+            owners.push(index);
         }
         let end = lines.len();
         if is_current {
@@ -184,14 +211,19 @@ fn choice_lines(form: &Answering, width: usize) -> ChoiceLines {
     }
     ChoiceLines {
         lines,
+        owners,
         current,
         other,
     }
 }
 
-fn choices(form: &Answering, layout: &ChoiceLines, rows: usize) -> (Vec<Line<'static>>, bool) {
+fn choices(
+    form: &Answering,
+    layout: &ChoiceLines,
+    rows: usize,
+) -> (Vec<Line<'static>>, Vec<usize>, bool) {
     if rows == 0 {
-        return (Vec::new(), !layout.lines.is_empty());
+        return (Vec::new(), Vec::new(), !layout.lines.is_empty());
     }
     if form.focus == Focus::Other {
         let overflow = layout.other.len() > rows;
@@ -200,7 +232,11 @@ fn choices(form: &Answering, layout: &ChoiceLines, rows: usize) -> (Vec<Line<'st
         form.editor_scroll.set(up);
         let end = layout.other.end.saturating_sub(up);
         let start = end.saturating_sub(rows);
-        (layout.lines[start..end].to_vec(), overflow)
+        (
+            layout.lines[start..end].to_vec(),
+            layout.owners[start..end].to_vec(),
+            overflow,
+        )
     } else {
         let visible = layout.current.len().min(rows);
         let cursor = if layout.current.is_empty() {
@@ -210,7 +246,11 @@ fn choices(form: &Answering, layout: &ChoiceLines, rows: usize) -> (Vec<Line<'st
         };
         let shown = window(layout.lines.len(), cursor, rows);
         let overflow = layout.lines.len() > rows;
-        (layout.lines[shown].to_vec(), overflow)
+        (
+            layout.lines[shown.clone()].to_vec(),
+            layout.owners[shown].to_vec(),
+            overflow,
+        )
     }
 }
 
@@ -297,12 +337,14 @@ fn title_prompt_window(
 
 fn border(
     form: &Answering,
-    width: u16,
+    area: Rect,
     prompt_scrollable: bool,
     editor_scrollable: bool,
     title_prompt: Option<&str>,
     note_hidden: bool,
+    hits: &mut HitMap,
 ) -> Block<'static> {
+    let width = area.width.saturating_sub(2);
     let title = Line::from(composed_title(
         form,
         title_prompt,
@@ -313,7 +355,7 @@ fn border(
     let several = form.questions.len() > 1;
     let space = usize::from(width).saturating_sub(title.width());
     let mut block = panel(title)
-        .title_bottom(hint(form, width, prompt_scrollable, editor_scrollable))
+        .title_bottom(hint(form, area, prompt_scrollable, editor_scrollable, hits))
         .border_style(Style::new().cyan());
     if several {
         let tab_width = form.questions.len().to_string().len() + 3;
@@ -321,24 +363,40 @@ fn border(
         if count == 0 {
             return block;
         }
-        let tabs = window(form.questions.len(), form.current, count).map(|index| {
-            let mark = if form.answered[index] { "✓" } else { "" };
-            let tab = Span::raw(format!(" {}{mark} ", index + 1));
-            if index == form.current {
-                tab.reversed().bold()
-            } else if form.answered[index] {
-                tab.green()
-            } else {
-                tab
+        let tabs: Vec<(usize, Span<'static>)> = window(form.questions.len(), form.current, count)
+            .map(|index| {
+                let mark = if form.answered[index] { "✓" } else { "" };
+                let tab = Span::raw(format!(" {}{mark} ", index + 1));
+                let styled = if index == form.current {
+                    tab.reversed().bold()
+                } else if form.answered[index] {
+                    tab.green()
+                } else {
+                    tab
+                };
+                (index, styled)
+            })
+            .collect();
+        let line = Line::from_iter(tabs.iter().map(|(_, span)| span.clone())).right_aligned();
+        if form.sending.is_none() && area.width >= 2 && area.height >= 1 {
+            let total_width = line.width() as u16;
+            let mut x = area.x + 1 + width.saturating_sub(total_width);
+            for (index, span) in &tabs {
+                let w = span.width() as u16;
+                hits.click(
+                    Rect::new(x, area.y, w, 1),
+                    Target::AnswerQuestionTab(*index),
+                );
+                x = x.saturating_add(w);
             }
-        });
-        block = block.title_top(Line::from_iter(tabs).right_aligned());
+        }
+        block = block.title_top(line);
     }
 
     block
 }
 
-pub(super) fn render(frame: &mut Frame, form: &Answering) {
+pub(super) fn render(frame: &mut Frame, form: &Answering, hits: &mut HitMap) {
     let screen = frame.area();
     let width = popup(screen, 1).width.saturating_sub(2);
     let inset = u16::from(width >= 40);
@@ -383,8 +441,10 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
         left -= context.len();
         body.extend(context);
     }
+    let prompt_end = body.len();
 
     if !has_choices {
+        let editor_start = body.len();
         let heading = left > 1;
         if heading {
             left -= 1;
@@ -394,22 +454,38 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
         let editor_overflow = text.len() > left;
         form.editor_page.set(left.max(1));
         body.extend(tail_window(&text, left, &form.editor_scroll));
+        let editor_end = body.len();
         let (title_prompt, prompt_overflow) = if title_mode {
             let (line, overflow) = title_prompt_window(form, &prompt_text, width, false);
             (Some(line), overflow)
         } else {
             (None, prompt.len() > prompt_rows)
         };
+        let area = popup(screen, body.len() as u16 + 2);
+        hits.modal = Some((area, ModalKind::Popup));
+        let row_rect = |rows: Range<usize>| body_rect(area, rows);
+        if title_mode && area.height >= 1 {
+            hits.scroll(
+                Rect::new(area.x, area.y, area.width, 1),
+                ScrollTarget::AnswerPrompt,
+            );
+        }
+        hits.scroll(row_rect(0..prompt_end), ScrollTarget::AnswerPrompt);
+        hits.scroll(
+            row_rect(editor_start..editor_end),
+            ScrollTarget::AnswerEditor,
+        );
         let block = border(
             form,
-            width,
+            area,
             prompt_overflow,
             editor_overflow,
             title_prompt.as_deref(),
             false,
+            hits,
         )
         .padding(Padding::horizontal(inset));
-        render_popup(frame, screen, body, block);
+        render_popup(frame, area, body, block);
     } else {
         let note_text = if !note && form.entry().note.is_empty() {
             vec![Line::from("Tab to add a note").dark_gray()]
@@ -438,8 +514,12 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
         }
         let choices_rows = left;
         let mut choices_overflow = false;
+        let choices_start = body.len();
+        let mut choice_heading_row = None;
+        let mut choice_row_owners = Vec::new();
         if choices_rows > 0 {
             if choices_heading {
+                choice_heading_row = Some(body.len());
                 let mut label = if q.multi {
                     "Choose one or more"
                 } else {
@@ -452,10 +532,19 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
                 }
                 body.push(divider(&label, columns, !note));
             }
-            let (lines, overflow) = choices(form, choice_layout.as_ref().unwrap(), choices_rows);
+            let (lines, owners, overflow) =
+                choices(form, choice_layout.as_ref().unwrap(), choices_rows);
             choices_overflow = overflow;
+            let base = body.len();
+            choice_row_owners = owners
+                .into_iter()
+                .enumerate()
+                .map(|(i, owner)| (base + i, owner))
+                .collect();
             body.extend(lines);
         }
+        let choices_end = body.len();
+        let note_start = body.len();
         if note_heading {
             body.push(divider("Note (optional)", columns, note));
         }
@@ -476,6 +565,7 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
                 body.extend(note_text[start..].iter().cloned());
             }
         }
+        let note_end = body.len();
         let note_hidden = !note && !form.entry().note.trim().is_empty() && note_rows == 0;
         let (title_prompt, prompt_overflow) = if title_mode {
             let (line, overflow) = title_prompt_window(form, &prompt_text, width, note_hidden);
@@ -483,26 +573,60 @@ pub(super) fn render(frame: &mut Frame, form: &Answering) {
         } else {
             (None, prompt.len() > prompt_rows)
         };
+        let area = popup(screen, body.len() as u16 + 2);
+        hits.modal = Some((area, ModalKind::Popup));
+        let row_rect = |rows: Range<usize>| body_rect(area, rows);
+        if title_mode && area.height >= 1 {
+            hits.scroll(
+                Rect::new(area.x, area.y, area.width, 1),
+                ScrollTarget::AnswerPrompt,
+            );
+        }
+        hits.scroll(row_rect(0..prompt_end), ScrollTarget::AnswerPrompt);
+        hits.scroll(
+            row_rect(choices_start..choices_end),
+            ScrollTarget::AnswerChoices {
+                other_overflow: choices_overflow,
+            },
+        );
+        if let Some(row) = choice_heading_row {
+            hits.click(row_rect(row..row + 1), Target::AnswerFocus(Focus::Choices));
+        }
+        for (row, owner) in choice_row_owners {
+            hits.click(row_rect(row..row + 1), Target::AnswerChoice(owner));
+        }
+        hits.click(
+            row_rect(note_start..note_end),
+            Target::AnswerFocus(Focus::Note),
+        );
+        hits.scroll(row_rect(note_start..note_end), ScrollTarget::AnswerEditor);
         let block = border(
             form,
-            width,
+            area,
             prompt_overflow,
             editor_overflow,
             title_prompt.as_deref(),
             note_hidden,
+            hits,
         )
         .padding(Padding::horizontal(inset));
-        render_popup(frame, screen, body, block);
+        render_popup(frame, area, body, block);
     }
 }
 
-fn render_popup(
-    frame: &mut Frame,
-    screen: ratatui::layout::Rect,
-    body: Vec<Line<'static>>,
-    block: Block<'static>,
-) {
-    let area = popup(screen, body.len() as u16 + 2);
+fn body_rect(area: Rect, rows: Range<usize>) -> Rect {
+    let inner_rows = usize::from(area.height.saturating_sub(2));
+    let start = rows.start.min(inner_rows);
+    let end = rows.end.min(inner_rows);
+    Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1).saturating_add(start as u16),
+        area.width.saturating_sub(2),
+        (end - start) as u16,
+    )
+}
+
+fn render_popup(frame: &mut Frame, area: Rect, body: Vec<Line<'static>>, block: Block<'static>) {
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(body).block(block), area);
 }

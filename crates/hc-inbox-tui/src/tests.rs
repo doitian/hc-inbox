@@ -2708,3 +2708,385 @@ fn reconnect_replaces_the_inbox_and_keeps_the_selection() {
     assert_eq!(app.visible()[1].id, "new");
     assert_eq!(app.selected().unwrap().id, "kept");
 }
+
+fn find_span_sized(app: &App, width: u16, height: u16, needle: &str) -> (u16, u16, u16) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::render(frame, app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    for y in 0..buffer.area.height {
+        let mut row_text = String::new();
+        let mut cols = Vec::new();
+        for x in 0..buffer.area.width {
+            let sym = buffer[(x, y)].symbol();
+            for _ in 0..sym.len() {
+                cols.push(x);
+            }
+            row_text.push_str(sym);
+        }
+        if let Some(start) = row_text.find(needle) {
+            let end = start + needle.len() - 1;
+            return (cols[start], cols[end], y);
+        }
+    }
+    panic!(
+        "did not find {needle:?} on screen:\n{}",
+        screen_sized(app, width, height)
+    );
+}
+
+fn left_click(app: &mut App, column: u16, row: u16) -> Option<Effect> {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn wheel(app: &mut App, column: u16, row: u16, down: bool, modifiers: KeyModifiers) {
+    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+    let kind = if down {
+        MouseEventKind::ScrollDown
+    } else {
+        MouseEventKind::ScrollUp
+    };
+    app.handle_mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers,
+    });
+}
+
+fn click_text(app: &mut App, needle: &str) -> Option<Effect> {
+    let (x, _, y) = find_span_sized(app, 100, 30, needle);
+    left_click(app, x, y)
+}
+
+fn click_text_end(app: &mut App, needle: &str) -> Option<Effect> {
+    let (_, end_x, y) = find_span_sized(app, 100, 30, needle);
+    left_click(app, end_x, y)
+}
+
+#[test]
+fn mouse_clicks_and_wheel_select_messages_and_drop_payload_view() {
+    let messages: Vec<Message> = (0..12)
+        .map(|i| {
+            message(
+                &format!("m{i:02}"),
+                &format!("2026-01-02T03:{:02}:00Z", 20 - i),
+                json!({ "payload": { "n": i } }),
+            )
+        })
+        .collect();
+    let mut app = app_with(messages);
+    let _ = screen_sized(&app, 80, 8);
+    press(&mut app, "p");
+    assert!(app.shows_payload("m00"));
+
+    let (x, _, y) = find_span_sized(&app, 80, 8, "title m03");
+    left_click(&mut app, x, y);
+    assert_eq!(app.selected().unwrap().id, "m03");
+    assert!(!app.shows_payload("m00"));
+
+    for _ in 0..8 {
+        let _ = screen_sized(&app, 80, 8);
+        wheel(&mut app, 4, 3, true, KeyModifiers::NONE);
+    }
+    assert_eq!(app.selected().unwrap().id, "m11");
+
+    let (x, _, y) = find_span_sized(&app, 80, 8, "title m08");
+    left_click(&mut app, x, y);
+    assert_eq!(
+        app.selected().unwrap().id,
+        "m08",
+        "scrolled list offset aligns"
+    );
+
+    let _ = screen_sized(&app, 80, 8);
+    wheel(&mut app, 4, 3, false, KeyModifiers::NONE);
+    assert_eq!(app.selected().unwrap().id, "m07");
+}
+
+#[test]
+fn mouse_wheel_scrolls_detail_and_clicks_open_questions_or_reviews() {
+    let body: String = (1..=30)
+        .map(|i| format!("line {i:02}\n"))
+        .collect::<String>();
+    let mut msg = rollback();
+    msg.body = body;
+    msg.review = Some(hc_inbox_proto::ReviewRequest::File {
+        path: "/plan.md".into(),
+        terminal: None,
+    });
+    let mut app = app_with(vec![msg]);
+    let _ = screen_sized(&app, 100, 16);
+    assert_eq!(app.detail_scroll.get(), 0);
+
+    wheel(&mut app, 60, 5, true, KeyModifiers::NONE);
+    assert_eq!(app.detail_scroll.get(), 3);
+    wheel(&mut app, 60, 5, false, KeyModifiers::NONE);
+    assert_eq!(app.detail_scroll.get(), 0);
+
+    click_text(&mut app, "r review");
+    assert!(screen_sized(&app, 100, 16).contains("Start review?"));
+    let effect = click_text_end(&mut app, "y confirm");
+    assert!(matches!(effect, Some(Effect::Review { .. })));
+
+    while !screen_sized(&app, 100, 16).contains("q2: Why?") {
+        wheel(&mut app, 60, 5, true, KeyModifiers::NONE);
+    }
+    let (x, _, y) = find_span_sized(&app, 100, 16, "q2: Why?");
+    left_click(&mut app, x, y);
+    assert_eq!(
+        form(&app).current,
+        1,
+        "opens directly on the clicked question"
+    );
+}
+
+#[test]
+fn footer_shortcuts_notice_and_help_respond_to_mouse_clicks() {
+    let mut msg = rollback();
+    msg.payload = Some(serde_json::from_value(json!({ "ok": true })).unwrap());
+    let done = message("done1", "2026-01-02T03:01:00Z", json!({ "status": "done" }));
+    let mut app = app_with(vec![msg, done]);
+
+    let _ = screen_sized(&app, 100, 30);
+    assert!(
+        left_click(&mut app, 99, 29).is_none(),
+        "shortcuts omitted on narrow widths have no hit box"
+    );
+    assert!(!app.shows_payload("m1"));
+
+    let click_wide = |app: &mut App, needle: &str, end: bool| {
+        let (start_x, end_x, y) = find_span_sized(app, 130, 30, needle);
+        left_click(app, if end { end_x } else { start_x }, y)
+    };
+
+    click_wide(&mut app, "? help", true);
+    assert_eq!(app.mode, Mode::Help);
+    let _ = screen_sized(&app, 130, 30);
+    left_click(&mut app, 2, 2);
+    assert_eq!(
+        app.mode,
+        Mode::Normal,
+        "clicking outside closes help without selecting"
+    );
+    assert_eq!(app.selected().unwrap().id, "m1");
+
+    click_wide(&mut app, "p payload", true);
+    assert!(app.shows_payload("m1"));
+    click_wide(&mut app, "p body", false);
+    assert!(!app.shows_payload("m1"));
+
+    assert_eq!(app.visible().len(), 1);
+    click_wide(&mut app, "a all", true);
+    assert_eq!(app.visible().len(), 2);
+    click_wide(&mut app, "a pending", false);
+    assert_eq!(app.visible().len(), 1);
+
+    let copied = click_wide(&mut app, "ctrl-y copy prompt", true);
+    assert!(matches!(copied, Some(Effect::CopyPrompt(_))));
+    app.update(Update::Clipboard(Ok("Copied agent prompt")));
+    assert!(app.notice.is_some());
+    click_wide(&mut app, "Copied agent prompt", false);
+    assert!(app.notice.is_none(), "clicking the notice clears it");
+
+    assert!(matches!(
+        click_wide(&mut app, "q quit", false),
+        Some(Effect::Quit)
+    ));
+}
+
+#[test]
+fn confirmation_clicks_only_confirm_on_y_and_cancel_outside_or_on_cancel() {
+    let mut app = app_with(vec![rollback()]);
+    click_text(&mut app, "f forward");
+    app.update(Update::Agents(Ok(chat_agents())));
+    press(&mut app, "triage\n");
+    assert!(screen(&app).contains("Forward to bot:triage?"));
+
+    click_text(&mut app, "You can't answer");
+    assert!(
+        app.confirmation.is_some(),
+        "body clicks neither confirm nor cancel"
+    );
+
+    left_click(&mut app, 1, 1);
+    assert!(app.confirmation.is_none());
+    assert!(
+        matches!(app.mode, Mode::Forward(_)),
+        "returns to forward filter"
+    );
+
+    click_text_end(&mut app, "enter forward");
+    assert!(app.confirmation.is_some());
+    click_text_end(&mut app, "n/esc cancel");
+    assert!(app.confirmation.is_none());
+    assert!(matches!(app.mode, Mode::Forward(_)));
+
+    click_text(&mut app, "enter forward");
+    let confirmed = click_text(&mut app, "y confirm");
+    assert_eq!(
+        forward_ops(confirmed)[0],
+        Op::AddSubscriber("bot:triage".parse().unwrap())
+    );
+}
+
+#[test]
+fn answer_form_mouse_clicks_switch_tabs_highlight_choices_and_focus_fields() {
+    let mut app = app_with(vec![rollback()]);
+    click_text_end(&mut app, "enter answer");
+    assert_eq!(form(&app).current, 0);
+    assert_eq!(form(&app).entry().cursor, 1);
+
+    assert!(
+        click_text(&mut app, "○ Roll back").is_none(),
+        "clicking a choice highlights without submitting"
+    );
+    assert_eq!(form(&app).entry().cursor, 0);
+    assert_eq!(form(&app).focus, Focus::Choices);
+
+    click_text(&mut app, "○ Other…");
+    assert_eq!(form(&app).entry().cursor, 2);
+    assert_eq!(form(&app).focus, Focus::Other);
+    press(&mut app, "custom");
+
+    click_text(&mut app, "Tab to add a note");
+    assert_eq!(form(&app).focus, Focus::Note);
+    press(&mut app, "after 5pm");
+
+    click_text(&mut app, " 2 ");
+    assert_eq!(form(&app).current, 1);
+    click_text(&mut app, " 1 ");
+    assert_eq!(form(&app).current, 0);
+
+    click_text(&mut app, "○ Roll back");
+    assert_eq!(form(&app).focus, Focus::Choices);
+    assert_eq!(form(&app).entry().cursor, 0);
+
+    let sent = answer_request(click_text_end(&mut app, "enter send"));
+    assert_eq!(sent.answers[0].selected, ["Roll back"]);
+    assert_eq!(sent.answers[0].note.as_deref(), Some("after 5pm"));
+}
+
+#[test]
+fn answer_form_mouse_toggles_multi_choices_and_scrolls_prompt_and_editors() {
+    let prompt: String = (1..=10)
+        .map(|n| format!("[{n:02}]{}", "x".repeat(22)))
+        .collect();
+    let msg = message(
+        "m",
+        "2026-01-02T03:04:00Z",
+        json!({
+            "questions": [{
+                "id": "q1",
+                "prompt": prompt,
+                "choices": ["Alpha", "Beta", "Gamma"],
+                "multi": true
+            }]
+        }),
+    );
+    let mut app = app_with(vec![msg]);
+    press(&mut app, "\n");
+    assert!(click_text(&mut app, "[ ] Alpha").is_none());
+    assert!(click_text(&mut app, "[ ] Gamma").is_none());
+    assert_eq!(form(&app).entry().picked, [true, false, true]);
+    assert!(click_text(&mut app, "[x] Alpha").is_none());
+    assert_eq!(form(&app).entry().picked, [false, false, true]);
+
+    let (px, _, py) = find_span_sized(&app, 36, 10, "[01]");
+    wheel(&mut app, px, py, true, KeyModifiers::NONE);
+    let scrolled = screen_sized(&app, 36, 10);
+    assert!(!scrolled.contains("[01]"), "{scrolled}");
+
+    press(&mut app, "\t");
+    press(&mut app, &"note ".repeat(25));
+    let (nx, _, ny) = find_span_sized(&app, 36, 12, "▏");
+    wheel(&mut app, nx, ny, false, KeyModifiers::NONE);
+    assert!(!screen_sized(&app, 36, 12).contains("▏"));
+    wheel(&mut app, nx, ny, true, KeyModifiers::NONE);
+    assert!(screen_sized(&app, 36, 12).contains("▏"));
+
+    wheel(&mut app, nx, ny, false, KeyModifiers::CONTROL);
+    assert!(screen_sized(&app, 36, 12).contains("[01]"));
+}
+
+fn forward_form(app: &App) -> &crate::app::Forward {
+    match &app.mode {
+        Mode::Forward(forward) => forward,
+        other => panic!("expected Mode::Forward, got {other:?}"),
+    }
+}
+
+#[test]
+fn forward_and_chat_popups_handle_mouse_selection_and_backdrop_close() {
+    let mut app = app_with(vec![rollback()]);
+    click_text(&mut app, "f forward");
+    app.update(Update::Agents(Ok(chat_agents())));
+    assert_eq!(forward_form(&app).cursor, 0);
+    assert!(
+        click_text(&mut app, "t2").is_none(),
+        "click highlights only"
+    );
+    assert_eq!(forward_form(&app).cursor, 1);
+    let (fx, _, fy) = find_span_sized(&app, 100, 30, "t2");
+    wheel(&mut app, fx, fy, true, KeyModifiers::NONE);
+    assert_eq!(forward_form(&app).cursor, 2);
+    left_click(&mut app, 1, 1);
+    assert_eq!(app.mode, Mode::Normal);
+
+    click_text(&mut app, "c chat");
+    app.update(Update::Agents(Ok(chat_agents())));
+    press(&mut app, "@");
+    let (cx, _, cy) = find_span_sized(&app, 100, 30, "@triage");
+    wheel(&mut app, cx, cy, false, KeyModifiers::NONE);
+    click_text(&mut app, "@triage");
+    assert_eq!(chat(&app).recipients, ["bot:triage".parse().unwrap()]);
+    assert_eq!(chat(&app).text, "");
+
+    let _ = screen(&app);
+    left_click(&mut app, 1, 1);
+    assert_eq!(app.mode, Mode::Normal);
+    click_text(&mut app, "c chat");
+    assert_eq!(
+        chat(&app).recipients,
+        ["bot:triage".parse().unwrap()],
+        "backdrop close preserves recipients"
+    );
+    press(&mut app, "ship it");
+    let outgoing = sent(click_text_end(&mut app, "enter send"));
+    assert_eq!(outgoing.message.body, "ship it");
+}
+
+#[test]
+fn mouse_handles_sending_forms_done_questions_and_stale_confirmations() {
+    let mut done = rollback();
+    done.status = Status::Done;
+    let mut app = app_with(vec![done]);
+    press(&mut app, "a");
+    click_text(&mut app, "q1: Roll back?");
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.notice.as_ref().unwrap().error);
+
+    let mut app = app_with(vec![rollback()]);
+    press(&mut app, "\n");
+    let _ = answer_request(click_text(&mut app, "enter send"));
+    assert!(form(&app).sending.is_some());
+    click_text_end(&mut app, "esc close");
+    assert_eq!(app.mode, Mode::Normal);
+
+    let mut msg = rollback();
+    let mut app = app_with(vec![msg.clone()]);
+    click_text(&mut app, "d done");
+    assert!(app.confirmation.is_some());
+    msg.version += 1;
+    app.update(Update::Event(Box::new(event(msg))));
+    assert!(screen(&app).contains("Message changed. Esc to go back."));
+    click_text(&mut app, "Message changed");
+    assert!(app.confirmation.is_none());
+}

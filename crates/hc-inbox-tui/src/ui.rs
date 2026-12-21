@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use hc_inbox_proto::{Address, AddressKind, Message, ReviewRequest, Status, json};
 use jiff::tz::TimeZone;
 use ratatui::Frame;
@@ -11,6 +13,7 @@ use crate::app::{
     App, Closing, Confirmation, Connection, Mode, Outgoing, current_question, mention,
     title as chat_title,
 };
+use crate::mouse::{HitMap, ModalKind, ScrollTarget, Shortcut, Target};
 use crate::pretty;
 use crate::worker::Agent;
 
@@ -41,30 +44,63 @@ fn divider(label: &str, width: usize, active: bool) -> Line<'static> {
     line
 }
 
+#[derive(Clone, Copy)]
+struct Hint {
+    key: &'static str,
+    label: &'static str,
+    action: Option<Shortcut>,
+}
+
+const fn hint_item(key: &'static str, label: &'static str, action: Option<Shortcut>) -> Hint {
+    Hint { key, label, action }
+}
+
 /// Leave out whole shortcuts when the terminal is narrow.
-fn shortcuts(keys: &[(&'static str, &'static str)], width: u16) -> Line<'static> {
+fn shortcuts(
+    keys: &[Hint],
+    width: u16,
+    mut hit_origin: Option<(u16, u16, &mut HitMap)>,
+) -> Line<'static> {
     let mut line = Line::default();
     let mut remaining = usize::from(width);
-    for &(key, action) in keys {
+    let mut offset = 0usize;
+    for hint in keys {
         let gap = if line.spans.is_empty() { "" } else { "  " };
-        let key = Span::raw(key).cyan().bold();
-        let label = Span::raw(action);
-        let size = gap.len() + key.width() + 1 + label.width();
+        let key = Span::raw(hint.key).cyan().bold();
+        let label = Span::raw(hint.label);
+        let item_width = key.width() + 1 + label.width();
+        let size = gap.len() + item_width;
         if size <= remaining {
             if !gap.is_empty() {
                 line.push_span(gap);
+                offset += gap.len();
             }
             line.push_span(key);
             line.push_span(" ");
             line.push_span(label);
+            if let (Some(action), Some((origin_x, y, hits))) = (hint.action, hit_origin.as_mut()) {
+                hits.click(
+                    Rect::new(
+                        origin_x.saturating_add(offset as u16),
+                        *y,
+                        item_width as u16,
+                        1,
+                    ),
+                    Target::Shortcut(action),
+                );
+            }
+            offset += item_width;
             remaining -= size;
         }
     }
     line
 }
 
-fn border_keys(keys: &[(&'static str, &'static str)], width: u16) -> Line<'static> {
-    let mut line = shortcuts(keys, width.saturating_sub(2)).fg(Color::Reset);
+fn border_keys(keys: &[Hint], area: Rect, hits: &mut HitMap) -> Line<'static> {
+    let width = area.width.saturating_sub(2);
+    let hit_origin =
+        (area.height >= 2).then_some((area.x.saturating_add(2), area.y + area.height - 1, hits));
+    let mut line = shortcuts(keys, width.saturating_sub(2), hit_origin).fg(Color::Reset);
     line.spans.insert(0, Span::raw(" "));
     line.push_span(" ");
     line
@@ -75,6 +111,10 @@ const HELP: &[(&str, &str)] = &[
     ("g/G", "first / last message"),
     ("space", "scroll down (also ctrl-f or PgDn)"),
     ("shift+space", "scroll up (also ctrl-b, b or PgUp)"),
+    (
+        "mouse",
+        "click items, tabs and shortcuts; wheel moves or scrolls",
+    ),
     ("a", "all messages / pending only"),
     ("p", "raw payload / message body"),
     ("enter", "answer questions (←/→ switch, tab for a note)"),
@@ -236,6 +276,8 @@ fn status_style(status: Status) -> Style {
 }
 
 pub fn render(frame: &mut Frame, app: &App) {
+    let mut hits = HitMap::default();
+    let active_normal = app.mode == Mode::Normal && app.confirmation.is_none();
     let [main, footer] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
     let list_width = (u32::from(main.width) * 38 + 50) / 100;
@@ -245,26 +287,40 @@ pub fn render(frame: &mut Frame, app: &App) {
     ])
     .areas(main);
     let selected = app.selected();
-    render_list(frame, app, list);
-    render_detail(frame, app, selected, detail);
+    render_list(frame, app, list, active_normal.then_some(&mut hits));
+    render_detail(
+        frame,
+        app,
+        selected,
+        detail,
+        active_normal.then_some(&mut hits),
+    );
     if app.mode != Mode::Normal || app.confirmation.is_some() {
         frame
             .buffer_mut()
             .set_style(main, Style::new().dim().not_reversed());
     }
     if let Some(pending) = &app.confirmation {
-        render_confirmation(frame, app, pending);
+        render_confirmation(frame, app, pending, &mut hits);
+        *app.mouse.borrow_mut() = hits;
         return;
     }
-    render_footer(frame, app, selected, footer);
+    render_footer(
+        frame,
+        app,
+        selected,
+        footer,
+        active_normal.then_some(&mut hits),
+    );
     match &app.mode {
         Mode::Normal => {}
-        Mode::Help => render_help(frame),
-        mode => render_prompt(frame, mode, &app.unsent),
+        Mode::Help => render_help(frame, &mut hits),
+        mode => render_prompt(frame, mode, &app.unsent, &mut hits),
     }
+    *app.mouse.borrow_mut() = hits;
 }
 
-fn render_list(frame: &mut Frame, app: &App, area: Rect) {
+fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMap>) {
     let visible = app.visible();
     let filter = if app.show_all { "All" } else { "Pending" };
     let title = format!(" \u{f01c} {filter} ({}) ", visible.len());
@@ -298,8 +354,9 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default().with_selected(app.selected_position());
     let empty = items.is_empty();
     let mut block = panel(title);
+    let inner = block.inner(area);
     if let Some(index) = state.selected()
-        && visible.len() > usize::from(block.inner(area).height)
+        && visible.len() > usize::from(inner.height)
     {
         block = block
             .title_bottom(Line::from(format!(" {}/{} ", index + 1, visible.len())).right_aligned());
@@ -309,6 +366,20 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_symbol("▌ ")
         .highlight_style(selection());
     frame.render_stateful_widget(list, area, &mut state);
+    if let Some(hits) = hits {
+        hits.scroll(area, ScrollTarget::MessageList);
+        let offset = state.offset();
+        for row in 0..usize::from(inner.height) {
+            let index = offset + row;
+            if index >= visible.len() {
+                break;
+            }
+            hits.click(
+                Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+                Target::SelectMessage(index),
+            );
+        }
+    }
     if empty {
         let inner = area.inner(ratatui::layout::Margin::new(2, 1));
         let text = match &app.connection {
@@ -324,14 +395,22 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+struct DetailLines {
+    lines: Vec<Line<'static>>,
+    review: Option<Range<usize>>,
+    questions: Vec<Range<usize>>,
+}
+
 /// With `indent`, JSON bodies and payloads show indented; without, as written (a payload
 /// compact), which wraps to fewer rows.
-fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Vec<Line<'static>> {
+fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> DetailLines {
     let dim = Style::new().fg(Color::DarkGray);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let mut out: Vec<Line> = title_lines(&message.title)
         .map(|line| Line::styled(clean(line), bold))
         .collect();
+    let mut review_range = None;
+    let mut question_ranges = Vec::with_capacity(message.questions.len());
     let mut state = vec![Span::styled(
         message.status.as_str(),
         status_style(message.status).bold(),
@@ -383,11 +462,13 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Vec
         } else {
             "review"
         };
+        let start = out.len();
         out.push(Line::from(vec![
             Span::raw(format!("\u{f0f6} {}  ", describe_review(review))).magenta(),
             Span::raw("r ").cyan().bold(),
             Span::raw(hint),
         ]));
+        review_range = Some(start..out.len());
     }
     if let Some(url) = &message.url {
         out.push(Line::styled(
@@ -423,6 +504,7 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Vec
         } else {
             out.push(Line::raw(""));
         }
+        let question_start = out.len();
         let answer = message.answers.iter().find(|a| a.question == question.id);
         let marker = if answer.is_some() {
             Span::raw("✓ ").green()
@@ -464,8 +546,13 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Vec
                 ]));
             }
         }
+        question_ranges.push(question_start..out.len());
     }
-    out
+    DetailLines {
+        lines: out,
+        review: review_range,
+        questions: question_ranges,
+    }
 }
 
 fn describe_review(review: &ReviewRequest) -> String {
@@ -510,10 +597,17 @@ fn describe_review(review: &ReviewRequest) -> String {
     }
 }
 
-fn render_detail(frame: &mut Frame, app: &App, selected: Option<&Message>, area: Rect) {
+fn render_detail(
+    frame: &mut Frame,
+    app: &App,
+    selected: Option<&Message>,
+    area: Rect,
+    hits: Option<&mut HitMap>,
+) {
     let title = " \u{f0e0} Message ";
     let mut block = panel(title);
     let Some(message) = selected else {
+        app.detail_max.set(0);
         frame.render_widget(block, area);
         return;
     };
@@ -523,25 +617,69 @@ fn render_detail(frame: &mut Frame, app: &App, selected: Option<&Message>, area:
     let id = Line::raw(format!(" {} ", clean(&message.id))).dark_gray();
     let id_fits = id.width() <= width;
     let content = |indent| {
-        let mut lines = detail_lines(app, message, width, indent);
+        let mut detail = detail_lines(app, message, width, indent);
         if !id_fits {
-            lines.push(id.clone());
+            detail.lines.push(id.clone());
         }
-        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let paragraph = Paragraph::new(detail.lines.clone()).wrap(Wrap { trim: false });
         let rows = paragraph.line_count(inner.width);
-        (paragraph, rows)
+        (paragraph, rows, detail)
     };
-    let (mut paragraph, mut rows) = content(true);
+    let (mut paragraph, mut rows, mut detail) = content(true);
     if rows > usize::from(u16::MAX) {
-        (paragraph, rows) = content(false);
+        (paragraph, rows, detail) = content(false);
     }
     if id_fits {
         block = block.title_bottom(id.right_aligned());
     }
     let max = rows.saturating_sub(height).min(usize::from(u16::MAX)) as u16;
+    app.detail_max.set(max);
     let top = app.detail_scroll.get().min(max);
     app.detail_scroll.set(top);
     app.detail_page.set(inner.height.clamp(1, 10));
+    if let Some(hits) = hits {
+        hits.scroll(area, ScrollTarget::Detail);
+        if (detail.review.is_some() || !detail.questions.is_empty())
+            && inner.width > 0
+            && inner.height > 0
+        {
+            let mut offsets = Vec::with_capacity(detail.lines.len() + 1);
+            offsets.push(0);
+            let mut total = 0;
+            for line in &detail.lines {
+                total += Paragraph::new(vec![line.clone()])
+                    .wrap(Wrap { trim: false })
+                    .line_count(inner.width)
+                    .max(1);
+                offsets.push(total);
+            }
+            debug_assert_eq!(total, rows);
+            let vis_start = usize::from(top);
+            let vis_end = vis_start + height;
+            let span_rect = |range: Range<usize>| -> Option<Rect> {
+                let row_start = offsets[range.start].max(vis_start);
+                let row_end = offsets[range.end].min(vis_end);
+                (row_start < row_end).then(|| {
+                    Rect::new(
+                        inner.x,
+                        inner.y + (row_start - vis_start) as u16,
+                        inner.width,
+                        (row_end - row_start) as u16,
+                    )
+                })
+            };
+            if let Some(range) = detail.review
+                && let Some(rect) = span_rect(range)
+            {
+                hits.click(rect, Target::Review);
+            }
+            for (index, range) in detail.questions.into_iter().enumerate() {
+                if let Some(rect) = span_rect(range) {
+                    hits.click(rect, Target::OpenQuestion(index));
+                }
+            }
+        }
+    }
     if max > 0 {
         let start = usize::from(top) + 1;
         let end = usize::from(top) + height;
@@ -559,20 +697,31 @@ fn render_detail(frame: &mut Frame, app: &App, selected: Option<&Message>, area:
     frame.render_widget(paragraph.block(block).scroll((top, 0)), area);
 }
 
-fn render_footer(frame: &mut Frame, app: &App, selected: Option<&Message>, area: Rect) {
+fn render_footer(
+    frame: &mut Frame,
+    app: &App,
+    selected: Option<&Message>,
+    area: Rect,
+    hits: Option<&mut HitMap>,
+) {
     let (text, style) = match (&app.notice, &app.connection) {
-        (Some(notice), _) => (
-            format!(
-                "{} {}",
-                if notice.error { "\u{f071}" } else { "\u{f05a}" },
-                clean(&notice.text)
-            ),
-            if notice.error {
-                Style::new().fg(Color::Red)
-            } else {
-                Style::new().fg(Color::Green)
-            },
-        ),
+        (Some(notice), _) => {
+            if let Some(hits) = hits {
+                hits.click(area, Target::ClearNotice);
+            }
+            (
+                format!(
+                    "{} {}",
+                    if notice.error { "\u{f071}" } else { "\u{f05a}" },
+                    clean(&notice.text)
+                ),
+                if notice.error {
+                    Style::new().fg(Color::Red)
+                } else {
+                    Style::new().fg(Color::Green)
+                },
+            )
+        }
         (None, Connection::Lost(reason)) => (
             format!("\u{f071} Not connected: {}; retrying", clean(reason)),
             Style::new().fg(Color::Red),
@@ -583,36 +732,48 @@ fn render_footer(frame: &mut Frame, app: &App, selected: Option<&Message>, area:
             let mut keys = Vec::with_capacity(12);
             let open = selected.filter(|m| m.status != Status::Done);
             if open.is_some_and(|m| !m.questions.is_empty()) {
-                keys.push(("enter", "answer"));
+                keys.push(hint_item("enter", "answer", Some(Shortcut::Answer)));
             }
-            keys.push(("?", "help"));
+            keys.push(hint_item("?", "help", Some(Shortcut::Help)));
             if let Some(message) = selected {
-                keys.push(("j/k", "move"));
+                keys.push(hint_item("j/k", "move", None));
                 if app.is_reviewing(&message.id) {
-                    keys.push(("r", "stop waiting"));
+                    keys.push(hint_item("r", "stop waiting", Some(Shortcut::Review)));
                 } else if message.review.is_some()
                     || !message.body.trim().is_empty()
                     || message.payload.is_some()
                 {
-                    keys.push(("r", "review"));
+                    keys.push(hint_item("r", "review", Some(Shortcut::Review)));
                 }
-                keys.push(("f", "forward"));
-                keys.push(("ctrl-y", "copy prompt"));
+                keys.push(hint_item("f", "forward", Some(Shortcut::Forward)));
+                keys.push(hint_item(
+                    "ctrl-y",
+                    "copy prompt",
+                    Some(Shortcut::CopyPrompt),
+                ));
             }
-            keys.push(("c", "chat"));
+            keys.push(hint_item("c", "chat", Some(Shortcut::Chat)));
             if open.is_some() {
-                keys.extend([("d", "done"), ("x", "dismiss")]);
+                keys.extend([
+                    hint_item("d", "done", Some(Shortcut::Done)),
+                    hint_item("x", "dismiss", Some(Shortcut::Dismiss)),
+                ]);
             }
             if let Some(message) = selected {
                 if app.shows_payload(&message.id) {
-                    keys.push(("p", "body"));
+                    keys.push(hint_item("p", "body", Some(Shortcut::TogglePayload)));
                 } else if message.payload.is_some() {
-                    keys.push(("p", "payload"));
+                    keys.push(hint_item("p", "payload", Some(Shortcut::TogglePayload)));
                 }
             }
-            keys.push(("a", if app.show_all { "pending" } else { "all" }));
-            keys.push(("q", "quit"));
-            frame.render_widget(shortcuts(&keys, area.width), area);
+            keys.push(hint_item(
+                "a",
+                if app.show_all { "pending" } else { "all" },
+                Some(Shortcut::ToggleAll),
+            ));
+            keys.push(hint_item("q", "quit", Some(Shortcut::Quit)));
+            let hit_origin = hits.map(|h| (area.x, area.y, h));
+            frame.render_widget(shortcuts(&keys, area.width, hit_origin), area);
             return;
         }
     };
@@ -630,7 +791,7 @@ fn popup(area: Rect, height: u16) -> Rect {
     }
 }
 
-fn render_confirmation(frame: &mut Frame, app: &App, pending: &Confirmation) {
+fn render_confirmation(frame: &mut Frame, app: &App, pending: &Confirmation, hits: &mut HitMap) {
     let screen = frame.area();
     let width = popup(screen, 1).width.saturating_sub(2);
     let Some(message) = app
@@ -638,6 +799,7 @@ fn render_confirmation(frame: &mut Frame, app: &App, pending: &Confirmation) {
         .filter(|m| m.version == pending.version)
     else {
         let area = popup(screen, 3);
+        hits.click(screen, Target::CloseConfirmation);
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new("Message changed. Esc to go back.").block(panel(" Cancelled ")),
@@ -701,20 +863,28 @@ fn render_confirmation(frame: &mut Frame, app: &App, pending: &Confirmation) {
     }
     lines.push(Line::raw(warning));
     lines.push(Line::raw("You can't answer after the message is done.").bold());
+    let inset = u16::from(width >= 40);
+    let body = Paragraph::new(lines).wrap(Wrap { trim: true });
+    let rows = body.line_count(width - 2 * inset);
+    let area = popup(screen, (rows + 2).min(usize::from(screen.height)) as u16);
+    hits.modal = Some((area, ModalKind::Confirmation));
     let block = panel(" \u{f071} Confirm ")
         .border_style(Style::new().yellow())
-        .title_bottom(border_keys(&[("y", "confirm"), ("n/esc", "cancel")], width))
-        .padding(ratatui::widgets::Padding::horizontal(u16::from(
-            width >= 40,
-        )));
-    let body = Paragraph::new(lines).wrap(Wrap { trim: true });
-    let rows = body.line_count(block.inner(popup(screen, 1)).width);
-    let area = popup(screen, (rows + 2).min(usize::from(screen.height)) as u16);
+        .title_bottom(border_keys(
+            &[
+                hint_item("y", "confirm", Some(Shortcut::ConfirmYes)),
+                hint_item("n/esc", "cancel", Some(Shortcut::ConfirmCancel)),
+            ],
+            area,
+            hits,
+        ))
+        .padding(ratatui::widgets::Padding::horizontal(inset));
     frame.render_widget(Clear, area);
     frame.render_widget(body.block(block), area);
 }
 
-fn render_help(frame: &mut Frame) {
+fn render_help(frame: &mut Frame, hits: &mut HitMap) {
+    hits.click(frame.area(), Target::CloseHelp);
     let lines: Vec<Line> = HELP
         .iter()
         .map(|(key, what)| {
@@ -783,7 +953,26 @@ pub fn window(len: usize, cursor: usize, rows: usize) -> std::ops::Range<usize> 
     start..start + rows
 }
 
-fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
+const FORWARD_HINTS: &[Hint] = &[
+    hint_item("enter", "forward", Some(Shortcut::Submit)),
+    hint_item("esc", "cancel", Some(Shortcut::Escape)),
+    hint_item("ctrl-j/k", "move", None),
+];
+
+const CHAT_PICK_HINTS: &[Hint] = &[
+    hint_item("enter/tab", "add", Some(Shortcut::ChatPick)),
+    hint_item("esc", "close", Some(Shortcut::Escape)),
+    hint_item("ctrl-j/k", "move", None),
+    hint_item("@", "bot:name or hc:t12", None),
+];
+
+const CHAT_SEND_HINTS: &[Hint] = &[
+    hint_item("enter", "send", Some(Shortcut::Submit)),
+    hint_item("esc", "close", Some(Shortcut::Escape)),
+    hint_item("backspace", "on empty text drops a recipient", None),
+];
+
+fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut HitMap) {
     let dim = Style::new().fg(Color::DarkGray);
     let mut head: Vec<Line> = Vec::new();
     let mut items: Vec<&Agent> = Vec::new();
@@ -793,9 +982,9 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
     let columns = popup(screen, 1).width.saturating_sub(2);
     let inset = u16::from(columns >= 40);
     let width = usize::from(columns - 2 * inset);
-    let hint = |keys: &[(&'static str, &'static str)]| border_keys(keys, columns);
-    let (title, hint) = match mode {
-        Mode::Answer(form) => return answer::render(frame, form),
+    let mut picking_candidates = false;
+    let (title, hint_items): (&str, &'static [Hint]) = match mode {
+        Mode::Answer(form) => return answer::render(frame, form, hits),
         Mode::Forward(forward) => {
             let mut query = Line::from(vec![
                 Span::raw("to: ").cyan(),
@@ -828,14 +1017,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
                     }
                 }
             }
-            (
-                "\u{f064} Forward",
-                hint(&[
-                    ("enter", "forward"),
-                    ("esc", "cancel"),
-                    ("ctrl-j/k", "move"),
-                ]),
-            )
+            ("\u{f064} Forward", FORWARD_HINTS)
         }
         Mode::Chat(chat) => {
             let to = if chat.recipients.is_empty() {
@@ -860,6 +1042,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
             };
             let mut below = Vec::new();
             let picking = chat.mention().is_some();
+            picking_candidates = picking;
             if picking {
                 match &chat.agents {
                     None => below.push(Line::styled("listing hc terminals…", dim)),
@@ -899,36 +1082,24 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
                     .cloned(),
             );
             head.extend(below);
-            let hint = if picking {
-                hint(&[
-                    ("enter/tab", "add"),
-                    ("esc", "close"),
-                    ("ctrl-j/k", "move"),
-                    ("@", "bot:name or hc:t12"),
-                ])
+            let hints = if picking {
+                CHAT_PICK_HINTS
             } else {
-                hint(&[
-                    ("enter", "send"),
-                    ("esc", "close"),
-                    ("backspace", "on empty text drops a recipient"),
-                ])
+                CHAT_SEND_HINTS
             };
-            ("\u{f086} Chat", hint)
+            ("\u{f086} Chat", hints)
         }
         Mode::Normal | Mode::Help => return,
     };
     let rows = usize::from(max_height)
         .saturating_sub(head.len() + 2)
         .max(1);
-    let mut block = panel(format!(" {title} "))
-        .padding(ratatui::widgets::Padding::horizontal(inset))
-        .border_style(Style::new().cyan())
-        .title_bottom(hint);
+    let mut item_rows = Vec::new();
+    let mut top_count = None;
     if let Some(cursor) = cursor {
         let shown = window(items.len(), cursor, rows);
         if shown.len() < items.len() {
-            block = block
-                .title_top(Line::raw(format!(" {}/{} ", cursor + 1, items.len())).right_aligned());
+            top_count = Some((cursor + 1, items.len()));
         }
         for (index, agent) in items
             .into_iter()
@@ -936,15 +1107,48 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing]) {
             .skip(shown.start)
             .take(shown.len())
         {
+            let row = head.len();
             let line = agent_line(agent);
             head.push(if index == cursor {
                 line.style(selection())
             } else {
                 line
             });
+            item_rows.push((row, index));
         }
     }
     let area = popup(screen, (head.len() as u16 + 2).min(max_height));
+    hits.modal = Some((area, ModalKind::Popup));
+    match mode {
+        Mode::Forward(_) => hits.scroll(area, ScrollTarget::ForwardList),
+        Mode::Chat(_) if picking_candidates => hits.scroll(area, ScrollTarget::ChatList),
+        _ => {}
+    }
+    let inner_height = usize::from(area.height.saturating_sub(2));
+    for (row, index) in item_rows {
+        if row < inner_height {
+            let target = match mode {
+                Mode::Forward(_) => Target::ForwardItem(index),
+                _ => Target::ChatCandidate(index),
+            };
+            hits.click(
+                Rect::new(
+                    area.x + 1,
+                    area.y + 1 + row as u16,
+                    area.width.saturating_sub(2),
+                    1,
+                ),
+                target,
+            );
+        }
+    }
+    let mut block = panel(format!(" {title} "))
+        .padding(ratatui::widgets::Padding::horizontal(inset))
+        .border_style(Style::new().cyan())
+        .title_bottom(border_keys(hint_items, area, hits));
+    if let Some((pos, len)) = top_count {
+        block = block.title_top(Line::raw(format!(" {pos}/{len} ")).right_aligned());
+    }
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(head).block(block), area);
 }

@@ -1,7 +1,7 @@
 //! The inbox's state and what each key does to it. Nothing here does I/O: keys and updates
 //! return an [`Effect`] for the loop to carry out.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,7 @@ use hc_inbox_proto::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::mouse::HitMap;
 use crate::review::{self, Outcome, ReviewEvent};
 use crate::worker::{Agent, Job, LOCAL, Request, SendFailed, Update};
 
@@ -135,7 +136,7 @@ impl Answering {
         self.question().choices.len()
     }
 
-    fn go_to(&mut self, index: usize) {
+    pub(crate) fn go_to(&mut self, index: usize) {
         self.current = index.min(self.questions.len() - 1);
         self.focus = if self.question().choices.is_empty() {
             Focus::Other
@@ -381,7 +382,7 @@ impl Chat {
     }
 
     /// Takes the `@` word out of the text and adds what it names to the recipients.
-    fn pick(&mut self) -> bool {
+    pub(crate) fn pick(&mut self) -> bool {
         let Some(address) = self.picked() else {
             return false;
         };
@@ -516,10 +517,12 @@ pub struct App {
     next_token: u64,
     pub detail_scroll: Cell<u16>,
     pub detail_page: Cell<u16>,
+    pub(crate) detail_max: Cell<u16>,
+    pub(crate) mouse: RefCell<HitMap>,
     /// The selected message, when it shows its raw payload in place of its body.
     payload_shown: Option<String>,
     /// The recipients of the chat box when it was last closed, for when it opens again.
-    chat_recipients: Vec<Address>,
+    pub(crate) chat_recipients: Vec<Address>,
     /// Chat messages the server hasn't confirmed yet, by token.
     sending: HashMap<u64, Outgoing>,
     /// A chat message to an hc terminal that may be an agent's under another address, such as a
@@ -553,6 +556,8 @@ impl App {
             next_token: 0,
             detail_scroll: Cell::new(0),
             detail_page: Cell::new(1),
+            detail_max: Cell::new(0),
+            mouse: RefCell::new(HitMap::default()),
             payload_shown: None,
             chat_recipients: Vec::new(),
             sending: HashMap::new(),
@@ -646,7 +651,7 @@ impl App {
     }
 
     /// The payload view lasts while its message stays selected, however the selection moves.
-    fn drop_payload_view_unless_selected(&mut self) {
+    pub(crate) fn drop_payload_view_unless_selected(&mut self) {
         if self.payload_shown.is_some()
             && self.selected().map(|message| &message.id) != self.payload_shown.as_ref()
         {
@@ -662,7 +667,7 @@ impl App {
         self.reviews.contains_key(id)
     }
 
-    fn select(&mut self, position: usize) {
+    pub(crate) fn select(&mut self, position: usize) {
         let visible = self.visible();
         if visible.is_empty() {
             return;
@@ -676,13 +681,13 @@ impl App {
         self.selected_index = position;
     }
 
-    fn pin_selection(&mut self) {
+    pub(crate) fn pin_selection(&mut self) {
         if let Some(position) = self.selected_position() {
             self.select(position);
         }
     }
 
-    fn move_by(&mut self, delta: isize) {
+    pub(crate) fn move_by(&mut self, delta: isize) {
         let current = self.selected_position().unwrap_or(0);
         self.select(current.saturating_add_signed(delta));
     }
@@ -968,7 +973,7 @@ impl App {
         self.drop_payload_view_unless_selected();
     }
 
-    fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
+    pub(crate) fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Effect::Quit);
         }
@@ -1027,61 +1032,76 @@ impl App {
                     .get()
                     .saturating_sub(self.detail_page.get()),
             ),
-            KeyCode::Char('p') => {
-                let id = self.selected()?.id.clone();
-                self.payload_shown = (self.payload_shown.as_ref() != Some(&id)).then_some(id);
-                self.detail_scroll.set(0);
-            }
+            KeyCode::Char('p') => return self.toggle_payload(),
             KeyCode::Esc => self.notice = None,
             KeyCode::Enter => return self.start_answer(),
             KeyCode::Char('r') => return self.review(),
-            KeyCode::Char('f') => {
-                let message = self.selected()?;
-                self.mode = Mode::Forward(Forward {
-                    id: message.id.clone(),
-                    version: message.version,
-                    query: String::new(),
-                    agents: None,
-                    cursor: 0,
-                });
-                return Some(Effect::LoadAgents);
-            }
-            KeyCode::Char('c') => {
-                self.mode = Mode::Chat(Chat {
-                    recipients: self.chat_recipients.clone(),
-                    text: String::new(),
-                    agents: None,
-                    cursor: 0,
-                });
-                return Some(Effect::LoadAgents);
-            }
+            KeyCode::Char('f') => return self.open_forward(),
+            KeyCode::Char('c') => return self.open_chat(),
             KeyCode::Char(c @ ('d' | 'x')) => {
-                let message = self.selected()?;
-                if message.status == Status::Done {
-                    let action = if c == 'd' { "mark done" } else { "dismiss" };
-                    self.warn(format!("Cannot {action}: the message is already done"));
-                    return None;
-                }
                 let action = if c == 'd' {
                     Closing::Done
                 } else {
                     Closing::Dismiss
                 };
-                return self.close_message(
-                    Confirmation {
-                        id: message.id.clone(),
-                        version: message.version,
-                        action,
-                    },
-                    false,
-                );
+                return self.request_close(action);
             }
             _ => {}
         }
         None
     }
 
-    fn copy_prompt(&mut self) -> Option<Effect> {
+    pub(crate) fn toggle_payload(&mut self) -> Option<Effect> {
+        let id = self.selected()?.id.clone();
+        self.payload_shown = (self.payload_shown.as_ref() != Some(&id)).then_some(id);
+        self.detail_scroll.set(0);
+        None
+    }
+
+    pub(crate) fn open_forward(&mut self) -> Option<Effect> {
+        let message = self.selected()?;
+        self.mode = Mode::Forward(Forward {
+            id: message.id.clone(),
+            version: message.version,
+            query: String::new(),
+            agents: None,
+            cursor: 0,
+        });
+        Some(Effect::LoadAgents)
+    }
+
+    pub(crate) fn open_chat(&mut self) -> Option<Effect> {
+        self.mode = Mode::Chat(Chat {
+            recipients: self.chat_recipients.clone(),
+            text: String::new(),
+            agents: None,
+            cursor: 0,
+        });
+        Some(Effect::LoadAgents)
+    }
+
+    pub(crate) fn request_close(&mut self, action: Closing) -> Option<Effect> {
+        let message = self.selected()?;
+        if message.status == Status::Done {
+            let verb = if matches!(action, Closing::Done) {
+                "mark done"
+            } else {
+                "dismiss"
+            };
+            self.warn(format!("Cannot {verb}: the message is already done"));
+            return None;
+        }
+        self.close_message(
+            Confirmation {
+                id: message.id.clone(),
+                version: message.version,
+                action,
+            },
+            false,
+        )
+    }
+
+    pub(crate) fn copy_prompt(&mut self) -> Option<Effect> {
         let Some(message) = self.selected() else {
             self.warn("Select a message to copy an agent prompt");
             return None;
@@ -1106,7 +1126,11 @@ impl App {
 
     /// Freeze the action (including a picked terminal) before asking. A background
     /// update must never transfer consent to another version or message.
-    fn close_message(&mut self, pending: Confirmation, confirmed: bool) -> Option<Effect> {
+    pub(crate) fn close_message(
+        &mut self,
+        pending: Confirmation,
+        confirmed: bool,
+    ) -> Option<Effect> {
         let Some(message) = self
             .message(&pending.id)
             .filter(|m| m.version == pending.version)
@@ -1165,7 +1189,7 @@ impl App {
         }))
     }
 
-    fn start_answer(&mut self) -> Option<Effect> {
+    pub(crate) fn start_answer(&mut self) -> Option<Effect> {
         let message = self.selected()?.clone();
         if message.questions.is_empty() {
             self.warn("No question to answer: d marks it done, r reviews it");
@@ -1176,6 +1200,21 @@ impl App {
             return None;
         }
         self.mode = Mode::Answer(Answering::open(&message));
+        None
+    }
+
+    pub(crate) fn open_question(&mut self, index: usize) -> Option<Effect> {
+        let message = self.selected()?.clone();
+        if message.questions.is_empty() {
+            return None;
+        }
+        if message.status == Status::Done {
+            self.warn("Cannot answer: the message is already done");
+            return None;
+        }
+        let mut answering = Answering::open(&message);
+        answering.go_to(index);
+        self.mode = Mode::Answer(answering);
         None
     }
 
@@ -1550,7 +1589,7 @@ impl App {
         }
     }
 
-    fn review(&mut self) -> Option<Effect> {
+    pub(crate) fn review(&mut self) -> Option<Effect> {
         let message = self.selected()?;
         let id = message.id.clone();
         let version = message.version;

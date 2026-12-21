@@ -1,6 +1,7 @@
 //! hc-inbox-tui: works through pending messages, following the server's event stream.
 
 pub mod app;
+pub(crate) mod mouse;
 pub mod pretty;
 pub mod review;
 pub mod ui;
@@ -14,8 +15,9 @@ use anyhow::{Context as _, Result};
 use hc_inbox_proto::Endpoint;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 
@@ -31,6 +33,7 @@ pub struct Options {
     pub hc: PathBuf,
     pub hc_bot: PathBuf,
     pub show_all: bool,
+    pub mouse: bool,
 }
 
 pub fn run(options: Options) -> Result<()> {
@@ -53,10 +56,31 @@ pub fn run(options: Options) -> Result<()> {
     }
     let mut terminal = ratatui::init();
     let paste = BracketedPaste::enable();
+    let mouse = MouseCapture::new(options.mouse);
     let result = event_loop(&mut terminal, &options, &received, &updates, &jobs);
+    drop(mouse);
     drop(paste);
     ratatui::restore();
     result
+}
+
+struct MouseCapture(bool);
+
+impl MouseCapture {
+    fn new(enabled: bool) -> Self {
+        if enabled {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        }
+        Self(enabled)
+    }
+}
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        }
+    }
 }
 
 /// Keeps the terminal reporting a paste as one event rather than as the keys it contains, so its
@@ -156,6 +180,21 @@ fn event_loop(
             Event::Paste(text) => {
                 redraw = true;
                 app.handle_paste(&text);
+            }
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                ) =>
+            {
+                redraw = true;
+                if let Some(effect) = app.handle_mouse(mouse)
+                    && !carry_out(effect, &mut app, options, updates, jobs)
+                {
+                    return Ok(());
+                }
             }
             Event::Resize(..) => redraw = true,
             _ => {}

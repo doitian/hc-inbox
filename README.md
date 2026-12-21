@@ -375,7 +375,7 @@ agent, model and effort with you, then writes its `SOUL.md` and a `bot.toml` tha
 ## Terminal inbox
 
 ```sh
-hc-inbox-tui [--all]
+hc-inbox-tui [--all] [--no-mouse]
 ```
 
 The list on the left shows the pending messages (`a` adds triage and done); the right shows the selected one. It
@@ -400,6 +400,7 @@ pane, the top border shows the visible rows and the total. If your terminal send
 | `Shift+Space`, `Ctrl+B`, `PageUp`, `b` | Scroll the message up                                        |
 | `PageUp` / `PageDown`      | Scroll a long answer prompt, note or free text in the answer form        |
 | `ctrl-PageUp` / `PageDown` | Scroll a long answer prompt while typing in the note or free text        |
+| Mouse                      | Click messages, questions, tabs, choices and shortcuts; wheel moves/scrolls (`--no-mouse` disables) |
 | `?` / `q`                  | Keys / quit                                                              |
 
 Paste the `Ctrl+Y` prompt into an agent with access to `hc-inbox-cli`. It asks the agent to read the message and
