@@ -624,7 +624,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hc-inbox-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "hc-inbox-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "hc-inbox-webhook"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "futures-util",

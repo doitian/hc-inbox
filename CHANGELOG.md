@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.0](https://github.com/doitian/hc-inbox/releases/tag/v0.5.0) - 2026-12-21
+
+### Added
+
+- Add mouse support to hc-inbox-tui ([34b627e](https://github.com/doitian/hc-inbox/commit/34b627e1e91ebc1abbe241ef6c2b3d7810daa0f8))
+
 ## [0.4.0](https://github.com/doitian/hc-inbox/releases/tag/v0.4.0) - 2026-12-20
 
 ### Added
