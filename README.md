@@ -195,7 +195,7 @@ minimal, and use the `*_file` keys, since it doesn't copy secrets from the envir
 
 ### Retention
 
-Done messages, whether answered, dismissed, forwarded or marked done, are deleted once they haven't changed for
+Done messages are deleted once they haven't changed for
 `purge_after` (30 days by default). The server purges them every `purge_interval` (7 days by default, at most once
 a minute), counted from the last purge, which the database keeps across restarts. Messages in any other status are
 kept. A publish retried with the idempotency key of a purged message answers 410 instead of publishing it again.
@@ -281,6 +281,7 @@ hc-inbox-cli list --status pending
 hc-inbox-cli count --status pending        # exact total on this machine, as one integer
 hc-inbox-cli show $id
 hc-inbox-cli update $id --add-label ci --status triage
+hc-inbox-cli forward $id --to hc:t7 --note "Check the last deploy."
 hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done   # or: answer $id --dismiss
 hc-inbox-cli reply $id --text "Rolling back at 5pm."
 hc-inbox-cli watch --status pending        # one JSON event per line
@@ -292,7 +293,8 @@ Every command takes `--json`, and `hc-inbox-cli <command> --help` lists its flag
 `--question` before them. `update` turns each flag into one `PATCH` operation, in the order given, and sends the
 message's current version; if the message changes in between, it says what changed and retries once. `publish --to`
 skips the forward rules unless `--rules` is given. `triage` shows the oldest message in triage and reads one action per
-line: `d` dismiss, `p` pending, `q` a question for the user, `f ADDRESS` forward, `s` skip, `x` quit.
+line: `d` dismiss, `p` pending, `q` a question for the user, `f ADDRESS [NOTE]` forward, `s` skip, `x` quit.
+Forwarding leaves the status unchanged and appends the note only to the delivered copy.
 
 Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from` overrides it. `--review-file`,
 `--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
@@ -414,7 +416,9 @@ Choices are numbered in the inbox and `hc-inbox-cli show`. Refer to them by numb
 Use `j`/`k` or the arrow keys for choices past `9`; `Enter` sends the answer.
 
 **Once a message is done, you can't answer its questions.** For messages with questions, confirm with `y` before
-marking done, dismissing, forwarding, starting a review or finishing with skipped questions. `n` or `Esc` goes back.
+marking done, dismissing, starting a review or finishing with skipped questions. `n` or `Esc` goes back.
+To forward any message without closing it, press `f`, choose the recipient with `Enter`, type an optional note,
+then press `Enter` again to send.
 Answering the last open question without skips finishes immediately. Reviews run `plannotator-tui hc open|review|last`; see
 [Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for what happens to the message after
 each kind. A review of a message body, or of a file request without a `terminal`, opens on the inbox's own hc

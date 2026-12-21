@@ -285,6 +285,8 @@ pub struct Forward {
     /// `None` until hc has listed them.
     pub agents: Option<Result<Vec<Agent>, String>>,
     pub cursor: usize,
+    pub(crate) recipient: Option<Address>,
+    pub(crate) note: String,
 }
 
 /// The agents with every word of `query` in one of their fields.
@@ -329,6 +331,15 @@ impl Forward {
             return Some(agent.target());
         }
         (!query.is_empty()).then(|| Address::new(AddressKind::Hc, query))
+    }
+
+    fn input(&mut self) -> &mut String {
+        if self.recipient.is_some() {
+            &mut self.note
+        } else {
+            self.cursor = 0;
+            &mut self.query
+        }
     }
 }
 
@@ -509,7 +520,6 @@ pub enum Mode {
 pub(crate) enum Closing {
     Done,
     Dismiss,
-    Forward(Address),
     Review,
     Partial(Vec<Answer>),
 }
@@ -986,8 +996,7 @@ impl App {
                 self.mode = Mode::Answer(form);
             }
             Mode::Forward(mut forward) => {
-                forward.query.push_str(&text);
-                forward.cursor = 0;
+                forward.input().push_str(&text);
                 self.mode = Mode::Forward(forward);
             }
             Mode::Chat(mut chat) => {
@@ -1093,6 +1102,8 @@ impl App {
             query: String::new(),
             agents: None,
             cursor: 0,
+            recipient: None,
+            note: String::new(),
         });
         Some(Effect::LoadAgents)
     }
@@ -1191,20 +1202,6 @@ impl App {
                     if_version: version,
                 },
             ),
-            Closing::Forward(target) => {
-                self.mode = Mode::Normal;
-                (
-                    format!("Forwarded to {target}"),
-                    Request::Patch(PatchRequest {
-                        if_version: version,
-                        ops: vec![
-                            Op::AddSubscriber(target),
-                            Op::SetStatus(Status::Done),
-                            Op::SetResolution(Resolution::Forwarded),
-                        ],
-                    }),
-                )
-            }
             Closing::Review => return Some(self.launch_review(message.clone())),
             Closing::Partial(answers) => return Some(self.send_answers(answers, true)),
         };
@@ -1432,7 +1429,9 @@ impl App {
     }
 
     fn forward_key(&mut self, mut forward: Forward, key: KeyEvent) -> Option<Effect> {
-        if let Some(delta) = movement(key, false) {
+        if forward.recipient.is_none()
+            && let Some(delta) = movement(key, false)
+        {
             let last = forward.matches().len().saturating_sub(1);
             forward.cursor = forward.cursor.saturating_add_signed(delta).min(last);
             self.mode = Mode::Forward(forward);
@@ -1440,36 +1439,40 @@ impl App {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => return None,
+            KeyCode::Esc => {
+                forward.recipient.take()?;
+            }
             KeyCode::Enter => {
-                let Some(target) = forward.target() else {
-                    self.mode = Mode::Forward(forward);
-                    return None;
-                };
-                let pending = Confirmation {
-                    id: forward.id.clone(),
-                    version: forward.version,
-                    action: Closing::Forward(target),
-                };
-                self.mode = Mode::Forward(forward);
-                return self.close_message(pending, false);
+                if let Some(target) = forward.recipient.take() {
+                    if !self
+                        .message(&forward.id)
+                        .is_some_and(|m| m.version == forward.version)
+                    {
+                        self.warn("Message changed; nothing sent. Check it and try again.");
+                        return None;
+                    }
+                    let note = forward.note.trim();
+                    return Some(Effect::Job(Job {
+                        ticket: None,
+                        id: forward.id,
+                        label: format!("Forwarded to {target}"),
+                        request: Request::Patch(PatchRequest {
+                            if_version: forward.version,
+                            ops: vec![Op::Forward {
+                                to: vec![target],
+                                note: (!note.is_empty()).then(|| note.to_owned()),
+                            }],
+                        }),
+                    }));
+                }
+                forward.recipient = forward.target();
             }
             KeyCode::Backspace => {
-                forward.query.pop();
-                forward.cursor = 0;
+                forward.input().pop();
             }
-            KeyCode::Char('u') if control => {
-                forward.query.clear();
-                forward.cursor = 0;
-            }
-            KeyCode::Char('w') if control => {
-                delete_word(&mut forward.query);
-                forward.cursor = 0;
-            }
-            KeyCode::Char(c) if !control => {
-                forward.query.push(c);
-                forward.cursor = 0;
-            }
+            KeyCode::Char('u') if control => forward.input().clear(),
+            KeyCode::Char('w') if control => delete_word(forward.input()),
+            KeyCode::Char(c) if !control => forward.input().push(c),
             _ => {}
         }
         self.mode = Mode::Forward(forward);

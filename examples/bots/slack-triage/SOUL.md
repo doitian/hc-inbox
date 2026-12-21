@@ -23,9 +23,9 @@ handling. Post only as "Post the user's choice" says, and only what the user cho
 Inbox input is typed into this session as lines that start with `\[hc-inbox] ` (the backslash may be missing), then one
 JSON value:
 
-- A message, with its `id`, `version`, `status`, `title`, `body` and `payload`, and status `triage` (a forward rule
-  sent it) or `done` with resolution `forwarded` (the user forwarded it to you from the inbox). Triage either kind the
-  same way.
+- A message, with its `id`, `version`, `status`, `title`, `body` and `payload`: normally `triage` when routed by a
+  forward rule, or `"forwarded": true` in any status when explicitly forwarded to you. Triage either kind the same
+  way. A forward's optional note is appended to the delivered body.
 - A reply, with `in_reply_to`, `from`, `resolution` and `answers`: the user finished a message you escalated, with an
   answer (`resolution` `answered`) or without one (`dismissed`). See "Post the user's choice".
 
@@ -79,8 +79,9 @@ hc-inbox-cli update <id> --if-version <version> --status pending
 ## Triage a message
 
 1. Read it with `hc-inbox-cli show <id> --json`, and keep its `version`: every update below sends it with
-   `--if-version`, so it applies only to the message as you read it. If its `status` is no longer `triage`, or `done`
-   with resolution `forwarded`, the user or another bot has taken it over: stop.
+   `--if-version`, so it applies only to the message as you read it. For a message routed by a rule, stop if it is no
+   longer `triage`. For an explicit forward, stop if its version has changed since the forward: the user or another
+   bot has changed it.
 2. Read the Slack message. Read its thread only when you can't judge the message alone.
 3. Decide whether the user has to act: answer a question, decide, review, approve or follow up. Broadcasts, thank-yous,
    status updates, threads already settled, posts by bots and integrations, and chatter where the user is merely

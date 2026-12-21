@@ -44,6 +44,7 @@ const ENVELOPE_KEYS: &[&str] = &[
     "version",
     "status",
     "resolution",
+    "forwarded",
     "in_reply_to",
     "reply_to",
 ];
@@ -610,6 +611,7 @@ mod tests {
             "id": "msg_1",
             "version": 3,
             "status": "triage",
+            "forwarded": true,
             "title": "t".repeat(140 * 1024),
             "questions": [{ "id": "q1", "prompt": "p".repeat(10) }],
         })
@@ -620,7 +622,9 @@ mod tests {
             serde_json::from_str(line.strip_prefix(terminal::INBOX_PREFIX).unwrap()).unwrap();
         assert_eq!(
             shown,
-            serde_json::json!({ "id": "msg_1", "version": 3, "status": "triage", "truncated": true })
+            serde_json::json!({
+                "id": "msg_1", "version": 3, "status": "triage", "forwarded": true, "truncated": true
+            })
         );
 
         let reply = serde_json::json!({

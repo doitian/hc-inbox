@@ -115,7 +115,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
   }],
   "answers": [{ "question": "q1", "selected": ["Roll back"], "other": null, "note": "after 5pm" }],
   "review": { "kind": "diff", "repo": "/path/to/repo", "base": "main", "terminal": "t12" },  // optional, see below
-  "resolution": null,             // done: answered | dismissed | forwarded
+  "resolution": null,             // done: answered | dismissed (older messages may have forwarded)
   "history": [ /* events: created, updated, forwarded, answered, replied, delivered */ ],
   "created": "…", "updated": "…"
 }
@@ -149,13 +149,17 @@ one call:
 ```
 
 The operations: `add_subscriber`, `remove_subscriber`, `add_question` (its `id` defaults to the next free `qN`),
-`remove_question`, `set_status`, `set_resolution` (needs status `done`; any other status clears it), `set_title`,
-`set_body`, `add_label`, `remove_label` and `set_review` (`null` removes it). Operations that change nothing record
-nothing. A reply (`POST /replies`) is kept in the history as a `replied` entry.
+`remove_question`, `set_status`, `set_resolution` (`answered` or `dismissed`; needs status `done`), `set_title`,
+`set_body`, `add_label`, `remove_label`, `set_review` (`null` removes it) and `forward`. Setting any status other than
+`done` clears the resolution. Operations that change nothing record nothing unless they send a forward. A reply
+(`POST /replies`) is kept in the history as a `replied` entry.
 
-Adding a subscriber doesn't deliver to it, so a bot can add itself to hear the answer. A `PATCH` that also sets the
-resolution `forwarded` is a forward, such as the TUI's `f`: the message, as that `PATCH` leaves it, is delivered to
-each subscriber it adds.
+Adding a subscriber doesn't deliver to it, so a bot can add itself to hear the answer. A `PATCH` can include one
+`{"forward":{"to":[{"kind":"hc","address":"t7"}],"note":"Take a look at CI."}}` operation. It adds its recipients as
+subscribers and sends the message as the patch leaves it to every listed recipient still subscribed, even one that
+already was. Forwarding works in any status and changes neither status nor resolution. A nonblank `note` is appended
+to the delivered copy's body, not the original body, and is recorded with the operation in history. The old patch that
+sets resolution `forwarded` is rejected; use `forward` instead.
 
 **Answers.** `POST /answers` is what the user decides about a message: `{"if_version": 3, "answers": [ … ], "done":
 true}`. Answers replace earlier answers to the same questions. `done` finishes the message as `done`, resolution
@@ -468,6 +472,7 @@ hc-inbox-cli publish --title T [--body - | --file F] [--url U] [--to bot:triage 
 hc-inbox-cli list [--status pending] [--json | --markdown]   hc-inbox-cli show <id> [--json | --markdown]
 hc-inbox-cli count --status pending
 hc-inbox-cli update <id> --status pending --add-subscriber bot:me --add-question …
+hc-inbox-cli forward <id> --to hc:t7 [--note …]
 hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done | --dismiss]
 hc-inbox-cli reply <id> --text …                    hc-inbox-cli watch [--status triage]  (NDJSON event stream)
 hc-inbox-cli triage [--subscriber bot:triage]        (interactive: next triage message, act on it)
@@ -486,9 +491,10 @@ health counts, so list limits don't apply. To count pending messages on another 
 
 `triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
 action per line: `d` dismiss (done, `dismissed`), `p` pending, `q` a question for the user (a prompt, then choices
-separated by commas) and pending, `f ADDRESS` forward (done, `forwarded`), `s` skip, `x` quit. Each action is one
-`PATCH` pinned to the version shown; on a conflict it says what changed and shows the message again. A message a bot
-took between the list and the read (no longer in `triage`, or no longer for `--subscriber`) is passed over. It looks at
+separated by commas) and pending, `f ADDRESS [NOTE]` forward without closing, `s` skip, `x` quit. A successful
+forward skips that message for the rest of the session; it still waits in triage. Each action is one `PATCH` pinned
+to the version shown; on a conflict it says what changed and shows the message again. A message a bot took between
+the list and the read (no longer in `triage`, or no longer for `--subscriber`) is passed over. It looks at
 the 1000 most recently updated messages in `triage` (the API's largest list), and says so when there are more.
 
 ## hc-inbox-tui
@@ -536,10 +542,10 @@ with `hc-inbox-cli show <id> --json` and report back without
 replying or changing the message. It includes no message contents and sends nothing to the inbox. Copy uses
 `pbcopy`, `clip.exe`, `wl-copy` or `xclip` locally, or terminal clipboard writes (OSC 52) over SSH or without a helper.
 
-An open message with questions asks for confirmation before `d`, `x`, submitting a forward, or starting a review
-that could close it. The answer form asks before finishing with any questions left unanswered, not when sending
-the last complete answer. `y` confirms the displayed action on that version of the message; `n` or `Esc` returns
-to the inbox, filter or form without sending. Neither a repeated shortcut nor `Enter` confirms. A changed version
+An open message with questions asks for confirmation before `d`, `x`, or starting a review that could close it.
+The answer form asks before finishing with any questions left unanswered, not when sending the last complete answer.
+`y` confirms the displayed action on that version of the message; `n` or `Esc` returns to the inbox or form
+without sending. Neither a repeated shortcut nor `Enter` confirms. A changed version
 invalidates confirmation. Notices without questions need no confirmation. While more questions remain, the
 status line distinguishes a saved answer from a reply sent to the thread.
 
@@ -555,6 +561,10 @@ This keeps a matching name on another machine from taking a local agent's place.
 type `hc:machine/t3` in the forward list or `@hc:machine/t3` in chat. The message stays in this inbox.
 A terminal that `hc-bot list --json` names as a bot's is shown by its folder's name (`@triage`) and addressed as
 `bot:<name>`, so the server delivers through hc-bot; without a working hc-bot every terminal is a plain `hc` address.
+
+Press `Enter` in the forward list to choose the recipient, then type an optional note and press `Enter` again to
+send. `Esc` goes back to the list. A forward works on any selected message, including a done one, and leaves its
+status and resolution as they were. If the message changes while the forward is open, reopen it before sending.
 
 **Answer form.** It shows one question at a time, with a tab per question marked `✓` once
 answered, and starts each from its answer when it has one. `←`/`→` move between the questions, and do nothing at either end. Choices
@@ -572,7 +582,7 @@ sends the answer, the note included when not blank, against the version the form
 when no other question is left open. On a free-text question left blank, `enter` leaves it unanswered and moves to
 the next open question, or finishes the message with the answers given so far when none is left; a skipped question
 is not offered again by the form. While the TUI runs it asks for the terminal's bracketed paste mode. Where the terminal or
-input backend delivers a paste as one event, a paste into a text box (the note, "Other…", the forward filter or the
+input backend delivers a paste as one event, a paste into a text box (a note, "Other…", the forward filter or the
 chat box) inserts the pasted text there, line breaks and tabs becoming spaces, rather than acting as its keys and
 sending it; pasting while choosing ignores the text. Without bracketed paste, a pasted newline still arrives as enter. The form waits for the server to save it, then moves to the next question
 without an answer, after the current one and wrapping around, and closes once none is left; a refused answer, or one
@@ -592,11 +602,11 @@ to the recipients as it names them (as typed if hc fails); one is held at a time
 `enter` otherwise sends the text to every recipient as one message, the text as its body and its first line, cut to 72
 characters, as its title. The TUI publishes it from `user`, source `tui`, status `done` and the user as its only
 subscriber, so it waits on nobody in the inbox and no forward rule takes it, then forwards it to the recipients with one
-`PATCH` (`add_subscriber` each, `set_resolution` `forwarded`), which delivers it to each. A bot acts on a message the
+`PATCH` with a `forward` operation, which delivers it to each. A bot acts on a message the
 user forwarded to it, so it takes a chat message as its own. The text clears and the recipients stay for the next
 message. A send that fails is kept, with the id of the message when the publish went through, and the box shows it as
 unsent: `ctrl-r` sends the oldest again, leaving the draft alone, and `ctrl-x` drops it. Once published, a try reads the
-message back and looks in its history for a forward (an update that set `forwarded`). With none, it forwards it at the
+message back and looks in its history for a forward. With none, it forwards it at the
 version it read. One that reached every recipient, from a try whose answer was lost, counts as sent, whatever happened
 to the message since (a recipient may have closed it), so nothing is delivered twice or undone. One that reached others
 only, such as a forward from the list, is refused, and the message stays unsent for `ctrl-x`. `backspace` in an empty box drops the last recipient. `esc` closes the box; it opens again with the same recipients.
@@ -647,7 +657,8 @@ kept.
 
 The server delivers a message to every subscriber except the user, and a reply to the message's sender and those
 subscribers (see [Message model](#message-model)). What is delivered is JSON: the message (without its
-history) when it is published to the subscriber or forwarded to it, or a reply.
+history) when it is published to the subscriber or forwarded to it, or a reply. An explicit forward includes
+`"forwarded": true`, independent of the message's status and resolution.
 
 | Kind   | How                                                                                                     |
 | ------ | ------------------------------------------------------------------------------------------------------- |
@@ -658,8 +669,10 @@ history) when it is published to the subscriber or forwarded to it, or a reply.
 An inbox line typed into a terminal (`hc` and `bot`) is kept to 16 KiB, measured as typed, since a program argument
 is limited (128 KiB on Linux) and an agent can read the rest with `hc-inbox-cli show`. A longer one is marked
 `"truncated": true`: first it loses its `payload`, and `body` and `text` keep their first 2000 characters; if it is
-still too long (a long title, question or answer), only `id`, `version`, `status`, `resolution`, `in_reply_to` and
-`reply_to` are left. The message's id (`in_reply_to` for a reply) is always kept, even when the payload holds JSON only kept raw. An `http` delivery always carries the whole JSON.
+still too long (a long title, question or answer), only `id`, `version`, `status`, `resolution`, `forwarded`,
+`in_reply_to` and `reply_to` are left. The message's id (`in_reply_to` for a reply) is always kept, even when the
+payload holds JSON only kept raw. A truncated forward's note can be read from the `forward` operation at that
+version in `hc-inbox-cli show <id> --json`. An `http` delivery always carries the whole JSON.
 
 The programs are the config's `hc` (default `$HC_INBOX_HC`, else `hc` on `PATH`) and `hc_bot` (default `hc-bot`
 on `PATH`); a configured `hc` is passed on to hc-bot as `HC_INBOX_HC`. An `http` delivery carries

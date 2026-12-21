@@ -11,19 +11,19 @@ use hc_inbox_proto::{Address, ListQuery, Message, Op, PatchRequest, Question, Re
 use crate::{print_json, render, update};
 
 pub const HELP: &str = "\
-d          dismiss: done, nothing to do
-p          pending: the user decides
-q          ask the user a question, then make it pending
-f ADDRESS  forward to an agent or bot, such as hc:t12 or bot:review
-s          skip it for now
-x          quit";
+d                 dismiss: done, nothing to do
+p                 pending: the user decides
+q                 ask the user a question, then make it pending
+f ADDRESS [NOTE]  forward without closing, such as f hc:t12 Please look at this
+s                 skip it for now
+x                 quit";
 
 #[derive(Debug, PartialEq)]
 enum Action {
     Dismiss,
     Pending,
     Question,
-    Forward(Address),
+    Forward { to: Address, note: Option<String> },
     Skip,
     Quit,
 }
@@ -36,8 +36,17 @@ fn parse(line: &str) -> Result<Action, String> {
         "d" | "dismiss" => Action::Dismiss,
         "p" | "pending" => Action::Pending,
         "q" | "question" => Action::Question,
-        "f" | "forward" if rest.is_empty() => return Err("forward to whom? f ADDRESS".into()),
-        "f" | "forward" => return rest.parse().map(Action::Forward),
+        "f" | "forward" if rest.is_empty() => {
+            return Err("forward to whom? f ADDRESS [NOTE]".into());
+        }
+        "f" | "forward" => {
+            let (address, note) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let note = note.trim();
+            return Ok(Action::Forward {
+                to: address.parse()?,
+                note: (!note.is_empty()).then(|| note.to_owned()),
+            });
+        }
         "s" | "skip" => Action::Skip,
         "x" | "quit" => Action::Quit,
         _ => return Err(format!("unknown action {line:?}")),
@@ -148,12 +157,16 @@ pub fn run(
             skipped.insert(message.id);
             continue;
         };
+        let forwarded = matches!(ops.as_slice(), [Op::Forward { .. }]);
         let request = PatchRequest {
             if_version: message.version,
             ops,
         };
         match client.patch(&message.id, &request) {
             Ok(changed) => {
+                if forwarded {
+                    skipped.insert(message.id);
+                }
                 if json {
                     print_json(out, &changed)?;
                 } else {
@@ -185,11 +198,7 @@ fn ops(action: Action, input: &mut impl BufRead, log: &mut impl Write) -> Result
             Op::SetResolution(Resolution::Dismissed),
         ],
         Action::Pending => vec![Op::SetStatus(Status::Pending)],
-        Action::Forward(to) => vec![
-            Op::AddSubscriber(to),
-            Op::SetStatus(Status::Done),
-            Op::SetResolution(Resolution::Forwarded),
-        ],
+        Action::Forward { to, note } => vec![Op::Forward { to: vec![to], note }],
         Action::Question => {
             let prompt = loop {
                 let Some(prompt) = ask(input, log, "Question: ")? else {
@@ -240,7 +249,10 @@ mod tests {
         assert_eq!(parse(" pending "), Ok(Action::Pending));
         assert_eq!(
             parse("f bot:review"),
-            Ok(Action::Forward(Address::new(AddressKind::Bot, "review")))
+            Ok(Action::Forward {
+                to: Address::new(AddressKind::Bot, "review"),
+                note: None,
+            })
         );
         assert!(parse("f").is_err());
         assert!(parse("f mail:x").is_err());

@@ -123,8 +123,10 @@ struct Change {
 
 enum Send {
     Nothing,
-    /// The message as the change leaves it, to these subscribers.
-    Message(Vec<Address>),
+    Forward {
+        to: Vec<Address>,
+        note: Option<String>,
+    },
     Reply {
         reply: Reply,
         /// Whether the message's sender is sent it, as its subscribers are.
@@ -321,30 +323,40 @@ impl Store {
             .collect()
     }
 
-    /// Applies all operations or none. Operations that change nothing record nothing. A patch that sets the
-    /// resolution `forwarded` delivers the message to each subscriber its operations add and leave in place, even one
-    /// it had already; otherwise adding a subscriber delivers nothing, so a bot can add itself to hear the answer.
+    /// Applies all operations or none. An explicit forward sends even to an existing subscriber.
     pub fn patch(&self, id: &str, if_version: u64, ops: Vec<Op>) -> Result<Message> {
         self.update(id, Some(if_version), |message| {
-            let before = message.clone();
-            message.apply(&ops).map_err(StoreError::Invalid)?;
-            if *message == before {
-                return Ok(None);
+            let mut forwards = ops.iter().filter_map(|op| match op {
+                Op::Forward { to, note } => Some((to, note)),
+                _ => None,
+            });
+            let forward = forwards.next();
+            if forwards.next().is_some() {
+                return Err(StoreError::Invalid("only one forward per patch".into()));
             }
-            let forwards = message.resolution == Some(Resolution::Forwarded)
-                && ops.contains(&Op::SetResolution(Resolution::Forwarded));
-            let send = if forwards {
+            let before = forward.is_none().then(|| message.clone());
+            message.apply(&ops).map_err(StoreError::Invalid)?;
+            let send = if let Some((recipients, note)) = forward {
                 let mut to: Vec<Address> = Vec::new();
-                for op in &ops {
-                    if let Op::AddSubscriber(address) = op
-                        && message.has_subscriber(address)
+                for address in recipients {
+                    if message.has_subscriber(address)
                         && !to.iter().any(|seen| seen.same_target(address))
                     {
                         to.push(address.clone());
                     }
                 }
-                Send::Message(to)
+                Send::Forward {
+                    to,
+                    note: note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                }
             } else {
+                if before.is_some_and(|before| before == *message) {
+                    return Ok(None);
+                }
                 Send::Nothing
             };
             Ok(Some(Change {
@@ -719,7 +731,7 @@ impl Store {
         next.history.push(entry.clone());
         let deliveries = match &change.send {
             Send::Nothing => Vec::new(),
-            Send::Message(to) => message_deliveries(&next, to)?,
+            Send::Forward { to, note } => forward_deliveries(&next, to, note.as_deref())?,
             Send::Reply { reply, to_sender } => reply_deliveries(&next, reply, *to_sender)?,
         };
         self.commit(txn, Some(&current), &next, vec![entry], deliveries)?;
@@ -853,11 +865,40 @@ fn queued(message: &Message, to: Address, reply: bool, body: String) -> Delivery
 /// The message, for each of `to` other than the user.
 fn message_deliveries(message: &Message, to: &[Address]) -> Result<Vec<Delivery>> {
     let body = serde_json::to_string(&message.summary())?;
-    Ok(to
-        .iter()
+    Ok(queued_messages(message, to, &body))
+}
+
+fn forward_deliveries(
+    message: &Message,
+    to: &[Address],
+    note: Option<&str>,
+) -> Result<Vec<Delivery>> {
+    #[derive(Serialize)]
+    struct Forwarded {
+        #[serde(flatten)]
+        message: Message,
+        forwarded: bool,
+    }
+
+    let mut snapshot = message.summary();
+    if let Some(note) = note {
+        if !snapshot.body.is_empty() {
+            snapshot.body.push_str("\n\n");
+        }
+        snapshot.body.push_str(note);
+    }
+    let body = serde_json::to_string(&Forwarded {
+        message: snapshot,
+        forwarded: true,
+    })?;
+    Ok(queued_messages(message, to, &body))
+}
+
+fn queued_messages(message: &Message, to: &[Address], body: &str) -> Vec<Delivery> {
+    to.iter()
         .filter(|subscriber| subscriber.kind != AddressKind::User)
-        .map(|subscriber| queued(message, subscriber.clone(), false, body.clone()))
-        .collect())
+        .map(|subscriber| queued(message, subscriber.clone(), false, body.to_owned()))
+        .collect()
 }
 
 /// Whether `request` may come from a TUI that only opened the message's review, not from the user finishing the
@@ -2069,7 +2110,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_forwarding_patch_delivers_to_the_subscribers_it_adds() {
+    fn forwarding_delivers_only_to_its_recipients_that_remain_subscribed() {
         let (_dir, store) = store();
         let message = store
             .publish(PublishRequest {
@@ -2095,12 +2136,14 @@ mod tests {
             .patch(
                 &message.id,
                 message.version,
-                vec![
-                    Op::AddSubscriber(Address::new(AddressKind::Hc, "t5")),
-                    Op::AddSubscriber(Address::new(AddressKind::Bot, "triage")),
-                    Op::SetStatus(Status::Done),
-                    Op::SetResolution(Resolution::Forwarded),
-                ],
+                vec![Op::Forward {
+                    to: vec![
+                        Address::new(AddressKind::Hc, "t5"),
+                        Address::new(AddressKind::Bot, "triage"),
+                        Address::new(AddressKind::Bot, "triage"),
+                    ],
+                    note: None,
+                }],
             )
             .unwrap();
         let queued = store.deliveries().unwrap();
@@ -2111,7 +2154,8 @@ mod tests {
         );
         let body: Message = serde_json::from_str(&queued[0].body).unwrap();
         assert_eq!(body.version, forwarded.version);
-        assert_eq!(body.resolution, Some(Resolution::Forwarded));
+        assert_eq!(body.status, Status::Pending);
+        assert_eq!(body.resolution, None);
         for delivery in queued {
             store
                 .record_attempt(delivery.seq, Outcome::Delivered)
@@ -2124,19 +2168,66 @@ mod tests {
                 &message.id,
                 forwarded.version,
                 vec![
-                    Op::AddSubscriber(gone.clone()),
+                    Op::Forward {
+                        to: vec![gone.clone(), Address::new(AddressKind::Hc, "t5")],
+                        note: None,
+                    },
                     Op::RemoveSubscriber(gone),
                     Op::AddSubscriber(Address::new(AddressKind::Hc, "t6")),
-                    Op::SetResolution(Resolution::Forwarded),
-                    Op::AddLabel("again".into()),
                 ],
             )
             .unwrap();
         assert_eq!(
             targets(&store),
-            [("hc:t6".into(), false)],
-            "an address removed in the same patch is sent nothing"
+            [("hc:t5".into(), false)],
+            "only explicitly forwarded and retained subscribers are sent the message"
         );
+    }
+
+    #[test]
+    fn forwarding_preserves_every_status_and_resolution_even_for_an_existing_subscriber() {
+        for status in Status::ALL {
+            let (_dir, store) = store();
+            let (message, _) = store
+                .publish(PublishRequest {
+                    title: "t".into(),
+                    subscribers: vec![Address::user()],
+                    ..Default::default()
+                })
+                .unwrap();
+            let target = Address::new(AddressKind::Bot, "triage");
+            let resolution = (status == Status::Done).then_some(Resolution::Dismissed);
+            let message = store
+                .patch(
+                    &message.id,
+                    message.version,
+                    [Op::SetStatus(status), Op::AddSubscriber(target.clone())]
+                        .into_iter()
+                        .chain(resolution.map(Op::SetResolution))
+                        .collect(),
+                )
+                .unwrap();
+            let ops = vec![Op::Forward {
+                to: vec![target],
+                note: Some("   ".into()),
+            }];
+            let forwarded = store
+                .patch(&message.id, message.version, ops.clone())
+                .unwrap();
+            assert_eq!(forwarded.status, status);
+            assert_eq!(forwarded.resolution, resolution);
+            assert_eq!(forwarded.version, message.version + 1);
+            assert!(matches!(
+                store.patch(&message.id, message.version, ops),
+                Err(StoreError::Conflict { .. })
+            ));
+            let queued = store.deliveries().unwrap();
+            assert_eq!(queued.len(), 1);
+            let sent: Message = serde_json::from_str(&queued[0].body).unwrap();
+            assert_eq!(sent.status, status);
+            assert_eq!(sent.resolution, resolution);
+            assert!(sent.body.is_empty(), "a blank note is not appended");
+        }
     }
 
     const DAY: i64 = 24 * 60 * 60;

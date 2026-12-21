@@ -647,16 +647,16 @@ async fn a_queued_delivery_survives_a_restart() {
     inbox.stop().await;
 }
 
-/// The TUI's forward: one PATCH that adds the subscriber and finishes the message as forwarded.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forwarding_patch_delivers_to_the_added_subscriber() {
-    use hc_inbox_proto::{Op, PatchRequest, Resolution};
+    use hc_inbox_proto::{Op, PatchRequest};
 
     let inbox = Inbox::start(TRIAGE_RULE).await;
     let client = inbox.client();
     let message = client
         .publish(&PublishRequest {
             title: "Look at this".into(),
+            body: "Original body".into(),
             subscribers: vec![Address::user()],
             ..Default::default()
         })
@@ -669,11 +669,10 @@ async fn a_forwarding_patch_delivers_to_the_added_subscriber() {
             &message.id,
             &PatchRequest {
                 if_version: message.version,
-                ops: vec![
-                    Op::AddSubscriber(Address::new(AddressKind::Hc, "t7")),
-                    Op::SetStatus(Status::Done),
-                    Op::SetResolution(Resolution::Forwarded),
-                ],
+                ops: vec![Op::Forward {
+                    to: vec![Address::new(AddressKind::Hc, "t7")],
+                    note: Some("  Please investigate.  ".into()),
+                }],
             },
         )
         .await
@@ -681,10 +680,14 @@ async fn a_forwarding_patch_delivers_to_the_added_subscriber() {
     let calls = inbox.wait_for_calls("hc", 1).await;
     assert_eq!(calls[0].args[..4], ["send", "--json", "--", "t7"]);
     let line = calls[0].args[4].strip_prefix(INBOX_PREFIX).unwrap();
-    let sent: Message = serde_json::from_str(line).unwrap();
-    assert_eq!(sent.id, message.id);
-    assert_eq!(sent.version, forwarded.version);
-    assert_eq!(sent.resolution, Some(Resolution::Forwarded));
+    let sent: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(sent["id"], message.id);
+    assert_eq!(sent["version"], forwarded.version);
+    assert_eq!(sent["status"], "pending");
+    assert_eq!(sent["forwarded"], true);
+    assert_eq!(sent["body"], "Original body\n\nPlease investigate.");
+    assert_eq!(forwarded.body, "Original body");
+    assert_eq!(forwarded.status, Status::Pending);
     assert_eq!(
         inbox.delivered(&message.id, 1).await,
         [("hc:t7".into(), false, true, 1, false)]

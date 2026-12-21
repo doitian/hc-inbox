@@ -316,12 +316,10 @@ fn forward(client: &Client, current: Message, to: &[Address]) -> Result<Message,
     }
     let request = PatchRequest {
         if_version: current.version,
-        ops: to
-            .iter()
-            .cloned()
-            .map(Op::AddSubscriber)
-            .chain([Op::SetResolution(Resolution::Forwarded)])
-            .collect(),
+        ops: vec![Op::Forward {
+            to: to.to_vec(),
+            note: None,
+        }],
     };
     client
         .patch(&current.id, &request)
@@ -334,18 +332,15 @@ fn forwarded_to(message: &Message) -> Vec<&Address> {
         .history
         .iter()
         .filter_map(|entry| match &entry.event {
-            HistoryEvent::Updated { ops }
-                if ops.contains(&Op::SetResolution(Resolution::Forwarded)) =>
-            {
-                Some(ops)
-            }
+            HistoryEvent::Updated { ops } => Some(ops),
             _ => None,
         })
         .flatten()
         .filter_map(|op| match op {
-            Op::AddSubscriber(address) => Some(address),
+            Op::Forward { to, .. } => Some(to),
             _ => None,
         })
+        .flatten()
         .collect()
 }
 

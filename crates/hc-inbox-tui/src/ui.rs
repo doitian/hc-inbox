@@ -835,10 +835,6 @@ fn render_confirmation(frame: &mut Frame, app: &App, pending: &Confirmation, hit
             "Dismiss?".into(),
             "Dismissal sends no answers, even those already saved.",
         ),
-        Closing::Forward(target) => (
-            format!("Forward to {}?", clean(&target.to_string())),
-            "Forwarding closes this message without replying to the sender.",
-        ),
         Closing::Review => (
             "Start review?".into(),
             "The review can close this message without sending your answers.",
@@ -961,10 +957,15 @@ pub fn window(len: usize, cursor: usize, rows: usize) -> std::ops::Range<usize> 
     start..start + rows
 }
 
-const FORWARD_HINTS: &[Hint] = &[
-    hint_item("enter", "forward", Some(Shortcut::Submit)),
+const FORWARD_PICK_HINTS: &[Hint] = &[
+    hint_item("enter", "choose", Some(Shortcut::Submit)),
     hint_item("esc", "cancel", Some(Shortcut::Escape)),
     hint_item("ctrl-j/k", "move", None),
+];
+
+const FORWARD_SEND_HINTS: &[Hint] = &[
+    hint_item("enter", "forward", Some(Shortcut::Submit)),
+    hint_item("esc", "back", Some(Shortcut::Escape)),
 ];
 
 const CHAT_PICK_HINTS: &[Hint] = &[
@@ -993,6 +994,27 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
     let mut picking_candidates = false;
     let (title, hint_items): (&str, &'static [Hint]) = match mode {
         Mode::Answer(form) => return answer::render(frame, form, hits),
+        Mode::Forward(crate::app::Forward {
+            recipient: Some(to),
+            note,
+            ..
+        }) => {
+            let address = Line::raw(format!("Forward to {}", clean(&to.to_string()))).cyan();
+            head.push(if address.width() > width {
+                address.right_aligned()
+            } else {
+                address
+            });
+            let note = wrapped(
+                &format!("Note (optional): {}▏", clean(note)),
+                width,
+                Style::new(),
+            );
+            let rows = usize::from(max_height.saturating_sub(3)).max(1);
+            let start = note.len().saturating_sub(rows);
+            head.extend(note.into_iter().skip(start));
+            ("\u{f064} Forward", FORWARD_SEND_HINTS)
+        }
         Mode::Forward(forward) => {
             let mut query = Line::from(vec![
                 Span::raw("to: ").cyan(),
@@ -1025,7 +1047,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
                     }
                 }
             }
-            ("\u{f064} Forward", FORWARD_HINTS)
+            ("\u{f064} Forward", FORWARD_PICK_HINTS)
         }
         Mode::Chat(chat) => {
             let to = if chat.recipients.is_empty() {
@@ -1128,7 +1150,9 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
     let area = popup(screen, (head.len() as u16 + 2).min(max_height));
     hits.modal = Some((area, ModalKind::Popup));
     match mode {
-        Mode::Forward(_) => hits.scroll(area, ScrollTarget::ForwardList),
+        Mode::Forward(forward) if forward.recipient.is_none() => {
+            hits.scroll(area, ScrollTarget::ForwardList);
+        }
         Mode::Chat(_) if picking_candidates => hits.scroll(area, ScrollTarget::ChatList),
         _ => {}
     }

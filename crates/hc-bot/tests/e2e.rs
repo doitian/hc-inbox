@@ -449,6 +449,8 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
             );
             app.update(Update::Agents(Ok(agents)));
             typed(&mut app, "fix");
+            assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+            typed(&mut app, "Check the flaky run");
             let effect = app.handle_key(key(KeyCode::Enter));
             let forwarded = run_job(&mut app, &endpoint, effect);
             (app, forwarded)
@@ -456,8 +458,9 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
     })
     .await
     .unwrap();
-    assert_eq!(forwarded.status, Status::Done);
-    assert_eq!(forwarded.resolution, Some(Resolution::Forwarded));
+    assert_eq!(forwarded.status, Status::Pending);
+    assert_eq!(forwarded.resolution, None);
+    assert_eq!(forwarded.body, flaky.body);
     assert!(
         forwarded
             .subscribers
@@ -467,7 +470,14 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
     );
     let to_t7 = inbox.sent_to("t7", 1).await;
     assert_eq!(to_t7[0]["id"], flaky.id.as_str());
-    assert_eq!(to_t7[0]["resolution"], "forwarded");
+    assert_eq!(to_t7[0]["status"], "pending");
+    assert_eq!(to_t7[0]["forwarded"], true);
+    assert!(
+        to_t7[0]["body"]
+            .as_str()
+            .unwrap()
+            .ends_with("Check the flaky run")
+    );
     let deliveries = inbox.delivered(&flaky.id, "hc:t7", false).await;
     assert_eq!(
         deliveries
@@ -480,6 +490,8 @@ async fn a_webhook_goes_through_a_bot_to_the_user_and_back() {
 
     // The user answers the deploy's question in the terminal inbox, which finishes it.
     let answered = tokio::task::spawn_blocking(move || {
+        assert_eq!(app.selected().unwrap().id, flaky.id);
+        app.handle_key(key(KeyCode::Down));
         assert_eq!(app.selected().unwrap().title, "Deploy failed on main");
         assert!(app.handle_key(key(KeyCode::Enter)).is_none());
         assert!(app.handle_key(key(KeyCode::Up)).is_none());

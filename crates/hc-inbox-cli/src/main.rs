@@ -68,6 +68,8 @@ enum Command {
     },
     /// Change a message; each flag is one operation, applied in order and all together
     Update(UpdateArgs),
+    /// Forward a message to its recipients without changing its status
+    Forward(ForwardArgs),
     /// Answer a message's questions
     Answer(AnswerArgs),
     /// Add a reply to a message's thread
@@ -194,7 +196,7 @@ struct UpdateArgs {
     remove_question: Vec<String>,
     #[arg(long)]
     status: Option<Status>,
-    /// answered, dismissed or forwarded; needs status done
+    /// answered or dismissed; needs status done
     #[arg(long, value_parser = parse_resolution)]
     resolution: Option<Resolution>,
     #[arg(long)]
@@ -210,6 +212,20 @@ struct UpdateArgs {
     /// Remove the review request
     #[arg(long, conflicts_with_all = ["review_file", "review_diff", "review_last"])]
     no_review: bool,
+}
+
+#[derive(Debug, Args)]
+struct ForwardArgs {
+    id: String,
+    /// A recipient, such as hc:t12 or bot:triage; repeat for each
+    #[arg(long, required = true, value_name = "ADDRESS")]
+    to: Vec<Address>,
+    /// Append a note to the delivered copy; - reads it from stdin
+    #[arg(long, value_name = "TEXT")]
+    note: Option<String>,
+    /// Forward only this version of the message
+    #[arg(long, value_name = "N", value_parser = parse_version)]
+    if_version: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -270,9 +286,13 @@ fn parse_version(text: &str) -> Result<u64, String> {
 }
 
 fn parse_resolution(text: &str) -> Result<Resolution, String> {
-    serde_json::from_value(serde_json::Value::String(text.to_string())).map_err(|_| {
-        format!("unknown resolution {text:?}, expected answered, dismissed or forwarded")
-    })
+    match text {
+        "answered" => Ok(Resolution::Answered),
+        "dismissed" => Ok(Resolution::Dismissed),
+        _ => Err(format!(
+            "unknown resolution {text:?}, expected answered or dismissed"
+        )),
+    }
 }
 
 fn text_or_stdin(text: &str) -> Result<String> {
@@ -434,6 +454,17 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             let if_version = args.if_version;
             let ops = update_ops(args, sub, &context)?;
             let message = update::patch(&client, &id, ops, if_version, &mut io::stderr())?;
+            print_changed(out, &message, json)
+        }
+        Command::Forward(args) => {
+            let note = args.note.as_deref().map(text_or_stdin).transpose()?;
+            let message = update::patch(
+                &client,
+                &args.id,
+                vec![Op::Forward { to: args.to, note }],
+                args.if_version,
+                &mut io::stderr(),
+            )?;
             print_changed(out, &message, json)
         }
         Command::Answer(args) => {

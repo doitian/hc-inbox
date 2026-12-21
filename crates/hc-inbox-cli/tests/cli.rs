@@ -519,7 +519,7 @@ async fn triage_works_through_the_waiting_messages() {
     let output = server
         .run_with_input(
             &["triage"],
-            "s\nwhat\nq\nRoll back?\nRoll back, Wait\nf hc:t7\n",
+            "s\nwhat\nq\nRoll back?\nRoll back, Wait\nf hc:t7 Check the logs\n",
         )
         .await;
     assert!(output.status.success());
@@ -535,9 +535,17 @@ async fn triage_works_through_the_waiting_messages() {
     assert_eq!(middle.status, Status::Pending);
     assert_eq!(middle.questions[0].choices, ["Roll back", "Wait"]);
     let newest = server.client().get(&ids[2]).await.unwrap();
-    assert_eq!(newest.status, Status::Done);
-    assert_eq!(newest.resolution, Some(Resolution::Forwarded));
+    assert_eq!(newest.status, Status::Triage);
+    assert_eq!(newest.resolution, None);
     assert!(newest.subscribers.iter().any(|r| r.to_string() == "hc:t7"));
+    let history = serde_json::to_value(&newest.history).unwrap();
+    assert!(
+        history
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["ops"][0]["forward"]["note"] == "Check the logs" })
+    );
 
     let output = server.run_with_input(&["triage", "--json"], "d\n").await;
     assert!(output.status.success());
@@ -546,6 +554,49 @@ async fn triage_works_through_the_waiting_messages() {
     assert_eq!(values.next().unwrap().unwrap().id, ids[0]);
     let dismissed = values.next().unwrap().unwrap();
     assert_eq!(dismissed.resolution, Some(Resolution::Dismissed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_sends_a_done_message_with_a_note_from_stdin() {
+    let server = TestServer::start().await;
+    let message = server
+        .message(&[
+            "publish", "--title", "Deploy", "--body", "Original", "--status", "done", "--json",
+        ])
+        .await;
+    let output = server
+        .run_with_input(
+            &[
+                "forward",
+                &message.id,
+                "--to",
+                "hc:t7",
+                "--note",
+                "-",
+                "--json",
+            ],
+            "Check CI.\nThen check the logs.\n",
+        )
+        .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let forwarded: Message = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(forwarded.status, Status::Done);
+    assert_eq!(forwarded.body, "Original");
+    assert!(
+        forwarded
+            .subscribers
+            .iter()
+            .any(|to| to.to_string() == "hc:t7")
+    );
+    let history = serde_json::to_value(&forwarded.history).unwrap();
+    assert_eq!(
+        history[1]["ops"][0]["forward"]["note"],
+        "Check CI.\nThen check the logs.\n"
+    );
 }
 
 /// A triage bot end to end. Its fakes are shell scripts, so this runs on Unix only.

@@ -78,8 +78,8 @@ The answers are in `.message.answers` of that line and the resolution in
 `.message.resolution`. If your shell tool times out first, run the same command again. With
 a terminal, the reply line arrives as well, after you read the answer here: it repeats what
 you have, so don't act on it twice. If the person forwards your question to another agent
-instead of answering, the message is `done` with resolution `forwarded`, and that agent's
-reply comes to you as a line with `text`.
+instead of answering, the message stays open and that agent's reply comes to you as a
+line with `text`. Forwarding alone does not make `watch --status done` return.
 
 ## Ask for a review
 
@@ -146,6 +146,17 @@ label.) To find messages waiting for you:
 ```sh
 hc-inbox-cli list --status triage --subscriber bot:triage
 ```
+
+## Forward a message
+
+Forward a message in any status without closing it:
+
+```sh
+hc-inbox-cli forward $id --to hc:t7 --note "Check the last deploy."
+```
+
+The note is optional and is appended to the delivered copy, not the inbox body.
+An explicitly forwarded delivery has `"forwarded": true`.
 
 ## Reply
 

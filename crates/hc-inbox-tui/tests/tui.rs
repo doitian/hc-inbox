@@ -398,7 +398,7 @@ mod chat {
             panic!("the message is published");
         };
         assert_eq!(message.status, Status::Done);
-        assert_eq!(message.resolution, Some(Resolution::Forwarded));
+        assert_eq!(message.resolution, None);
         assert_eq!(message.body, "ship it");
         assert_eq!(message.subscribers.len(), 3, "the user and both recipients");
 
@@ -578,10 +578,10 @@ async fn a_retry_refuses_a_message_forwarded_elsewhere() {
             &published.id,
             &hc_inbox_proto::PatchRequest {
                 if_version: published.version,
-                ops: vec![
-                    hc_inbox_proto::Op::AddSubscriber(Address::new(AddressKind::Hc, "t8")),
-                    hc_inbox_proto::Op::SetResolution(Resolution::Forwarded),
-                ],
+                ops: vec![hc_inbox_proto::Op::Forward {
+                    to: vec![Address::new(AddressKind::Hc, "t8")],
+                    note: None,
+                }],
             },
         )
         .await
@@ -639,7 +639,7 @@ async fn a_retry_after_a_publish_forwards_what_was_published() {
         panic!("the retry forwards it at its current version");
     };
     assert_eq!(message.id, published.id);
-    assert_eq!(message.resolution, Some(Resolution::Forwarded));
+    assert_eq!(message.resolution, None);
     assert!(message.has_subscriber(&Address::new(AddressKind::Hc, "t7")));
     let all = server
         .client()

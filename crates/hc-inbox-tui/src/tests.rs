@@ -622,7 +622,7 @@ fn an_answer_is_sent_against_the_version_its_prompt_opened_on() {
     let mut newer = rollback();
     newer.version = 5;
     app.update(Update::Event(Box::new(event(newer))));
-    assert!(press(&mut app, "bot:triage\n").is_none());
+    assert!(press(&mut app, "bot:triage\n\n").is_none());
     assert!(screen(&app).contains("Message changed; nothing sent"));
 }
 
@@ -1635,25 +1635,38 @@ fn cancelling_a_blank_finish_preserves_the_answer_form() {
 }
 
 #[test]
-fn forward_confirmation_keeps_the_target_and_cancel_restores_the_filter() {
+fn forward_note_keeps_the_picked_target_and_back_restores_the_filter() {
     let mut app = app_with(vec![rollback()]);
     assert!(matches!(press(&mut app, "f"), Some(Effect::LoadAgents)));
     assert!(press(&mut app, "web\n").is_none());
-    assert!(screen(&app).contains("Forward to hc:web?"));
+    assert!(screen(&app).contains("Forward to hc:web"));
     app.update(Update::Agents(Ok(agents())));
+    app.handle_paste("Check\nCI");
+    assert!(screen(&app).contains("Note (optional): Check CI"));
     assert_eq!(
-        forward_ops(press(&mut app, "y"))[0],
-        Op::AddSubscriber("hc:web".parse().unwrap())
+        forward_ops(press(&mut app, "\n")),
+        [forward_op("hc:web", Some("Check CI"))]
     );
 
     press(&mut app, "f");
     app.update(Update::Agents(Ok(agents())));
-    press(&mut app, "web\n\x1b");
+    press(&mut app, "web\nDraft\x1b");
     assert!(screen(&app).contains("to: web▏"));
     assert_eq!(
-        forward_ops(confirm_close(&mut app, "\n"))[0],
-        Op::AddSubscriber("hc:t2".parse().unwrap())
+        forward_ops(press(&mut app, "\n\n")),
+        [forward_op("hc:t2", Some("Draft"))]
     );
+}
+
+#[test]
+fn a_forward_draft_cannot_send_a_changed_message() {
+    let mut app = app_with(vec![rollback()]);
+    assert!(press(&mut app, "fbot:triage\nDraft").is_none());
+    let mut newer = rollback();
+    newer.version += 1;
+    app.update(Update::Event(Box::new(event(newer))));
+    assert!(press(&mut app, "\n").is_none());
+    assert!(screen(&app).contains("Message changed; nothing sent"));
 }
 
 #[test]
@@ -1705,35 +1718,35 @@ fn forward_ops(effect: Option<Effect>) -> Vec<Op> {
     }
 }
 
+fn forward_op(to: &str, note: Option<&str>) -> Op {
+    Op::Forward {
+        to: vec![to.parse().unwrap()],
+        note: note.map(str::to_owned),
+    }
+}
+
 #[test]
 fn f_forwards_to_the_agent_picked_or_the_address_typed() {
     let mut app = app_with(vec![rollback()]);
     assert!(matches!(press(&mut app, "f"), Some(Effect::LoadAgents)));
     app.update(Update::Agents(Ok(agents())));
     press(&mut app, "web");
-    let ops = forward_ops(confirm_close(&mut app, "\n"));
-    assert_eq!(
-        ops,
-        [
-            Op::AddSubscriber("hc:t2".parse().unwrap()),
-            Op::SetStatus(Status::Done),
-            Op::SetResolution(Resolution::Forwarded),
-        ]
-    );
+    let ops = forward_ops(press(&mut app, "\n\n"));
+    assert_eq!(ops, [forward_op("hc:t2", None)]);
 
     press(&mut app, "f");
     app.update(Update::Agents(Ok(agents())));
     app.handle_key(ctrl('j'));
     assert_eq!(
-        forward_ops(confirm_close(&mut app, "\n"))[0],
-        Op::AddSubscriber("hc:t2".parse().unwrap())
+        forward_ops(press(&mut app, "\n\n")),
+        [forward_op("hc:t2", None)]
     );
 
     press(&mut app, "f");
     app.update(Update::Agents(Err("no hc".into())));
     assert_eq!(
-        forward_ops(confirm_close(&mut app, "bot:triage\n"))[0],
-        Op::AddSubscriber("bot:triage".parse().unwrap())
+        forward_ops(press(&mut app, "bot:triage\n\n")),
+        [forward_op("bot:triage", None)]
     );
 }
 
@@ -1780,8 +1793,8 @@ fn the_forward_target_enter_picks_is_the_one_highlighted() {
             app.handle_key(ctrl('j'));
         }
         let rows = highlighted(&app, 100, height);
-        let picked = forward_ops(confirm_close(&mut app, "\n"));
-        assert_eq!(picked[0], Op::AddSubscriber("hc:t11".parse().unwrap()));
+        let picked = forward_ops(press(&mut app, "\n\n"));
+        assert_eq!(picked, [forward_op("hc:t11", None)]);
         assert!(
             rows.iter().any(|row| row.starts_with("\u{f120} t11")),
             "t11 is on screen and highlighted at height {height}: {rows:?}"
@@ -1809,8 +1822,8 @@ fn forwarding_to_an_unlisted_address_shows_the_actual_destination() {
     let shown = screen(&app);
     assert!(shown.contains("Direct to bot:nightly"), "{shown}");
     assert_eq!(
-        forward_ops(confirm_close(&mut app, "\n"))[0],
-        Op::AddSubscriber("bot:nightly".parse().unwrap())
+        forward_ops(press(&mut app, "\n\n")),
+        [forward_op("bot:nightly", None)]
     );
 }
 
@@ -2711,8 +2724,8 @@ fn f_forwards_to_a_running_bot_through_hc_bot() {
     press(&mut app, "f");
     app.update(Update::Agents(Ok(chat_agents())));
     assert_eq!(
-        forward_ops(confirm_close(&mut app, "triage\n"))[0],
-        Op::AddSubscriber("bot:triage".parse().unwrap())
+        forward_ops(press(&mut app, "triage\n\n")),
+        [forward_op("bot:triage", None)]
     );
 }
 
@@ -3016,37 +3029,26 @@ fn footer_shortcuts_notice_and_help_respond_to_mouse_clicks() {
 }
 
 #[test]
-fn confirmation_clicks_only_confirm_on_y_and_cancel_outside_or_on_cancel() {
-    let mut app = app_with(vec![rollback()]);
+fn mouse_can_forward_a_done_message_with_a_note() {
+    let mut done = rollback();
+    done.status = Status::Done;
+    done.resolution = Some(Resolution::Dismissed);
+    let mut app = app_with(vec![done]);
+    press(&mut app, "a");
     click_text(&mut app, "f forward");
     app.update(Update::Agents(Ok(chat_agents())));
-    press(&mut app, "triage\n");
-    assert!(screen(&app).contains("Forward to bot:triage?"));
+    press(&mut app, "triage");
+    click_text_end(&mut app, "enter choose");
+    assert!(screen(&app).contains("Forward to bot:triage"));
+    press(&mut app, "For context");
+    assert!(click_text(&mut app, "Note (optional)").is_none());
 
-    click_text(&mut app, "You can't answer");
-    assert!(
-        app.confirmation.is_some(),
-        "body clicks neither confirm nor cancel"
-    );
-
-    left_click(&mut app, 1, 1);
-    assert!(app.confirmation.is_none());
-    assert!(
-        matches!(app.mode, Mode::Forward(_)),
-        "returns to forward filter"
-    );
-
-    click_text_end(&mut app, "enter forward");
-    assert!(app.confirmation.is_some());
-    click_text_end(&mut app, "n/esc cancel");
-    assert!(app.confirmation.is_none());
-    assert!(matches!(app.mode, Mode::Forward(_)));
-
-    click_text(&mut app, "enter forward");
-    let confirmed = click_text(&mut app, "y confirm");
+    click_text_end(&mut app, "esc back");
+    assert!(screen(&app).contains("to: triage▏"));
+    click_text_end(&mut app, "enter choose");
     assert_eq!(
-        forward_ops(confirmed)[0],
-        Op::AddSubscriber("bot:triage".parse().unwrap())
+        forward_ops(click_text_end(&mut app, "enter forward")),
+        [forward_op("bot:triage", Some("For context"))]
     );
 }
 

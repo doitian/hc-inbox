@@ -8,6 +8,12 @@ use crate::model::{Address, Message, Question, Resolution, ReviewRequest, Status
 pub enum Op {
     AddSubscriber(Address),
     RemoveSubscriber(Address),
+    /// Adds the recipients and delivers the message without changing its status or resolution.
+    Forward {
+        to: Vec<Address>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     /// Gets the next free `qN` id when its id is empty.
     AddQuestion(Question),
     RemoveQuestion(String),
@@ -36,15 +42,18 @@ impl Message {
 
     fn apply_one(&mut self, op: &Op) -> Result<(), String> {
         match op {
-            Op::AddSubscriber(address) => {
-                address.validate()?;
-                if !self.has_subscriber(address) {
-                    self.subscribers.push(address.clone());
-                }
-            }
+            Op::AddSubscriber(address) => self.add_subscriber(address)?,
             Op::RemoveSubscriber(address) => {
                 self.subscribers
                     .retain(|subscriber| !subscriber.same_target(address));
+            }
+            Op::Forward { to, .. } => {
+                if to.is_empty() {
+                    return Err("forward needs a recipient".into());
+                }
+                for address in to {
+                    self.add_subscriber(address)?;
+                }
             }
             Op::AddQuestion(question) => self.add_question(question.clone())?,
             Op::RemoveQuestion(id) => {
@@ -56,6 +65,11 @@ impl Message {
                 if *status != Status::Done {
                     self.resolution = None;
                 }
+            }
+            Op::SetResolution(Resolution::Forwarded) => {
+                return Err(
+                    "use the forward operation instead of setting resolution forwarded".into(),
+                );
             }
             Op::SetResolution(resolution) => self.resolution = Some(*resolution),
             Op::SetTitle(title) => {
@@ -80,6 +94,14 @@ impl Message {
                 }
                 self.review = review.clone();
             }
+        }
+        Ok(())
+    }
+
+    fn add_subscriber(&mut self, address: &Address) -> Result<(), String> {
+        address.validate()?;
+        if !self.has_subscriber(address) {
+            self.subscribers.push(address.clone());
         }
         Ok(())
     }
