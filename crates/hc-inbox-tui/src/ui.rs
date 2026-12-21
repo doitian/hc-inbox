@@ -13,7 +13,7 @@ use crate::app::{
     App, Closing, Confirmation, Connection, Mode, Outgoing, current_question, mention,
     title as chat_title,
 };
-use crate::mouse::{HitMap, ModalKind, ScrollTarget, Shortcut, Target};
+use crate::mouse::{DetailMouse, HitMap, ModalKind, ScrollTarget, Shortcut, Target};
 use crate::pretty;
 use crate::worker::Agent;
 
@@ -115,6 +115,7 @@ const HELP: &[(&str, &str)] = &[
         "mouse",
         "click items, tabs and shortcuts; wheel moves or scrolls",
     ),
+    ("drag", "select and copy text in the message pane"),
     ("a", "all messages / pending only"),
     ("p", "raw payload / message body"),
     ("enter", "answer questions (←/→ switch, tab for a note)"),
@@ -637,8 +638,12 @@ fn render_detail(
     let top = app.detail_scroll.get().min(max);
     app.detail_scroll.set(top);
     app.detail_page.set(inner.height.clamp(1, 10));
+    let mut text_area = Rect::default();
     if let Some(hits) = hits {
         hits.scroll(area, ScrollTarget::Detail);
+        let visible_rows = (rows - usize::from(top)).min(height) as u16;
+        text_area = Rect::new(inner.x, inner.y, inner.width, visible_rows);
+        hits.detail = text_area;
         if (detail.review.is_some() || !detail.questions.is_empty())
             && inner.width > 0
             && inner.height > 0
@@ -695,6 +700,9 @@ fn render_detail(
         }
     }
     frame.render_widget(paragraph.block(block).scroll((top, 0)), area);
+    if let Some(DetailMouse::Drag(drag)) = app.detail_mouse {
+        drag.paint(frame.buffer_mut(), text_area, selection());
+    }
 }
 
 fn render_footer(

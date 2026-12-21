@@ -506,9 +506,14 @@ fn mark_bots(agents: &mut [Agent], json: &[u8]) {
     }
 }
 
+pub(crate) enum ClipboardTarget {
+    Desktop,
+    Terminal,
+}
+
 /// Prefer the desktop clipboard locally. Over SSH only the terminal can reach the
 /// user's clipboard, and OSC 52 has no acknowledgement.
-pub(crate) fn copy_prompt(prompt: &str) -> io::Result<&'static str> {
+pub(crate) fn copy_text(text: &str) -> io::Result<ClipboardTarget> {
     use crossterm::clipboard::CopyToClipboard;
 
     let has = |name| std::env::var_os(name).is_some();
@@ -534,13 +539,13 @@ pub(crate) fn copy_prompt(prompt: &str) -> io::Result<&'static str> {
             .spawn()
         {
             Ok(mut child) => {
-                let written = child.stdin.take().unwrap().write_all(prompt.as_bytes());
+                let written = child.stdin.take().unwrap().write_all(text.as_bytes());
                 let status = child.wait()?;
                 written?;
                 if !status.success() {
                     return Err(io::Error::other(format!("{program} exited with {status}")));
                 }
-                return Ok("Agent prompt copied");
+                return Ok(ClipboardTarget::Desktop);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -548,9 +553,9 @@ pub(crate) fn copy_prompt(prompt: &str) -> io::Result<&'static str> {
     }
     crossterm::execute!(
         io::stdout().lock(),
-        CopyToClipboard::to_clipboard_from(prompt)
+        CopyToClipboard::to_clipboard_from(text)
     )?;
-    Ok("Agent prompt sent to terminal clipboard (OSC 52)")
+    Ok(ClipboardTarget::Terminal)
 }
 
 fn parse_agents(json: &[u8]) -> Result<Vec<Agent>, String> {

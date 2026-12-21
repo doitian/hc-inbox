@@ -403,7 +403,7 @@ pane, the top border shows the visible rows and the total. If your terminal send
 | `Shift+Space`, `Ctrl+B`, `PageUp`, `b` | Scroll the message up                                        |
 | `PageUp` / `PageDown`      | Scroll a long answer prompt, note or free text in the answer form        |
 | `ctrl-PageUp` / `PageDown` | Scroll a long answer prompt while typing in the note or free text        |
-| Mouse                      | Click messages, questions, tabs, choices and shortcuts; wheel moves/scrolls (`--no-mouse` disables) |
+| Mouse                      | Click to act, drag over message text to copy, wheel to move/scroll (`--no-mouse` disables capture) |
 | `?` / `q`                  | Keys / quit                                                              |
 
 Paste the `Ctrl+Y` prompt into an agent with access to `hc-inbox-cli`. It asks the agent to read the message and

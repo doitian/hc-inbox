@@ -22,7 +22,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 
 use crate::app::{App, Effect};
-use crate::worker::{Job, Update};
+use crate::worker::{ClipboardTarget, Job, Update};
 
 const TICK: Duration = Duration::from_millis(100);
 
@@ -162,7 +162,10 @@ fn event_loop(
                     let _ = updates.send(Update::TerminalTitles(titles));
                 });
             }
-            terminal.draw(|frame| ui::render(frame, &app))?;
+            let frame = terminal.draw(|frame| ui::render(frame, &app))?;
+            if let Some(text) = app.take_detail_copy(frame.buffer) {
+                copy_to_clipboard(text, ClipboardText::Selection, updates);
+            }
             redraw = false;
         }
         if !event::poll(TICK).context("poll terminal events")? {
@@ -187,7 +190,12 @@ fn event_loop(
                     MouseEventKind::Down(MouseButton::Left)
                         | MouseEventKind::ScrollUp
                         | MouseEventKind::ScrollDown
-                ) =>
+                ) || (app.detail_mouse.is_some()
+                    && matches!(
+                        mouse.kind,
+                        MouseEventKind::Drag(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                    )) =>
             {
                 redraw = true;
                 if let Some(effect) = app.handle_mouse(mouse)
@@ -196,10 +204,43 @@ fn event_loop(
                     return Ok(());
                 }
             }
-            Event::Resize(..) => redraw = true,
+            Event::Resize(..) => {
+                app.detail_mouse = None;
+                redraw = true;
+            }
             _ => {}
         }
     }
+}
+
+enum ClipboardText {
+    Prompt,
+    Selection,
+}
+
+fn copy_to_clipboard(text: String, kind: ClipboardText, updates: &Sender<Update>) {
+    let updates = updates.clone();
+    std::thread::spawn(move || {
+        let (what, desktop, terminal) = match kind {
+            ClipboardText::Prompt => (
+                "prompt",
+                "Agent prompt copied",
+                "Agent prompt sent to terminal clipboard (OSC 52)",
+            ),
+            ClipboardText::Selection => (
+                "selected text",
+                "Selected text copied",
+                "Selected text sent to terminal clipboard (OSC 52)",
+            ),
+        };
+        let result = worker::copy_text(&text)
+            .map(|target| match target {
+                ClipboardTarget::Desktop => desktop,
+                ClipboardTarget::Terminal => terminal,
+            })
+            .map_err(|error| format!("Cannot copy {what}: {error}"));
+        let _ = updates.send(Update::Clipboard(result));
+    });
 }
 
 /// Returns `false` to quit.
@@ -212,13 +253,7 @@ fn carry_out(
 ) -> bool {
     match effect {
         Effect::Quit => return false,
-        Effect::CopyPrompt(prompt) => {
-            let updates = updates.clone();
-            std::thread::spawn(move || {
-                let result = worker::copy_prompt(&prompt).map_err(|e| e.to_string());
-                let _ = updates.send(Update::Clipboard(result));
-            });
-        }
+        Effect::CopyPrompt(prompt) => copy_to_clipboard(prompt, ClipboardText::Prompt, updates),
         Effect::Job(job) => {
             if let Err(mpsc::SendError(job)) = jobs.send(job) {
                 let error = "the request thread stopped";

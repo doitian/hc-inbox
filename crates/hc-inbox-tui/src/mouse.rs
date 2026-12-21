@@ -1,11 +1,93 @@
+use std::ops::Range;
+
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
 
 use crate::app::{App, Closing, Effect, Focus, Mode};
 
 const WHEEL_LINES: usize = 3;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DetailMouse {
+    Down(Position),
+    Drag(DetailSelection),
+    Copy(DetailSelection),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DetailSelection {
+    anchor: Position,
+    end: Position,
+}
+
+impl DetailSelection {
+    fn rows(self, area: Rect) -> impl Iterator<Item = (u16, Range<u16>)> {
+        let end = if self.end.y < area.top() {
+            Position::new(area.left(), area.top())
+        } else if self.end.y >= area.bottom() {
+            Position::new(area.right() - 1, area.bottom() - 1)
+        } else {
+            Position::new(self.end.x.clamp(area.left(), area.right() - 1), self.end.y)
+        };
+        let (first, last) = if (self.anchor.y, self.anchor.x) <= (end.y, end.x) {
+            (self.anchor, end)
+        } else {
+            (end, self.anchor)
+        };
+        (first.y..=last.y).map(move |y| {
+            let left = if y == first.y { first.x } else { area.left() };
+            let right = if y == last.y {
+                last.x + 1
+            } else {
+                area.right()
+            };
+            (y, left..right)
+        })
+    }
+
+    pub(crate) fn paint(self, buffer: &mut Buffer, area: Rect, style: Style) {
+        if !area.contains(self.anchor) {
+            return;
+        }
+        for (y, columns) in self.rows(area) {
+            let left = grapheme_start(buffer, area.left(), columns.start, y);
+            buffer.set_style(Rect::new(left, y, columns.end - left, 1), style);
+        }
+    }
+
+    fn text(self, buffer: &Buffer, area: Rect) -> Option<String> {
+        let mut out = String::new();
+        for (i, (y, columns)) in self.rows(area).enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let mut x = grapheme_start(buffer, area.left(), columns.start, y);
+            while x < columns.end {
+                let symbol = buffer[(x, y)].symbol();
+                out.push_str(symbol);
+                x += symbol.cell_width().max(1);
+            }
+            out.truncate(out.trim_end_matches(' ').len());
+        }
+        (!out.trim().is_empty()).then_some(out)
+    }
+}
+
+/// A click in the second cell of a wide grapheme still selects that grapheme.
+fn grapheme_start(buffer: &Buffer, mut x: u16, column: u16, y: u16) -> u16 {
+    while x < column {
+        let next = x + buffer[(x, y)].symbol().cell_width().max(1);
+        if next > column {
+            break;
+        }
+        x = next;
+    }
+    x
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModalKind {
@@ -66,6 +148,7 @@ pub(crate) enum ScrollTarget {
 pub(crate) struct HitMap {
     /// Active modal bounding box; a left click outside it cancels or closes the modal.
     pub modal: Option<(Rect, ModalKind)>,
+    pub detail: Rect,
     clicks: Vec<(Rect, Target)>,
     scrolls: Vec<(Rect, ScrollTarget)>,
 }
@@ -101,6 +184,17 @@ impl HitMap {
 }
 
 impl App {
+    pub(crate) fn take_detail_copy(&mut self, buffer: &Buffer) -> Option<String> {
+        if let Some(DetailMouse::Copy(selection)) = self.detail_mouse {
+            self.detail_mouse = None;
+            let area = self.mouse.borrow().detail;
+            if area.contains(selection.anchor) {
+                return selection.text(buffer, area);
+            }
+        }
+        None
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Effect> {
         let effect = self.on_mouse(mouse);
         self.drop_payload_view_unless_selected();
@@ -111,10 +205,14 @@ impl App {
         let pos = Position::new(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let (target, modal) = {
+                let (target, modal, in_detail) = {
                     let hits = self.mouse.borrow();
-                    (hits.click_at(pos), hits.modal)
+                    (hits.click_at(pos), hits.modal, hits.detail.contains(pos))
                 };
+                self.detail_mouse = in_detail.then_some(DetailMouse::Down(pos));
+                if in_detail {
+                    return None;
+                }
                 if let Some(target) = target {
                     return self.click_target(target);
                 }
@@ -133,7 +231,33 @@ impl App {
                 }
                 None
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let anchor = match self.detail_mouse {
+                    Some(DetailMouse::Down(anchor)) => anchor,
+                    Some(DetailMouse::Drag(selection)) => selection.anchor,
+                    _ => return None,
+                };
+                self.detail_mouse = Some(DetailMouse::Drag(DetailSelection { anchor, end: pos }));
+                None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let anchor = match self.detail_mouse.take() {
+                    Some(DetailMouse::Down(anchor)) if anchor == pos => {
+                        let target = self.mouse.borrow().click_at(pos)?;
+                        return self.click_target(target);
+                    }
+                    Some(DetailMouse::Down(anchor)) => anchor,
+                    Some(DetailMouse::Drag(selection)) => selection.anchor,
+                    _ => return None,
+                };
+                if anchor != pos {
+                    self.detail_mouse =
+                        Some(DetailMouse::Copy(DetailSelection { anchor, end: pos }));
+                }
+                None
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.detail_mouse = None;
                 let down = mouse.kind == MouseEventKind::ScrollDown;
                 let (scroll, modal) = {
                     let hits = self.mouse.borrow();

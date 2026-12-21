@@ -1,7 +1,9 @@
 use hc_inbox_proto::{Answer, AnswerRequest, Message, Op, Resolution, Status};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use serde_json::json;
 
 use crate::app::{Answering, App, Connection, Effect, Focus, Mode, mention};
@@ -2768,18 +2770,22 @@ fn find_span_sized(app: &App, width: u16, height: u16, needle: &str) -> (u16, u1
     );
 }
 
-fn left_click(app: &mut App, column: u16, row: u16) -> Option<Effect> {
-    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+fn left_mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) -> Option<Effect> {
     app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
+        kind,
         column,
         row,
         modifiers: KeyModifiers::NONE,
     })
 }
 
+fn left_click(app: &mut App, column: u16, row: u16) -> Option<Effect> {
+    let down = left_mouse(app, MouseEventKind::Down(MouseButton::Left), column, row);
+    let up = left_mouse(app, MouseEventKind::Up(MouseButton::Left), column, row);
+    down.or(up)
+}
+
 fn wheel(app: &mut App, column: u16, row: u16, down: bool, modifiers: KeyModifiers) {
-    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
     let kind = if down {
         MouseEventKind::ScrollDown
     } else {
@@ -2872,12 +2878,87 @@ fn mouse_wheel_scrolls_detail_and_clicks_open_questions_or_reviews() {
         wheel(&mut app, 60, 5, true, KeyModifiers::NONE);
     }
     let (x, _, y) = find_span_sized(&app, 100, 16, "q2: Why?");
-    left_click(&mut app, x, y);
+    left_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    assert_eq!(app.mode, Mode::Normal);
+    app.update(Update::Clipboard(Ok("Selected text copied")));
+    let _ = screen_sized(&app, 100, 16);
+    left_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
     assert_eq!(
         form(&app).current,
         1,
         "opens directly on the clicked question"
     );
+}
+
+#[test]
+fn dragging_question_text_highlights_and_copies_it_without_answering() {
+    use ratatui::style::Modifier;
+
+    let mut msg = rollback();
+    msg.questions[0].context = Some("Copy 界 exactly\nSecond line".into());
+    let mut app = app_with(vec![msg]);
+    let (_, right, bottom) = find_span_sized(&app, 100, 30, "Second");
+    let (left, _, top) = find_span_sized(&app, 100, 30, "界");
+    left_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        right,
+        bottom,
+    );
+    left_mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        left + 1,
+        top,
+    );
+    assert_eq!(app.mode, Mode::Normal);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let frame = terminal
+        .draw(|frame| crate::ui::render(frame, &app))
+        .unwrap();
+    assert!(
+        frame.buffer[(left, top)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+    assert!(
+        !frame.buffer[(left - 1, top)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+    assert_eq!(app.take_detail_copy(frame.buffer), None);
+
+    left_mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        left + 1,
+        top,
+    );
+    let frame = terminal
+        .draw(|frame| crate::ui::render(frame, &app))
+        .unwrap();
+    assert_eq!(
+        app.take_detail_copy(frame.buffer).as_deref(),
+        Some("界 exactly\nSecond")
+    );
+    assert_eq!(app.take_detail_copy(frame.buffer), None);
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn dragging_back_to_the_press_or_scrolling_does_not_open_a_question() {
+    let mut app = app_with(vec![rollback()]);
+    let (x, end, y) = find_span_sized(&app, 100, 30, "Roll back?");
+    left_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    left_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end, y);
+    left_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
+    assert_eq!(app.mode, Mode::Normal);
+
+    left_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    wheel(&mut app, x, y, true, KeyModifiers::NONE);
+    left_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
+    assert_eq!(app.mode, Mode::Normal);
 }
 
 #[test]

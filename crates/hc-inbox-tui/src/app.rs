@@ -12,7 +12,7 @@ use hc_inbox_proto::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::mouse::HitMap;
+use crate::mouse::{DetailMouse, HitMap};
 use crate::review::{self, Outcome, ReviewEvent};
 use crate::worker::{Agent, Job, LOCAL, Request, SendFailed, Update};
 
@@ -539,6 +539,7 @@ pub struct App {
     pub detail_page: Cell<u16>,
     pub(crate) detail_max: Cell<u16>,
     pub(crate) mouse: RefCell<HitMap>,
+    pub(crate) detail_mouse: Option<DetailMouse>,
     /// The selected message, when it shows its raw payload in place of its body.
     payload_shown: Option<String>,
     /// The recipients of the chat box when it was last closed, for when it opens again.
@@ -578,6 +579,7 @@ impl App {
             detail_page: Cell::new(1),
             detail_max: Cell::new(0),
             mouse: RefCell::new(HitMap::default()),
+            detail_mouse: None,
             payload_shown: None,
             chat_recipients: Vec::new(),
             sending: HashMap::new(),
@@ -743,6 +745,10 @@ impl App {
     }
 
     pub fn update(&mut self, update: Update) -> Option<Effect> {
+        // A footer update can arrive between pressing and releasing over the detail pane.
+        if !matches!(update, Update::Clipboard(_) | Update::Disconnected(_)) {
+            self.detail_mouse = None;
+        }
         let effect = self.apply(update);
         self.drop_payload_view_unless_selected();
         effect
@@ -838,7 +844,7 @@ impl App {
             }
             Update::Sent { token, result } => self.sent(token, result),
             Update::Clipboard(Ok(notice)) => self.say(notice),
-            Update::Clipboard(Err(error)) => self.warn(format!("Cannot copy prompt: {error}")),
+            Update::Clipboard(Err(error)) => self.warn(error),
         }
         None
     }
@@ -948,6 +954,7 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        self.detail_mouse = None;
         let effect = self.on_key(key);
         self.drop_payload_view_unless_selected();
         effect
