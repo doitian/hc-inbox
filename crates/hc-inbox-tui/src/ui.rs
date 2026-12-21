@@ -525,9 +525,9 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Det
         if let Some(context) = &question.context {
             out.extend(lines(context).map(|line| line.style(dim)));
         }
-        for choice in &question.choices {
+        for (index, choice) in question.choices.iter().enumerate() {
             let recommended = question.recommended.as_ref() == Some(choice);
-            let mut line = Line::raw(format!("    • {}", clean(choice)));
+            let mut line = Line::raw(format!("    {}. {}", index + 1, clean(choice)));
             if recommended {
                 line.push_span(Span::raw("  (recommended)").cyan());
             }

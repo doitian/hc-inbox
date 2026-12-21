@@ -173,7 +173,11 @@ fn choice_lines(form: &Answering, width: usize) -> ChoiceLines {
         } else {
             " "
         };
-        let prefix = format!("{pointer} {mark} ");
+        let mut prefix = if is_other {
+            format!("{pointer} {mark} o. ")
+        } else {
+            format!("{pointer} {mark} {}. ", index + 1)
+        };
         let indent = prefix.chars().count();
         let text = match q.choices.get(index) {
             Some(choice) if q.recommended.as_ref() == Some(choice) => {
@@ -193,7 +197,7 @@ fn choice_lines(form: &Answering, width: usize) -> ChoiceLines {
         let start = lines.len();
         for (i, mut part) in parts.into_iter().enumerate() {
             let prefix = if i == 0 {
-                prefix.clone()
+                std::mem::take(&mut prefix)
             } else {
                 " ".repeat(indent)
             };

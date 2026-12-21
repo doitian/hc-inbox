@@ -391,6 +391,7 @@ pane, the top border shows the visible rows and the total. If your terminal send
 | -------------------------- | ------------------------------------------------------------------------ |
 | `j`/`k`, `ctrl-j`/`ctrl-k` | Move (`ctrl-j`/`ctrl-k` also move in prompts, where `j`/`k` are typed)   |
 | `enter`                    | Answer the first open question: a choice and an optional note, or text   |
+| `1`–`9` / `o`              | Pick or toggle a numbered choice / open Other, without sending           |
 | `r`                        | Open the review request in plannotator-tui (again: stop waiting for it)  |
 | `f`                        | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
 | `c`                        | Chat with agents or bots picked with `@`                                 |
@@ -408,6 +409,9 @@ pane, the top border shows the visible rows and the total. If your terminal send
 Paste the `Ctrl+Y` prompt into an agent with access to `hc-inbox-cli`. It asks the agent to read the message and
 history, then recommend next steps without replying or changing the message. It copies the lookup command, not
 the message contents. Over SSH or without a desktop clipboard helper, enable OSC 52 clipboard writes in your terminal.
+
+Choices are numbered in the inbox and `hc-inbox-cli show`. Refer to them by number in a note (`Tab`) or in Other.
+Use `j`/`k` or the arrow keys for choices past `9`; `Enter` sends the answer.
 
 **Once a message is done, you can't answer its questions.** For messages with questions, confirm with `y` before
 marking done, dismissing, forwarding, starting a review or finishing with skipped questions. `n` or `Esc` goes back.

@@ -136,6 +136,26 @@ impl Answering {
         self.question().choices.len()
     }
 
+    pub(crate) fn pick_choice(&mut self, index: usize) {
+        let other = self.other_index();
+        let multi = self.question().multi;
+        let index = index.min(other);
+        let entry = &mut self.entries[self.current];
+        entry.cursor = index;
+        let focus = if index == other {
+            Focus::Other
+        } else {
+            if multi {
+                entry.picked[index] = !entry.picked[index];
+            }
+            Focus::Choices
+        };
+        if self.focus != focus {
+            self.focus = focus;
+            self.editor_scroll.set(0);
+        }
+    }
+
     pub(crate) fn go_to(&mut self, index: usize) {
         self.current = index.min(self.questions.len() - 1);
         self.focus = if self.question().choices.is_empty() {
@@ -1267,16 +1287,20 @@ impl App {
             KeyCode::Enter => return self.submit_answer(form),
             _ if focus == Focus::Choices => {
                 let other = form.other_index();
-                let multi = form.question().multi;
-                let entry = &mut form.entries[form.current];
                 if let Some(delta) = movement(key, true) {
+                    let entry = &mut form.entries[form.current];
                     entry.cursor = entry.cursor.saturating_add_signed(delta).min(other);
-                } else if key.code == KeyCode::Char(' ') {
-                    if entry.cursor == other {
-                        form.focus = Focus::Other;
-                        form.editor_scroll.set(0);
-                    } else if multi {
-                        entry.picked[entry.cursor] = !entry.picked[entry.cursor];
+                } else {
+                    match (key.code, key.modifiers) {
+                        (KeyCode::Char(' '), _) => form.pick_choice(form.entry().cursor),
+                        (KeyCode::Char('o'), KeyModifiers::NONE) => form.pick_choice(other),
+                        (KeyCode::Char(digit @ '1'..='9'), KeyModifiers::NONE) => {
+                            let index = usize::from(digit as u8 - b'1');
+                            if index < other {
+                                form.pick_choice(index);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

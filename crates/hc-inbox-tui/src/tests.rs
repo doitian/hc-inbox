@@ -295,7 +295,7 @@ fn enter_sends_the_choice_with_its_note_then_moves_to_the_next_open_question() {
         1,
         "starts on the recommended choice"
     );
-    press(&mut app, "k\tafter 5pm");
+    assert!(press(&mut app, "1\tafter 5pm, also do option 2").is_none());
     let request = answer_request(press(&mut app, "\n"));
     assert_eq!(request.if_version, Some(4));
     assert!(!request.done, "q2 is still open");
@@ -305,7 +305,7 @@ fn enter_sends_the_choice_with_its_note_then_moves_to_the_next_open_question() {
             question: "q1".into(),
             selected: vec!["Roll back".into()],
             other: None,
-            note: Some("after 5pm".into()),
+            note: Some("after 5pm, also do option 2".into()),
         }]
     );
     assert!(
@@ -317,7 +317,11 @@ fn enter_sends_the_choice_with_its_note_then_moves_to_the_next_open_question() {
     assert_eq!(answering.current, 1);
     assert_eq!(answering.focus, Focus::Other, "q2 has no choices");
     assert_eq!(answering.version, 5);
-    let request = answer_request(press(&mut app, "because\n"));
+    let request = answer_request(press(&mut app, "because of option 1\n"));
+    assert_eq!(
+        request.answers[0].other.as_deref(),
+        Some("because of option 1")
+    );
     assert_eq!(request.if_version, Some(5));
     assert!(request.done);
     save(&mut app, saved, &request);
@@ -518,7 +522,7 @@ fn changing_a_choice_to_other_drops_the_choice() {
     let mut app = app_with(vec![answered]);
     press(&mut app, "\n");
     app.handle_key(key(KeyCode::Left));
-    press(&mut app, "j\nnot yet");
+    assert!(press(&mut app, "oapply 1, but not yet").is_none());
     app.handle_key(key(KeyCode::Up));
     assert_eq!(
         form(&app).focus,
@@ -528,7 +532,10 @@ fn changing_a_choice_to_other_drops_the_choice() {
     app.handle_key(key(KeyCode::Down));
     let request = answer_request(press(&mut app, "\n"));
     assert!(request.answers[0].selected.is_empty());
-    assert_eq!(request.answers[0].other.as_deref(), Some("not yet"));
+    assert_eq!(
+        request.answers[0].other.as_deref(),
+        Some("apply 1, but not yet")
+    );
 }
 
 #[test]
@@ -546,6 +553,28 @@ fn a_multi_select_answer_keeps_its_other_text_wherever_the_cursor_is() {
     let request = answer_request(press(&mut app, "k \n"));
     assert_eq!(request.answers[0].selected, ["A", "B"]);
     assert_eq!(request.answers[0].other.as_deref(), Some("and C"));
+}
+
+#[test]
+fn digits_toggle_multi_select_choices_without_sending() {
+    let mut message = rollback();
+    message.questions[0].multi = true;
+    let mut app = app_with(vec![message]);
+    assert!(press(&mut app, "\n12109").is_none());
+    assert_eq!(
+        form(&app).entry().cursor,
+        0,
+        "0 and unavailable digits do not move"
+    );
+    assert!(app.handle_key(ctrl('1')).is_none());
+    assert!(app.handle_key(ctrl('o')).is_none());
+    assert_eq!(form(&app).focus, Focus::Choices);
+    let request = answer_request(press(&mut app, "oand option 1 tomorrow\n"));
+    assert_eq!(request.answers[0].selected, ["Wait"]);
+    assert_eq!(
+        request.answers[0].other.as_deref(),
+        Some("and option 1 tomorrow")
+    );
 }
 
 #[test]
@@ -911,14 +940,15 @@ fn the_answer_form_shows_the_questions_choices_and_note() {
     assert!(shown.contains("Answer 1/2"), "{shown}");
     assert!(shown.contains(" 1  2 "), "{shown}");
     assert!(shown.contains("│ Roll back?"), "{shown}");
-    assert!(shown.contains("› ● Wait  (recommended)"), "{shown}");
-    assert!(shown.contains("○ Other…"), "{shown}");
+    assert!(shown.contains("○ 1. Roll back"), "{shown}");
+    assert!(shown.contains("› ● 2. Wait  (recommended)"), "{shown}");
+    assert!(shown.contains("○ o. Other…"), "{shown}");
     assert!(shown.contains("Tab to add a note"), "{shown}");
     assert!(!shown.contains("enter answer"), "{shown}");
 
     press(&mut app, "\tsoon");
     let shown = screen(&app);
-    assert!(shown.contains("● Wait"), "{shown}");
+    assert!(shown.contains("● 2. Wait"), "{shown}");
     assert!(!shown.contains("›"), "{shown}");
     let (_, note) = shown.split_once("─ Note (optional) ─").unwrap();
     assert!(note.contains("soon▏"), "{shown}");
@@ -951,8 +981,8 @@ fn multi_choice_marks_are_distinct_from_the_cursor_and_note() {
     let mut app = app_with(vec![message]);
     press(&mut app, "\n k");
     let shown = screen(&app);
-    assert!(shown.contains("› [ ] Roll back"), "{shown}");
-    assert!(shown.contains("[x] Wait"), "{shown}");
+    assert!(shown.contains("› [ ] 1. Roll back"), "{shown}");
+    assert!(shown.contains("[x] 2. Wait"), "{shown}");
     assert!(shown.contains("space pick"), "{shown}");
     press(&mut app, "jj");
     assert!(screen(&app).contains("enter edit"));
@@ -974,7 +1004,7 @@ fn compact_answers_keep_the_prompt_when_tabbing_to_the_note() {
             if keys == "\tsoon" {
                 assert!(shown.contains("soon▏"), "{shown}");
             } else {
-                assert!(shown.contains("› ● Wait"), "{shown}");
+                assert!(shown.contains("› ● 2. Wait"), "{shown}");
             }
         }
     }
@@ -988,8 +1018,9 @@ fn wrapping_keeps_joined_emoji_intact_and_the_full_prompt() {
     question.prompt = "0123456789012345👩‍💻?".into();
     let mut app = app_with(vec![message]);
     press(&mut app, "\nk");
-    let shown = screen_sized(&app, 22, 18);
-    assert!(shown.contains("› ● 012345678901👩‍💻"), "{shown}");
+    let shown = screen_sized(&app, 25, 18);
+    assert!(shown.contains("› ● 1. 01234567890"), "{shown}");
+    assert!(shown.contains("│       1👩‍💻"), "{shown}");
 
     press(&mut app, "\tabcdefghijklmnop👩‍💻");
     let shown = screen_sized(&app, 22, 18);
@@ -1182,7 +1213,7 @@ fn a_hidden_note_is_marked_in_the_title() {
     let shown = screen_sized(&app, 36, 8);
     assert!(shown.contains("· note"), "{shown}");
     assert!(shown.contains("[01]"), "{shown}");
-    assert!(shown.contains("› ● Wait"), "{shown}");
+    assert!(shown.contains("› ● 2. Wait"), "{shown}");
 }
 
 #[test]
@@ -1333,7 +1364,7 @@ fn a_saved_note_does_not_hide_the_prompt_at_four_rows() {
     press(&mut app, "\t");
     let shown = screen_sized(&app, 36, 4);
     assert!(shown.contains("Roll back?"), "{shown}");
-    assert!(shown.contains("› ● Wait"), "{shown}");
+    assert!(shown.contains("› ● 2. Wait"), "{shown}");
 }
 
 #[test]
@@ -1382,14 +1413,15 @@ fn narrow_answers_keep_the_choice_and_the_end_of_the_editor_in_view() {
         .choices
         .extend((1..=20).map(|n| format!("Choice {n}")));
     let mut app = app_with(vec![message]);
-    press(&mut app, "\n");
-    press(&mut app, &"j".repeat(20));
+    press(&mut app, "\n9");
+    assert_eq!(form(&app).entry().cursor, 8);
+    press(&mut app, &"j".repeat(13));
     press(&mut app, "\t");
     let long = "字".repeat(300);
     press(&mut app, &long);
     for height in [8, 12, 24] {
         let shown = screen_sized(&app, 36, height);
-        assert!(shown.contains("● Choice 20"), "{shown}");
+        assert!(shown.contains("● 22. Choice 20"), "{shown}");
         assert!(shown.contains("Note (optional)"), "{shown}");
         assert!(shown.contains('▏'), "{shown}");
     }
@@ -2027,7 +2059,7 @@ fn the_screen_shows_the_list_detail_and_questions() {
     assert!(shown.contains("Pending (2)"), "{shown}");
     assert!(shown.contains("?2 title m1"), "{shown}");
     assert!(shown.contains("▶ q1: Roll back?"), "{shown}");
-    assert!(shown.contains("• Wait  (recommended)"), "{shown}");
+    assert!(shown.contains("2. Wait  (recommended)"), "{shown}");
     press(&mut app, "j");
     let shown = screen(&app);
     assert!(shown.contains("line two"), "{shown}");
@@ -2945,13 +2977,13 @@ fn answer_form_mouse_clicks_switch_tabs_highlight_choices_and_focus_fields() {
     assert_eq!(form(&app).entry().cursor, 1);
 
     assert!(
-        click_text(&mut app, "○ Roll back").is_none(),
+        click_text(&mut app, "○ 1. Roll back").is_none(),
         "clicking a choice highlights without submitting"
     );
     assert_eq!(form(&app).entry().cursor, 0);
     assert_eq!(form(&app).focus, Focus::Choices);
 
-    click_text(&mut app, "○ Other…");
+    click_text(&mut app, "○ o. Other…");
     assert_eq!(form(&app).entry().cursor, 2);
     assert_eq!(form(&app).focus, Focus::Other);
     press(&mut app, "custom");
@@ -2965,7 +2997,7 @@ fn answer_form_mouse_clicks_switch_tabs_highlight_choices_and_focus_fields() {
     click_text(&mut app, " 1 ");
     assert_eq!(form(&app).current, 0);
 
-    click_text(&mut app, "○ Roll back");
+    click_text(&mut app, "○ 1. Roll back");
     assert_eq!(form(&app).focus, Focus::Choices);
     assert_eq!(form(&app).entry().cursor, 0);
 
@@ -2993,10 +3025,10 @@ fn answer_form_mouse_toggles_multi_choices_and_scrolls_prompt_and_editors() {
     );
     let mut app = app_with(vec![msg]);
     press(&mut app, "\n");
-    assert!(click_text(&mut app, "[ ] Alpha").is_none());
-    assert!(click_text(&mut app, "[ ] Gamma").is_none());
+    assert!(click_text(&mut app, "[ ] 1. Alpha").is_none());
+    assert!(click_text(&mut app, "[ ] 3. Gamma").is_none());
     assert_eq!(form(&app).entry().picked, [true, false, true]);
-    assert!(click_text(&mut app, "[x] Alpha").is_none());
+    assert!(click_text(&mut app, "[x] 1. Alpha").is_none());
     assert_eq!(form(&app).entry().picked, [false, false, true]);
 
     let (px, _, py) = find_span_sized(&app, 36, 10, "[01]");

@@ -555,10 +555,12 @@ A terminal that `hc-bot list --json` names as a bot's is shown by its folder's n
 `bot:<name>`, so the server delivers through hc-bot; without a working hc-bot every terminal is a plain `hc` address.
 
 **Answer form.** It shows one question at a time, with a tab per question marked `✓` once
-answered, and starts each from its answer when it has one. `←`/`→` move between the questions, and do nothing at either end. On a question with
-choices, `j`/`k` move, `space` picks under `multi`, and the entry after the choices, "Other…", takes free text, sent
-in place of the choice, or besides the picks under `multi`; `tab`
-moves to the note on the answer and back, where every key types and the arrows still move among the choices. The
+answered, and starts each from its answer when it has one. `←`/`→` move between the questions, and do nothing at either end. Choices
+are numbered from 1 in the form, the inbox detail and `hc-inbox-cli show`, so notes and Other text can refer to them by number.
+While choosing, `1`–`9` highlight the corresponding choice (and toggle it under `multi`) without sending.
+`j`/`k` move to any choice and `space` toggles it under `multi`. `o` opens "Other…", whose text is sent in place of
+the choice, or alongside the picks under `multi`. `tab` moves to the note and back. Digits and `o` type normally
+in text fields; the arrows still move among the choices. The
 prompt wraps in full rather than being cut off, and so do the note and the free text. A `↕` in the form's title marks
 content past the visible rows; when only the editor fits, the title shows the prompt, and `· note` marks a note that
 will still be sent while its field is hidden for lack of rows. `PageUp`/`PageDown` scroll the prompt while on the

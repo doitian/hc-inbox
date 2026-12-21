@@ -191,7 +191,7 @@ async fn publish_update_answer_and_reply() {
 
     let text = server.ok(&["show", &id]).await;
     assert!(text.contains("Deploy failed"), "{text}");
-    assert!(text.contains("    - Roll back (recommended)"), "{text}");
+    assert!(text.contains("    1. Roll back (recommended)"), "{text}");
 
     let updated = server
         .message(&[

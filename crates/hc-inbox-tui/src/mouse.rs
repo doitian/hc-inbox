@@ -190,25 +190,7 @@ impl App {
                 if let Mode::Answer(form) = &mut self.mode
                     && form.sending.is_none()
                 {
-                    let multi = form.question().multi;
-                    let other = form.other_index();
-                    let clamped = index.min(other);
-                    form.entries[form.current].cursor = clamped;
-                    if clamped == other {
-                        if form.focus != Focus::Other {
-                            form.focus = Focus::Other;
-                            form.editor_scroll.set(0);
-                        }
-                    } else {
-                        if form.focus != Focus::Choices {
-                            form.focus = Focus::Choices;
-                            form.editor_scroll.set(0);
-                        }
-                        if multi {
-                            let picked = &mut form.entries[form.current].picked[clamped];
-                            *picked = !*picked;
-                        }
-                    }
+                    form.pick_choice(index);
                 }
                 None
             }

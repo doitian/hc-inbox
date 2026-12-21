@@ -164,13 +164,13 @@ pub fn show(out: &mut impl Write, message: &Message) -> io::Result<()> {
         if let Some(context) = &question.context {
             put_lines(out, "      ", context)?;
         }
-        for choice in &question.choices {
+        for (index, choice) in question.choices.iter().enumerate() {
             let mark = if question.recommended.as_ref() == Some(choice) {
                 " (recommended)"
             } else {
                 ""
             };
-            put(out, format_args!("    - {choice}{mark}"))?;
+            put(out, format_args!("    {}. {choice}{mark}", index + 1))?;
         }
         let answer = message
             .answers
@@ -526,7 +526,7 @@ fn write_show_markdown(out: &mut impl Write, message: &Message, html: Html) -> i
         if !question.choices.is_empty() {
             put(out, "")?;
         }
-        for choice in &question.choices {
+        for (index, choice) in question.choices.iter().enumerate() {
             let mark = if question.recommended.as_ref() == Some(choice) {
                 " _(recommended)_"
             } else {
@@ -537,7 +537,10 @@ fn write_show_markdown(out: &mut impl Write, message: &Message, html: Html) -> i
                 Some(_) => "[ ] ",
                 None => "",
             };
-            put(out, format_args!("- {check}{}{mark}", md(choice)))?;
+            put(
+                out,
+                format_args!("{}. {check}{}{mark}", index + 1, md(choice)),
+            )?;
         }
         if let Some(answer) = answer {
             if let Some(other) = &answer.other {
@@ -621,7 +624,7 @@ mod tests {
         );
         assert!(text.contains("\nIt broke.\n"), "{text}");
         assert!(
-            text.contains("    - Roll back (recommended)\n    - Wait\n"),
+            text.contains("    1. Roll back (recommended)\n    2. Wait\n"),
             "{text}"
         );
         assert!(
@@ -731,7 +734,7 @@ mod tests {
             "- **URL:** [https://ci.example/1?a=\\<b\\>\\&x](<https://ci.example/1?a=\\<b\\>&amp;x>)\n",
             "- **Labels:** `ops`\n",
             "## Body\n\n> It **broke**.\n",
-            "### q1: Roll back?\n\n> See `log`.\n\n- [ ] Roll back _(recommended)_\n- [x] Wait\n",
+            "### q1: Roll back?\n\n> See `log`.\n\n1. [ ] Roll back _(recommended)_\n2. [x] Wait\n",
             "**Note:** after 5pm\n",
             "## Payload\n\n````json\n{\"s\":\"``` x\"}\n````\n",
             "| v1 | 2026-01-0",
