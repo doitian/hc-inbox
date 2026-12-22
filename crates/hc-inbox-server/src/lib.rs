@@ -7,6 +7,7 @@ mod deliver;
 mod feed;
 pub mod forward;
 mod http;
+pub mod linear;
 pub mod notify;
 #[cfg(windows)]
 mod pipe;
@@ -65,6 +66,7 @@ pub struct Server {
     feeds: Vec<feed::Feed>,
     net: Option<feed::Net>,
     feed_timing: FeedTiming,
+    linear: Option<Arc<linear::Linear>>,
     deliverer: deliver::Deliverer,
     notifiers: Vec<Arc<notify::Notifier>>,
     notify_start: Option<notify::Start>,
@@ -94,6 +96,16 @@ impl Server {
         let mut store = tokio::task::spawn_blocking(move || Store::open(&db_path)).await??;
         store.set_rules(rules);
         let store = Arc::new(store);
+        let linear = match &config.linear {
+            Some(linear_cfg) => Some(Arc::new(linear::Linear::new(
+                linear_cfg,
+                &config.feeds,
+                deliverer.http().clone(),
+                config.hc_program()?,
+                store.clone(),
+            )?)),
+            None => None,
+        };
         let notify_start = if notifiers.is_empty() {
             None
         } else {
@@ -132,6 +144,7 @@ impl Server {
             feeds,
             net,
             feed_timing: FeedTiming::default(),
+            linear,
             deliverer,
             notifiers,
             notify_start,
@@ -171,6 +184,7 @@ impl Server {
             Some(net) => feed::spawn(
                 self.feeds,
                 self.store.clone(),
+                self.linear.clone(),
                 net,
                 self.feed_timing,
                 stopped.clone(),
@@ -197,6 +211,7 @@ impl Server {
         ));
         let app = http::router(http::AppState {
             store: self.store,
+            linear: self.linear,
             shutdown: stopped.clone(),
         });
         tokio::spawn(async move {

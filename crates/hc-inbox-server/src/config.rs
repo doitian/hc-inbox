@@ -8,6 +8,7 @@ use jiff::{SignedDuration, Span, SpanRelativeTo};
 use serde::Deserialize;
 
 pub use crate::forward::{ForwardConfig, MatchConfig};
+pub use crate::linear::LinearConfig;
 pub use crate::notify::{NotifyConfig, PushoverConfig};
 
 /// The variable that names the hc program, which hc-bot reads too.
@@ -61,6 +62,8 @@ pub struct Config {
     pub http_secret_env: Option<String>,
     /// A file holding that key; takes precedence over `http_secret_env`.
     pub http_secret_file: Option<PathBuf>,
+    /// Optional `[linear]` integration settings.
+    pub linear: Option<LinearConfig>,
 }
 
 /// The variable holding the key that signs `http` deliveries, unless `http_secret_env` names another.

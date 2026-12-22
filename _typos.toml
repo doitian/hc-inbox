@@ -1,6 +1,7 @@
 [default]
 extend-ignore-re = [
   '\[q\]uestion',
+  '\[l\]inear',
   # Windows security descriptor (SDDL) entries, such as (A;;GA;;;BA)
   '\(A;;[A-Z]+;;;[A-Z]+\)',
 ]

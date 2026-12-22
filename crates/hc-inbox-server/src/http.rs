@@ -12,12 +12,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
 use hc_inbox_proto::{
-    AnswerRequest, ErrorBody, Event, EventsQuery, Health, ListQuery, ListResponse, Message,
-    PatchRequest, PublishRequest, ReplyRequest, json,
+    AnswerRequest, ErrorBody, Event, EventsQuery, Health, LinearRequest, ListQuery, ListResponse,
+    Message, PatchRequest, PublishRequest, ReplyRequest, json,
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
+use crate::linear::{Linear, LinearError};
 use crate::store::{Store, StoreError};
 
 /// Events read from the database per batch while catching up.
@@ -26,6 +27,7 @@ const EVENT_BATCH: usize = 256;
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
+    pub linear: Option<Arc<Linear>>,
     /// Turns true when the server shuts down, which ends the event streams.
     pub shutdown: watch::Receiver<bool>,
 }
@@ -36,6 +38,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/messages/{id}", get(get_message).patch(patch))
         .route("/v1/messages/{id}/answers", post(answer))
         .route("/v1/messages/{id}/replies", post(reply))
+        .route(
+            "/v1/messages/{id}/linear",
+            post(track_linear).delete(unlink_linear),
+        )
         .route("/v1/events", get(events))
         .route("/v1/health", get(health))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such route") })
@@ -110,6 +116,19 @@ impl From<StoreError> for ApiError {
             error.body.current = Some(current);
         }
         error
+    }
+}
+
+impl From<LinearError> for ApiError {
+    fn from(err: LinearError) -> Self {
+        match err {
+            LinearError::Store(store) => Self::from(store),
+            LinearError::Invalid(reason) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, reason),
+            LinearError::Upstream(_) => {
+                tracing::warn!("{err}");
+                ApiError::new(StatusCode::BAD_GATEWAY, err.to_string())
+            }
+        }
     }
 }
 
@@ -212,12 +231,41 @@ async fn reply(
     ))
 }
 
+async fn track_linear(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Body(request): Body<LinearRequest>,
+) -> Result<Json<Message>, ApiError> {
+    let linear = state.linear.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Linear integration is not configured on the server",
+        )
+    })?;
+    Ok(Json(linear.track(&id, request.if_version).await?))
+}
+
+async fn unlink_linear(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(request): Query<LinearRequest>,
+) -> Result<Json<Message>, ApiError> {
+    let linear = state.linear.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Linear integration is not configured on the server",
+        )
+    })?;
+    Ok(Json(linear.unlink(&id, request.if_version).await?))
+}
+
 async fn health(State(state): State<AppState>) -> Result<Json<Health>, ApiError> {
     let counts = blocking(&state, |store| store.counts()).await?;
     Ok(Json(Health {
         version: env!("CARGO_PKG_VERSION").to_string(),
         last_seq: state.store.last_seq(),
         counts,
+        linear: state.linear.is_some(),
     }))
 }
 

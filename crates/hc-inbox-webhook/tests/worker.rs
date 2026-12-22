@@ -13,7 +13,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use hc_inbox_proto::{Client, Endpoint, ListQuery, Message};
 use hc_inbox_server::config::FeedConfig;
 use hc_inbox_server::{Config, FeedTiming, Server};
-use hc_inbox_webhook::channel::sign;
+use hc_inbox_webhook::channel::{sign, sign_linear};
 use hc_inbox_webhook::protocol::{MAX_BODY, WINDOW_ITEMS};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -29,6 +29,7 @@ const SUBSCRIBE_TOKEN: &str = "test-subscribe-token";
 const CI_TOKEN: &str = "test-ci-token";
 const FORGE_TOKEN: &str = "test-forge-token";
 const DEPLOY_KEY: &str = "test-deploy-key";
+const LINEAR_SECRET: &str = "test-linear-secret";
 
 /// How long a subscriber waits before deciding nothing more is coming.
 const QUIET: Duration = Duration::from_millis(400);
@@ -315,6 +316,64 @@ async fn hmac_channels_check_signature_and_clock_skew() {
             .iter()
             .all(|f| f["message"] == r#"{"deploy":"failed"}"#)
     );
+}
+
+#[tokio::test]
+async fn linear_channels_check_body_signature_and_webhook_timestamp() {
+    let Some((url, _turn)) = worker().await else {
+        return;
+    };
+    let now_ms = now() * 1000;
+    let body = json!({
+        "action": "update",
+        "type": "Issue",
+        "webhookTimestamp": now_ms,
+        "data": { "id": "issue-1" }
+    })
+    .to_string();
+    let sig = sign_linear(LINEAR_SECRET, body.as_bytes());
+    let (status, text) = post(
+        &url,
+        "linear",
+        &[("Linear-Signature", &sig)],
+        body.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 202, "{text}");
+
+    let stale = json!({
+        "action": "update",
+        "type": "Issue",
+        "webhookTimestamp": now_ms - 400_000,
+    })
+    .to_string();
+    let stale_sig = sign_linear(LINEAR_SECRET, stale.as_bytes());
+    assert_eq!(
+        post(
+            &url,
+            "linear",
+            &[("Linear-Signature", &stale_sig)],
+            stale.as_bytes()
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        post(
+            &url,
+            "linear",
+            &[("Linear-Signature", &sign_linear("wrong", body.as_bytes()))],
+            body.as_bytes()
+        )
+        .await
+        .0,
+        401
+    );
+
+    let frames = replayed(&url, 1).await;
+    assert_eq!(frames[0]["channel"], "linear");
+    assert_eq!(frames[0]["message"], body);
 }
 
 #[tokio::test]

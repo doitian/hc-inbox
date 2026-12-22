@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, Endpoint, Event, HistoryEvent, ListQuery, Message, Op,
-    PatchRequest, PublishRequest, ReplyRequest, Resolution, Status,
+    Address, AddressKind, AnswerRequest, Endpoint, Event, HistoryEvent, LinearRequest, ListQuery,
+    Message, Op, PatchRequest, PublishRequest, ReplyRequest, Resolution, Status,
 };
 use serde::Deserialize;
 
@@ -29,6 +29,15 @@ pub enum Request {
     /// A server from before `dismiss` gets the `PATCH` that dismissed until then, which tells nobody.
     Dismiss {
         if_version: u64,
+    },
+    LinearTrack {
+        if_version: u64,
+    },
+    LinearUnlink {
+        if_version: u64,
+    },
+    Batch {
+        items: Vec<(String, Request)>,
     },
     /// A reply to version `if_version`, then, when `finish` is set, the message finished with
     /// no further answers. Replies take no version, so the message is read first: a newer
@@ -134,8 +143,17 @@ impl Agent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchFailure {
+    pub id: String,
+    pub error: String,
+    pub current: Option<Message>,
+}
+
 #[derive(Debug)]
 pub enum Update {
+    /// Whether Linear integration is configured on the server.
+    LinearAvailable(bool),
     /// Every message the screen shows, after a (re)connect.
     Connected(Vec<Message>),
     Event(Box<Event>),
@@ -145,6 +163,11 @@ pub enum Update {
         message: Box<Message>,
         /// As [`Job::ticket`].
         ticket: Option<u64>,
+    },
+    BatchSaved {
+        label: String,
+        saved: Vec<Message>,
+        failed: Vec<BatchFailure>,
     },
     Rejected {
         label: String,
@@ -183,6 +206,35 @@ pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Updat
         {
             let result = send(&client, &message, &to, published).map(Box::new);
             if updates.send(Update::Sent { token, result }).is_err() {
+                return;
+            }
+            continue;
+        }
+        if let Request::Batch { items } = job.request {
+            let mut saved = Vec::new();
+            let mut failed = Vec::new();
+            for (id, request) in items {
+                let single = Job {
+                    id: id.clone(),
+                    label: job.label.clone(),
+                    request,
+                    ticket: None,
+                };
+                match run_job(&client, &single) {
+                    Ok(message) => saved.push(message),
+                    Err(err) => failed.push(BatchFailure {
+                        id,
+                        error: err.to_string(),
+                        current: err.current().cloned(),
+                    }),
+                }
+            }
+            let batch = Update::BatchSaved {
+                label: job.label,
+                saved,
+                failed,
+            };
+            if updates.send(batch).is_err() {
                 return;
             }
             continue;
@@ -257,7 +309,19 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
                 },
             )
         }
-        Request::Send { .. } => unreachable!("serve_jobs sends these"),
+        Request::LinearTrack { if_version } => client.track_linear(
+            &job.id,
+            &LinearRequest {
+                if_version: Some(*if_version),
+            },
+        ),
+        Request::LinearUnlink { if_version } => client.unlink_linear(
+            &job.id,
+            &LinearRequest {
+                if_version: Some(*if_version),
+            },
+        ),
+        Request::Send { .. } | Request::Batch { .. } => unreachable!("serve_jobs handles these"),
     }
 }
 
@@ -363,12 +427,19 @@ pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
         }
     };
     let mut wait = RECONNECT_FIRST;
+    let mut known_linear = false;
     loop {
         let reason = match connect(&client) {
-            Ok((messages, events)) => {
+            Ok((linear, messages, events)) => {
                 wait = RECONNECT_FIRST;
                 if updates.send(Update::Connected(messages)).is_err() {
                     return;
+                }
+                if linear != known_linear {
+                    known_linear = linear;
+                    if updates.send(Update::LinearAvailable(linear)).is_err() {
+                        return;
+                    }
                 }
                 let mut reason = "the server closed the event stream".to_string();
                 for event in events {
@@ -400,8 +471,10 @@ pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
 /// meanwhile arrives as an event even when the lists already have it.
 fn connect(
     client: &Client,
-) -> hc_inbox_proto::client::Result<(Vec<Message>, hc_inbox_proto::client::blocking::Events)> {
-    let seq = client.health()?.last_seq;
+) -> hc_inbox_proto::client::Result<(bool, Vec<Message>, hc_inbox_proto::client::blocking::Events)>
+{
+    let health = client.health()?;
+    let seq = health.last_seq;
     let mut messages = Vec::new();
     for status in Status::ALL {
         let limit = if status == Status::Done {
@@ -416,7 +489,7 @@ fn connect(
         })?);
     }
     let events = client.events(Some(seq))?;
-    Ok((messages, events))
+    Ok((health.linear, messages, events))
 }
 
 pub(crate) fn follow_terminals(hc: &Path, updates: Sender<Update>) {

@@ -4,7 +4,8 @@ A Cloudflare Worker, in Rust with [workers-rs](https://github.com/cloudflare/wor
 receives webhooks for hc-inbox-server. It keeps each body in a SQLite-backed Durable Object until the
 server, subscribed over a hibernating WebSocket, acknowledges it. The server needs no public address.
 
-- `POST /hook/<channel>`: verified with the channel's bearer token or HMAC-SHA256 signature,
+- `POST /hook/<channel>`: verified with the channel's bearer token, HMAC-SHA256 signature, or
+  Linear webhook signature,
   at most 512 KiB, and UTF-8 text: any other body is refused, never stored or altered. Answers
   `202 {"id": "…"}` once stored.
 - `GET /subscribe` with `Authorization: Bearer <SUBSCRIBE_TOKEN>`: the WebSocket the server's
@@ -37,14 +38,18 @@ secret = "CI_TOKEN"
 [vars.CHANNELS.deploys]
 verify = "hmac"
 secret = "DEPLOY_KEY"
+
+[vars.CHANNELS.linear]
+verify = "linear"
+secret = "LINEAR_SECRET"
 ```
 
 | Key                | Meaning                                                                      |
 | ------------------ | ---------------------------------------------------------------------------- |
-| `verify`           | `bearer` or `hmac`                                                           |
+| `verify`           | `bearer`, `hmac` or `linear`                                                 |
 | `secret`           | The name of the secret with the token or HMAC key                           |
 | `header`           | `bearer`: where the token is. `Authorization` (default) takes `Bearer <token>`; any other header holds the token alone |
-| `signature_header` | `hmac`: default `X-Webhook-Signature`. A hex HMAC-SHA256 of `timestamp + "." + body`, optionally after `v1=` or `sha256=` |
+| `signature_header` | `hmac` / `linear`: default `X-Webhook-Signature` (`hmac`) or `Linear-Signature` (`linear`). `hmac` signs `timestamp + "." + body`; `linear` signs the raw body and checks the JSON body's `webhookTimestamp` (ms) within 5 minutes |
 | `timestamp_header` | `hmac`: default `X-Webhook-Timestamp`. Unix seconds, within 5 minutes of the worker's clock |
 
 Channel names are 1 to 64 letters, digits, `.`, `_` or `-`. To keep the channel list out of the

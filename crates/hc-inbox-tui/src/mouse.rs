@@ -105,6 +105,8 @@ pub(crate) enum Shortcut {
     Chat,
     Done,
     Dismiss,
+    Linear,
+    ToggleSelect,
     TogglePayload,
     ToggleAll,
     Quit,
@@ -124,6 +126,7 @@ pub(crate) enum Target {
     SelectMessage(usize),
     OpenQuestion(usize),
     Review,
+    Linear,
     CloseHelp,
     CloseConfirmation,
     AnswerQuestionTab(usize),
@@ -293,6 +296,7 @@ impl App {
             }
             Target::OpenQuestion(index) => self.open_question(index),
             Target::Review => self.review(),
+            Target::Linear => self.linear_action(),
             Target::CloseHelp => {
                 self.mode = Mode::Normal;
                 None
@@ -360,6 +364,11 @@ impl App {
             Shortcut::Chat => self.open_chat(),
             Shortcut::Done => self.request_close(Closing::Done),
             Shortcut::Dismiss => self.request_close(Closing::Dismiss),
+            Shortcut::Linear => self.linear_action(),
+            Shortcut::ToggleSelect => {
+                self.toggle_visual();
+                None
+            }
             Shortcut::TogglePayload => self.toggle_payload(),
             Shortcut::ToggleAll => {
                 self.pin_selection();

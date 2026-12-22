@@ -10,8 +10,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{
-    App, Closing, Confirmation, Connection, Mode, Outgoing, current_question, mention,
-    title as chat_title,
+    App, Closing, ConfirmTarget, Confirmation, Connection, Mode, Outgoing, current_question,
+    is_linear_linked, mention, title as chat_title,
 };
 use crate::mouse::{DetailMouse, HitMap, ModalKind, ScrollTarget, Shortcut, Target};
 use crate::pretty;
@@ -123,9 +123,11 @@ const HELP: &[(&str, &str)] = &[
     ("f", "forward to an hc agent or bot"),
     ("ctrl-y", "copy a prompt for an agent to check this message"),
     ("c", "chat with agents picked with @"),
+    ("l", "triage in Linear / unlink from Linear"),
+    ("v", "select messages for batch actions; v again cancels"),
     ("d", "mark done"),
     ("x", "dismiss"),
-    ("y / n", "confirm / cancel closing a question thread"),
+    ("y / n", "confirm / cancel closing or unlinking"),
     ("q", "quit"),
 ];
 
@@ -324,11 +326,31 @@ pub fn render(frame: &mut Frame, app: &App) {
 fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMap>) {
     let visible = app.visible();
     let filter = if app.show_all { "All" } else { "Pending" };
-    let title = format!(" \u{f01c} {filter} ({}) ", visible.len());
+    let selected_range = app.selected_range();
+    let title = match &selected_range {
+        Some(range) => format!(
+            " \u{f01c} {filter} ({} · {} selected) ",
+            visible.len(),
+            range.end() - range.start() + 1
+        ),
+        None => format!(" \u{f01c} {filter} ({}) ", visible.len()),
+    };
+    let cursor_pos = app.selected_position();
     let items: Vec<ListItem> = visible
         .iter()
-        .map(|message| {
+        .enumerate()
+        .map(|(idx, message)| {
             let mut spans = Vec::new();
+            let in_batch = selected_range
+                .as_ref()
+                .is_some_and(|range| range.contains(&idx));
+            if selected_range.is_some() {
+                if in_batch {
+                    spans.push(Span::raw("● ").cyan().bold());
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+            }
             if app.show_all {
                 spans.push(Span::styled(
                     format!("{:<8}", message.status.as_str()),
@@ -348,8 +370,20 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMa
             } else if message.review.is_some() {
                 spans.push(Span::raw("\u{f0f6} ").magenta());
             }
+            if let Some(linear) = message.linear.as_ref().filter(|l| l.linked) {
+                spans.push(
+                    Span::raw(format!("\u{f08e} {} ", clean(&linear.identifier)))
+                        .blue()
+                        .bold(),
+                );
+            }
             spans.push(Span::raw(title_line(&message.title)));
-            ListItem::new(Line::from(spans))
+            let item = ListItem::new(Line::from(spans));
+            if in_batch && cursor_pos != Some(idx) {
+                item.style(Style::new().cyan().bold())
+            } else {
+                item
+            }
         })
         .collect();
     let mut state = ListState::default().with_selected(app.selected_position());
@@ -399,6 +433,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMa
 struct DetailLines {
     lines: Vec<Line<'static>>,
     review: Option<Range<usize>>,
+    linear: Option<Range<usize>>,
     questions: Vec<Range<usize>>,
 }
 
@@ -411,6 +446,7 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Det
         .map(|line| Line::styled(clean(line), bold))
         .collect();
     let mut review_range = None;
+    let mut linear_range = None;
     let mut question_ranges = Vec::with_capacity(message.questions.len());
     let mut state = vec![Span::styled(
         message.status.as_str(),
@@ -456,6 +492,36 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Det
     if !message.labels.is_empty() {
         let labels: Vec<String> = message.labels.iter().map(|l| clean(l)).collect();
         out.push(Line::raw(format!("\u{f02c} {}", labels.join(" · "))).magenta());
+    }
+    if let Some(linear) = &message.linear {
+        let start = out.len();
+        let state = if linear.linked { "tracked" } else { "unlinked" };
+        let mut spans = vec![
+            Span::raw(format!(
+                "\u{f08e} Linear {} ({state})  ",
+                clean(&linear.identifier)
+            ))
+            .blue()
+            .bold(),
+            Span::styled(
+                clean(&linear.url),
+                Style::new()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
+        ];
+        if linear.linked {
+            spans.push(Span::raw("  "));
+            spans.push(Span::raw("l ").cyan().bold());
+            spans.push(Span::raw("unlink"));
+            linear_range = Some(start..start + 1);
+        } else if message.status != Status::Done {
+            spans.push(Span::raw("  "));
+            spans.push(Span::raw("l ").cyan().bold());
+            spans.push(Span::raw("track again"));
+            linear_range = Some(start..start + 1);
+        }
+        out.push(Line::from(spans));
     }
     if let Some(review) = &message.review {
         let hint = if app.is_reviewing(&message.id) {
@@ -552,6 +618,7 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Det
     DetailLines {
         lines: out,
         review: review_range,
+        linear: linear_range,
         questions: question_ranges,
     }
 }
@@ -591,9 +658,6 @@ fn describe_review(review: &ReviewRequest) -> String {
                 .map(|repo| format!(" of {}", clean(repo)))
                 .unwrap_or_default();
             format!("diff{of} ({scope}){}", to(terminal))
-        }
-        ReviewRequest::Last { terminal, .. } => {
-            format!("last turn of {}", clean(terminal))
         }
     }
 }
@@ -644,7 +708,7 @@ fn render_detail(
         let visible_rows = (rows - usize::from(top)).min(height) as u16;
         text_area = Rect::new(inner.x, inner.y, inner.width, visible_rows);
         hits.detail = text_area;
-        if (detail.review.is_some() || !detail.questions.is_empty())
+        if (detail.review.is_some() || detail.linear.is_some() || !detail.questions.is_empty())
             && inner.width > 0
             && inner.height > 0
         {
@@ -677,6 +741,11 @@ fn render_detail(
                 && let Some(rect) = span_rect(range)
             {
                 hits.click(rect, Target::Review);
+            }
+            if let Some(range) = detail.linear
+                && let Some(rect) = span_rect(range)
+            {
+                hits.click(rect, Target::Linear);
             }
             for (index, range) in detail.questions.into_iter().enumerate() {
                 if let Some(rect) = span_rect(range) {
@@ -737,8 +806,49 @@ fn render_footer(
         (None, _) if app.mode == Mode::Help => ("Press any key to close".into(), Style::new()),
         (None, _) if app.mode != Mode::Normal => return,
         (None, _) => {
-            let mut keys = Vec::with_capacity(12);
+            let mut keys = Vec::with_capacity(14);
+            if app.is_selecting() {
+                let batch = app.batch_selected();
+                let any_open = batch.iter().any(|m| m.status != Status::Done);
+                let any_unlinked = batch
+                    .iter()
+                    .any(|m| m.status != Status::Done && !is_linear_linked(m));
+                keys.push(hint_item("v", "cancel", Some(Shortcut::ToggleSelect)));
+                keys.push(hint_item("j/k", "select", None));
+                if any_open {
+                    keys.extend([
+                        hint_item("d", "done", Some(Shortcut::Done)),
+                        hint_item("x", "dismiss", Some(Shortcut::Dismiss)),
+                        hint_item(
+                            "l",
+                            if any_unlinked { "linear" } else { "unlink" },
+                            Some(Shortcut::Linear),
+                        ),
+                    ]);
+                }
+                if !batch.is_empty() {
+                    keys.push(hint_item("f", "forward", Some(Shortcut::Forward)));
+                    keys.push(hint_item(
+                        "ctrl-y",
+                        "copy prompt",
+                        Some(Shortcut::CopyPrompt),
+                    ));
+                }
+                keys.push(hint_item(
+                    "a",
+                    if app.show_all { "pending" } else { "all" },
+                    Some(Shortcut::ToggleAll),
+                ));
+                keys.push(hint_item("q", "quit", Some(Shortcut::Quit)));
+                let hit_origin = hits.map(|h| (area.x, area.y, h));
+                frame.render_widget(shortcuts(&keys, area.width, hit_origin), area);
+                return;
+            }
             let open = selected.filter(|m| m.status != Status::Done);
+            let linked = selected.is_some_and(is_linear_linked);
+            if linked {
+                keys.push(hint_item("l", "unlink", Some(Shortcut::Linear)));
+            }
             if open.is_some_and(|m| !m.questions.is_empty()) {
                 keys.push(hint_item("enter", "answer", Some(Shortcut::Answer)));
             }
@@ -779,6 +889,15 @@ fn render_footer(
                 if app.show_all { "pending" } else { "all" },
                 Some(Shortcut::ToggleAll),
             ));
+            if open.is_some()
+                && !linked
+                && (app.linear_configured || selected.is_some_and(|m| m.linear.is_some()))
+            {
+                keys.push(hint_item("l", "linear", Some(Shortcut::Linear)));
+            }
+            if app.visible().len() > 1 {
+                keys.push(hint_item("v", "select", Some(Shortcut::ToggleSelect)));
+            }
             keys.push(hint_item("q", "quit", Some(Shortcut::Quit)));
             let hit_origin = hits.map(|h| (area.x, area.y, h));
             frame.render_widget(shortcuts(&keys, area.width, hit_origin), area);
@@ -802,71 +921,155 @@ fn popup(area: Rect, height: u16) -> Rect {
 fn render_confirmation(frame: &mut Frame, app: &App, pending: &Confirmation, hits: &mut HitMap) {
     let screen = frame.area();
     let width = popup(screen, 1).width.saturating_sub(2);
-    let Some(message) = app
-        .message(&pending.id)
-        .filter(|m| m.version == pending.version)
-    else {
-        let area = popup(screen, 3);
-        hits.click(screen, Target::CloseConfirmation);
-        frame.render_widget(Clear, area);
-        frame.render_widget(
-            Paragraph::new("Message changed. Esc to go back.").block(panel(" Cancelled ")),
-            area,
-        );
-        return;
-    };
-    let (action, warning) = match &pending.action {
-        Closing::Done => {
-            let warning = if message
-                .review
-                .as_ref()
-                .and_then(ReviewRequest::terminal)
-                .is_some()
-            {
-                "Marking done won't send answers to the review agent."
-            } else if message.answers.is_empty() {
-                "This closes the message without sending any answers."
-            } else {
-                "Only saved answers will be included."
+    let lines = match &pending.target {
+        ConfirmTarget::Single { id, version } => {
+            let Some(message) = app.message(id).filter(|m| m.version == *version) else {
+                let area = popup(screen, 3);
+                hits.click(screen, Target::CloseConfirmation);
+                frame.render_widget(Clear, area);
+                frame.render_widget(
+                    Paragraph::new("Message changed. Esc to go back.").block(panel(" Cancelled ")),
+                    area,
+                );
+                return;
             };
-            ("Mark done?".to_owned(), warning)
-        }
-        Closing::Dismiss => (
-            "Dismiss?".into(),
-            "Dismissal sends no answers, even those already saved.",
-        ),
-        Closing::Review => (
-            "Start review?".into(),
-            "The review can close this message without sending your answers.",
-        ),
-        Closing::Partial(answers) => (
-            "Finish with unanswered questions?".into(),
-            if answers.is_empty() {
-                "This closes the message without sending any answers."
+            if matches!(pending.action, Closing::UnlinkLinear) {
+                let key = message
+                    .linear
+                    .as_ref()
+                    .map(|l| clean(&l.identifier))
+                    .unwrap_or_else(|| "issue".to_string());
+                vec![
+                    Line::raw(format!("Unlink {key} from Linear?"))
+                        .yellow()
+                        .bold(),
+                    Line::raw(title_line(&message.title)),
+                    Line::raw(
+                        "Unlinking stops watching the Linear issue and sets its status to Canceled.",
+                    ),
+                ]
             } else {
-                "Only the answers you've given will be included."
-            },
-        ),
+                let (action, warning) = match &pending.action {
+                    Closing::Done => {
+                        let warning = if message
+                            .review
+                            .as_ref()
+                            .and_then(ReviewRequest::terminal)
+                            .is_some()
+                        {
+                            "Marking done won't send answers to the review agent."
+                        } else if message.answers.is_empty() {
+                            "This closes the message without sending any answers."
+                        } else {
+                            "Only saved answers will be included."
+                        };
+                        ("Mark done?".to_owned(), warning)
+                    }
+                    Closing::Dismiss => (
+                        "Dismiss?".into(),
+                        "Dismissal sends no answers, even those already saved.",
+                    ),
+                    Closing::Review => (
+                        "Start review?".into(),
+                        "The review can close this message without sending your answers.",
+                    ),
+                    Closing::Partial(answers) => (
+                        "Finish with unanswered questions?".into(),
+                        if answers.is_empty() {
+                            "This closes the message without sending any answers."
+                        } else {
+                            "Only the answers you've given will be included."
+                        },
+                    ),
+                    Closing::UnlinkLinear => unreachable!("handled above"),
+                };
+                let unsaved = message
+                    .questions
+                    .iter()
+                    .filter(|q| {
+                        !message.answers.iter().any(|a| a.question == q.id)
+                            && !matches!(&pending.action, Closing::Partial(answers) if answers.iter().any(|a| a.question == q.id))
+                    })
+                    .count();
+                let mut lines = vec![
+                    Line::raw(action).yellow().bold(),
+                    Line::raw(title_line(&message.title)),
+                ];
+                if unsaved > 0 {
+                    lines.push(
+                        Line::raw(format!(
+                            "{unsaved} of {} unanswered",
+                            message.questions.len()
+                        ))
+                        .yellow(),
+                    );
+                }
+                lines.push(Line::raw(warning));
+                lines.push(Line::raw("You can't answer after the message is done.").bold());
+                lines
+            }
+        }
+        ConfirmTarget::Batch(targets) => {
+            let mut messages = Vec::with_capacity(targets.len());
+            for (id, version) in targets {
+                let Some(message) = app.message(id).filter(|m| m.version == *version) else {
+                    let area = popup(screen, 3);
+                    hits.click(screen, Target::CloseConfirmation);
+                    frame.render_widget(Clear, area);
+                    frame.render_widget(
+                        Paragraph::new("Messages changed. Esc to go back.")
+                            .block(panel(" Cancelled ")),
+                        area,
+                    );
+                    return;
+                };
+                messages.push(message);
+            }
+            let count = messages.len();
+            match &pending.action {
+                Closing::UnlinkLinear => {
+                    let heading = if count == 1 {
+                        let key = messages[0]
+                            .linear
+                            .as_ref()
+                            .map(|l| clean(&l.identifier))
+                            .unwrap_or_else(|| "issue".to_string());
+                        format!("Unlink {key} from Linear?")
+                    } else {
+                        format!("Unlink {count} messages from Linear?")
+                    };
+                    vec![
+                        Line::raw(heading).yellow().bold(),
+                        Line::raw(
+                            "Unlinking stops watching the Linear issues and sets their status to Canceled.",
+                        ),
+                    ]
+                }
+                Closing::Done | Closing::Dismiss => {
+                    let with_questions =
+                        messages.iter().filter(|m| !m.questions.is_empty()).count();
+                    let heading = match (&pending.action, count) {
+                        (Closing::Done, 1) => "Mark done?".to_string(),
+                        (Closing::Done, n) => format!("Mark {n} messages done?"),
+                        (_, 1) => "Dismiss?".to_string(),
+                        (_, n) => format!("Dismiss {n} messages?"),
+                    };
+                    let warning = if matches!(pending.action, Closing::Done) {
+                        "Open questions on these messages will close without new answers."
+                    } else {
+                        "Dismissal sends no answers, even those already saved."
+                    };
+                    vec![
+                        Line::raw(heading).yellow().bold(),
+                        Line::raw(format!("{with_questions} of {count} have questions")).yellow(),
+                        Line::raw(warning),
+                        Line::raw("You can't answer after messages are done.").bold(),
+                    ]
+                }
+                Closing::Review | Closing::Partial(_) => unreachable!("not batch closings"),
+            }
+        }
     };
-    let unsaved = message.questions.iter().filter(|q| {
-        !message.answers.iter().any(|a| a.question == q.id)
-            && !matches!(&pending.action, Closing::Partial(answers) if answers.iter().any(|a| a.question == q.id))
-    }).count();
-    let mut lines = vec![
-        Line::raw(action).yellow().bold(),
-        Line::raw(title_line(&message.title)),
-    ];
-    if unsaved > 0 {
-        lines.push(
-            Line::raw(format!(
-                "{unsaved} of {} unanswered",
-                message.questions.len()
-            ))
-            .yellow(),
-        );
-    }
-    lines.push(Line::raw(warning));
-    lines.push(Line::raw("You can't answer after the message is done.").bold());
     let inset = u16::from(width >= 40);
     let body = Paragraph::new(lines).wrap(Wrap { trim: true });
     let rows = body.line_count(width - 2 * inset);

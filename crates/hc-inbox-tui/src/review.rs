@@ -1,9 +1,9 @@
 //! Review requests, handed to plannotator-tui's hc launchers.
 //!
-//! `plannotator-tui hc open|review|last` start the review in a terminal of its own and exit as
+//! `plannotator-tui hc open|review` start the review in a terminal of its own and exit as
 //! soon as it is on screen, printing nothing. Only `hc open --gate --result-file` reports how the
 //! review ended, by writing a JSON record to that file when it does. So a file review is waited
-//! on through its result file, and a diff or last review is done once its launcher succeeds: the
+//! on through its result file, and a diff review is done once its launcher succeeds: the
 //! review sends its feedback straight to the agent in `terminal`.
 
 use std::io;
@@ -75,16 +75,6 @@ pub fn launch(request: &ReviewRequest, result_file: &Path, own_terminal: Option<
             args.push("--gate".into());
             if let Some(target) = target {
                 args.extend(["--terminal".into(), target.to_string()]);
-            }
-            None
-        }
-        ReviewRequest::Last { session, .. } => {
-            args.push("last".into());
-            if let Some(target) = target {
-                args.extend(["--terminal".into(), target.to_string()]);
-            }
-            if let Some(session) = session {
-                args.extend(["--session".into(), session.clone()]);
             }
             None
         }
@@ -215,7 +205,7 @@ pub enum Outcome {
     Nothing,
 }
 
-/// `decision` is `None` when the review reports none (diff and last reviews). When `direct`,
+/// `decision` is `None` when the review reports none (diff reviews). When `direct`,
 /// the review delivered its feedback to the agent itself and the message only records that the
 /// review happened.
 pub fn outcome(decision: Option<&Decision>, direct: bool) -> Outcome {
@@ -445,21 +435,6 @@ mod tests {
             assert_eq!(diff.args, expected);
             assert_eq!(diff.result_file, None, "hc review reports no decision");
         }
-    }
-
-    #[test]
-    fn a_last_review_takes_no_gate() {
-        let last = launch(
-            &request(json!({ "kind": "last", "terminal": "t12", "session": "/s.jsonl" })),
-            Path::new("/tmp/r/result.json"),
-            Some("t7"),
-        );
-        assert_eq!(
-            last.args,
-            strings(&["hc", "last", "--terminal", "t12", "--session", "/s.jsonl"])
-        );
-        assert_eq!(last.result_file, None);
-        assert_eq!(last.terminal.as_deref(), Some("t12"));
     }
 
     #[test]

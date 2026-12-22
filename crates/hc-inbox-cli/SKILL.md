@@ -89,15 +89,16 @@ The person reviews it in plannotator-tui:
 hc-inbox-cli publish --to user --status pending --title "Review the plan" --review-file plan.md
 hc-inbox-cli publish --to user --status pending --title "Review my change" --review-diff
 hc-inbox-cli publish --to user --status pending --title "Review the branch" --review-diff --base main
-hc-inbox-cli publish --to user --status pending --title "Review my last turn" --review-last
 ```
 
 `--review-diff` reviews the uncommitted changes of the repository your terminal
 (`$HC_TERMINAL_ID`) is working in; follow it with `--base REF`, `--commit SHA`, `--pr N`,
-`--staged` or `--unstaged` to review something else. Diff and last-turn reviews need
-`$HC_TERMINAL_ID`, and their feedback is sent straight to that terminal. The inbox sends
-you nothing more for them, except a reply with `resolution` `dismissed` when the person
-dismisses the request instead of reviewing.
+`--staged` or `--unstaged` to review something else. Diff reviews need `$HC_TERMINAL_ID`;
+in plannotator-tui their feedback goes straight to that terminal, and the inbox sends you
+nothing more except a reply with `resolution` `dismissed` when the person dismisses the
+request instead of reviewing (when reviewed in Linear instead, document comments and the
+resolution come back as inbox replies). For a summary or walkthrough of your work, write
+a Markdown file and pass `--review-file`.
 
 A file review's result comes back to you as reply lines, like an answer. A request for
 changes is a reply with the annotations in `text` and no `resolution`: the message stays

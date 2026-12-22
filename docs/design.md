@@ -38,7 +38,9 @@ to them, which the TUI needs anyway.
 
 Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `events` (seq → event), `idempotency`
 (publish key → message id), `feeds` (feed name → checkpoint), `feed_items` ((feed name, item id) → message id, for
-replay protection), `deliveries` (sequence number → a message or reply waiting to reach one address, for retries), `meta` (schema
+replay protection), `deliveries` (sequence number → a message or reply waiting to reach one address, for retries),
+`linear_tickets` (message id → tracked Linear ticket and comment/document ids), `linear_by_issue` (Linear issue id →
+message id), `meta` (schema
 version, the last event's sequence number once a [purge](#retention) removed events, and when the last purge ran). A change writes the
 message, its `by_status` entry and its event in one transaction; a feed item also writes its item id and the feed's
 checkpoint in that transaction. The server refuses to open a database with a schema version other than its own; until
@@ -71,11 +73,13 @@ already keeps its bots.
 | `PATCH /v1/messages/{id}`        | Update (below). Requires `if_version`; a stale version gets 409.       |
 | `POST /v1/messages/{id}/answers` | Answer questions, optionally finishing the message, or dismiss it      |
 | `POST /v1/messages/{id}/replies` | Add a reply to the thread, delivered to the sender and the subscribers |
+| `POST /v1/messages/{id}/linear`  | Triage in Linear (creates or reuses the issue in Triage, starts watching) |
+| `DELETE /v1/messages/{id}/linear?if_version=` | Unlink from Linear (stops watching and marks the issue Canceled) |
 | `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
-| `GET /v1/health`                 | Version and counts                                                     |
+| `GET /v1/health`                 | Version, counts and whether Linear integration is configured           |
 
-Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 410, 415 (no JSON content type) or 422
-(invalid values). A publish body with a key it doesn't know, or a list with an unknown query parameter, is malformed
+Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 410, 415 (no JSON content type), 422
+(invalid values) or 502 (Linear API failure). A publish body with a key it doesn't know, or a list with an unknown query parameter, is malformed
 (400) rather than having the key dropped, so an obsolete or misspelled `subscribers` can't send the message through the
 forward rules instead. A 409 also carries `current`, the message as it is now, so a client can show what changed and
 retry. A publish that creates a message answers 201; a retry with a known `idempotency_key` answers 200 with the message
@@ -115,8 +119,9 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
   }],
   "answers": [{ "question": "q1", "selected": ["Roll back"], "other": null, "note": "after 5pm" }],
   "review": { "kind": "diff", "repo": "/path/to/repo", "base": "main", "terminal": "t12" },  // optional, see below
+  "linear": { "id": "…", "identifier": "ENG-123", "url": "https://linear.app/…", "linked": true }, // optional
   "resolution": null,             // done: answered | dismissed (older messages may have forwarded)
-  "history": [ /* events: created, updated, forwarded, answered, replied, delivered */ ],
+  "history": [ /* events: created, updated, forwarded, answered, replied, linear, delivered */ ],
   "created": "…", "updated": "…"
 }
 ```
@@ -202,7 +207,7 @@ request each send a reply with only the `resolution`. Subscribers asked to hear 
 reply.
 
 Only what the user decides is an answer. The TUI marks a message done on its own when plannotator-tui answers the
-review's agent itself (a review request with a `terminal`, below), and for a diff or last review it does so as soon as
+review's agent itself (a review request with a `terminal`, below), and for a diff review it does so as soon as
 the review opens, before the user has decided anything. It closes those with a `PATCH` (`done`, `answered`), so nobody
 is sent a reply that would read as the user's answer, and a question on the same message isn't reported answered.
 A TUI from before that sent an answer in its place, one that answers nothing and has `done`, and a TUI left running
@@ -229,12 +234,12 @@ one of them:
 | ------- | ---------------------------------------------------------- | --------------------------------------------------------- |
 | `file`  | `path` (a file or folder)                                  | `plannotator-tui hc open <path> --gate --result-file <tmp>` |
 | `diff`  | `terminal`, one of `base`, `commit`, `pr`, `staged`, `unstaged`, `uncommitted`, optional `repo` | `plannotator-tui hc review <scope> --gate --terminal <t>`; no scope for `uncommitted` |
-| `last`  | `terminal`, optional `session` (a transcript)              | `plannotator-tui hc last --terminal <t> [--session …]`    |
 
-`terminal` is the agent waiting on the review, usually the sender. `diff` and `last` require it, and the server refuses
-a request without it (422, at publish and in `set_review`): plannotator-tui reviews the repository or transcript of the
-program in that terminal, so without one there is nothing to review. `diff`'s `repo` is informational. A `file` request
-may leave `terminal` out. The TUI passes it as
+`terminal` is the agent waiting on the review, usually the sender. `diff` requires it, and the server refuses
+a request without it (422, at publish and in `set_review`): plannotator-tui reviews the repository of the
+program in that terminal, so without one there is nothing to review. `diff`'s `repo` is used when generating a patch for
+Linear and is informational in plannotator-tui. A `file` request
+may leave `terminal` out. Agents that want a summary or walkthrough reviewed prepare a Markdown file and use `file`. The TUI passes `terminal` as
 `--terminal`, so plannotator-tui delivers the feedback straight to that agent, and the server only records that the
 review happened and marks the message done: a `PATCH`, which sends no reply. Without a `terminal`, the result
 (approval and annotations) becomes the answer: approved → done, with the annotations sent first as a reply; changes requested → a reply with the annotations,
@@ -242,22 +247,21 @@ and the message stays pending until its sender publishes a new version. Both rep
 sender and the subscribers: the agent that asked for the review is sent the annotations, then the reply that finishes
 the message.
 
-An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md`,
-`--review-diff [--base main | --commit SHA | --pr N | --staged | --unstaged]` or `--review-last`. The last two fill in
-`terminal` from `$HC_TERMINAL_ID` and fail without it; `--review-diff` also records the folder as `repo`. A bare `--review-diff` asks for the
+An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md` or
+`--review-diff [--base main | --commit SHA | --pr N | --staged | --unstaged]`. `--review-diff` fills in
+`terminal` from `$HC_TERMINAL_ID`, fails without it, and records the folder as `repo`. A bare `--review-diff` asks for the
 `uncommitted` scope, what plannotator-tui reviews when given none. A message with no request opens as a `file` review of its body and payload: a markdown file of the title on one line, a
 `Payload` section and then the body (under `Body` when a payload comes first), with the payload and a body that is a
 JSON object or array each pretty-printed in a `json` code block. The body comes last, so Markdown it leaves open, such
 as a code fence the end of the file closes, can't take in the payload.
 
-What the launchers return (checked on plannotator-tui 0.24): `hc open`, `hc review` and `hc last` start the review in
+What the launchers return (checked on plannotator-tui 0.24): `hc open` and `hc review` start the review in
 a terminal of its own (`hc run --bg --rm`), show it, and exit 0 with nothing on stdout as soon as it is on screen,
 before the review ends. Only `hc open --gate --result-file` reports a decision: the review writes
 `{"decision": "approved" | "annotated" | "dismissed", "feedback": …}` to the file when it ends, and nothing when it
-fails. So the TUI waits for that file after a file review (`r` again stops waiting), and marks a diff or last review
+fails. So the TUI waits for that file after a file review (`r` again stops waiting), and marks a diff review
 done as soon as its launcher succeeds, relying on the direct delivery. `hc review` takes no folder: it reviews the
-repository the `terminal`'s foreground program is in, which is why a diff request needs a `terminal` and its `repo` is
-only informational and the TUI starts every launcher in its own folder. The TUI also refuses to open a diff or last
+repository the `terminal`'s foreground program is in, which is why a diff request needs a `terminal` and the TUI starts every launcher in its own folder. The TUI also refuses to open a diff
 request without one. It starts each launcher without `HC_TERMINAL_ID`, so the review terminal has no parent and outlives
 the inbox terminal; a file request without a `terminal` names the inbox's own hc terminal as its target and still
 reports through the result file. A review whose result the inbox records takes effect only while the inbox is running.
@@ -326,8 +330,9 @@ The worker accepts `POST /hook/{channel}` and keeps each body in a SQLite-backed
 acknowledges it, then deletes it. Unacknowledged items expire after 14 days. Bodies over 512 KiB are refused,
 and bodies must be UTF-8 text: any other is refused, never stored or altered.
 
-Each channel has its own verification: a shared bearer token, or an HMAC-SHA256 signature over
-`timestamp + "." + body` with configurable header names,
+Each channel has its own verification: a shared bearer token, an HMAC-SHA256 signature over
+`timestamp + "." + body` with configurable header names, or Linear's `Linear-Signature` raw-body
+HMAC-SHA256 paired with the JSON body's millisecond `webhookTimestamp`,
 with a 5-minute clock-skew limit.
 
 Channels are the `CHANNELS` variable: an object in `wrangler.toml`'s `[vars]`, or the same as JSON in
@@ -345,6 +350,10 @@ verify = "hmac"            # hex digest, optionally after "v1=" or "sha256="
 secret = "DEPLOY_KEY"
 signature_header = "X-Webhook-Signature"   # the defaults
 timestamp_header = "X-Webhook-Timestamp"   # Unix seconds
+
+[vars.CHANNELS.linear]
+verify = "linear"          # Linear-Signature hex HMAC of raw body + webhookTimestamp (ms)
+secret = "LINEAR_SECRET"
 ```
 
 A hook answers 202 with the item's `id` once it is stored; 401 when verification fails, 404 for an
@@ -470,14 +479,14 @@ model and effort with the user and creates it.
 
 ```
 hc-inbox-cli publish --title T [--body - | --file F] [--url U] [--to bot:triage [--rules]] [--question "…" --choice A --choice B]
-                     [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]
-                      | --review-last]
+                     [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]]
 hc-inbox-cli list [--status pending] [--json | --markdown]   hc-inbox-cli show <id> [--json | --markdown]
 hc-inbox-cli count --status pending
 hc-inbox-cli update <id> --status pending --add-subscriber bot:me --add-question …
 hc-inbox-cli forward <id> --to hc:t7 [--note …]
 hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done | --dismiss]
-hc-inbox-cli reply <id> --text …                    hc-inbox-cli watch [--status triage]  (NDJSON event stream)
+hc-inbox-cli reply <id> --text …                    hc-inbox-cli linear <id> [--unlink]
+hc-inbox-cli watch [--status triage]  (NDJSON event stream)
 hc-inbox-cli triage [--subscriber bot:triage]        (interactive: next triage message, act on it)
 hc-inbox-cli --skill                                (prints the embedded SKILL.md: how an agent uses the inbox)
 ```
@@ -494,8 +503,8 @@ health counts, so list limits don't apply. To count pending messages on another 
 
 `triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
 action per line: `d` dismiss (done, `dismissed`), `p` pending, `q` a question for the user (a prompt, then choices
-separated by commas) and pending, `f ADDRESS [NOTE]` forward without closing, `s` skip, `x` quit. A successful
-forward skips that message for the rest of the session; it still waits in triage. Each action is one `PATCH` pinned
+separated by commas) and pending, `f ADDRESS [NOTE]` forward without closing, `l` triage in Linear, `s` skip, `x` quit. A successful
+forward or Linear hand-off skips that message for the rest of the session; it still waits in triage. Each action is one `PATCH` pinned
 to the version shown; on a conflict it says what changed and shows the message again. A message a bot took between
 the list and the read (no longer in `triage`, or no longer for `--subscriber`) is passed over. It looks at
 the 1000 most recently updated messages in `triage` (the API's largest list), and says so when there are more.
@@ -505,7 +514,8 @@ the 1000 most recently updated messages in `triage` (the API's largest list), an
 ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
 the first open question, or on the first one when all are answered, of a message that is not done; `r` opens the message's review request in plannotator-tui; `f` forwards to another
-hc agent or bot; `c` opens the chat box; `d` marks done; `x` dismisses, as the user's answer (`POST /answers` with
+hc agent or bot; `c` opens the chat box; `l` triages in Linear (or unlinks a tracked Linear issue); `v` starts Vim-style
+visual selection across messages (`v` again or `Esc` cancels) to batch `d`, `x`, `l`, `f` and `Ctrl+Y`; `d` marks done; `x` dismisses, as the user's answer (`POST /answers` with
 `dismiss`), so whoever waits on the message is told (a server from before `dismiss` refuses that with 422
 `no answers`, and only then the TUI sends the `PATCH` that dismissed before, at the
 same version, which tells nobody); `p` shows the message's raw payload,
@@ -546,6 +556,9 @@ replying or changing the message. It includes no message contents and sends noth
 `pbcopy`, `clip.exe`, `wl-copy` or `xclip` locally, or terminal clipboard writes (OSC 52) over SSH or without a helper.
 
 An open message with questions asks for confirmation before `d`, `x`, or starting a review that could close it.
+A message tracked in Linear shows its issue key (`ENG-123`) in the list and detail, and asks for confirmation to unlink
+before handling it in the TUI (`enter`, `r`, `d`, `x`, or `l`); confirming tells the server to stop watching the issue
+and set its status to Canceled, and pressing `l` again later reuses that issue and moves it back to Triage.
 The answer form asks before finishing with any questions left unanswered, not when sending the last complete answer.
 `y` confirms the displayed action on that version of the message; `n` or `Esc` returns to the inbox or form
 without sending. Neither a repeated shortcut nor `Enter` confirms. A changed version
@@ -700,10 +713,47 @@ Every attempt adds a `delivered` entry to the message's history: `to`, `reply` (
 message: it keeps the message's version and its `updated` time, so a bot that reads the message it was just sent and
 updates it with `--if-version` gets no conflict from the record of that delivery. Each entry still goes out as an event.
 
+## Linear integration
+
+An optional `[linear]` table in `server.toml` lets the user triage messages in Linear instead of the terminal inbox:
+
+```toml
+[linear]
+channel = "linear"                  # hc-inbox-webhook channel carrying Linear Issue webhooks
+# feed = "webhooks"                 # optional when several websocket feeds are configured
+team = "ENG"                        # team key, name or UUID
+project = "Agent Inbox"             # optional project name, slugId or UUID
+labels = ["inbox"]                  # optional labels added alongside the message's own labels
+token_file = "~/.config/hc-inbox/linear-token"   # or token_env (default HC_INBOX_LINEAR_TOKEN)
+```
+
+Events arriving on `channel` over the `hc-inbox-webhook` websocket feed are handled by the Linear watcher rather than
+published as inbox messages, and acknowledged once processed.
+
+When the user tracks a message in Linear (`POST /v1/messages/{id}/linear`, `l` in the TUI or `hc-inbox-cli linear`):
+
+- **New issue.** Resolves `team`, its `triage` workflow state, optional `project`, and `labels` plus `message.labels`
+  (creating missing labels on the team), then creates the issue in Triage with the message's title and body. Attaches
+  `message.url` with `attachmentCreate`. Attaches `file` review requests as Linear Documents on the issue, and `diff`
+  review requests as a fenced `diff` Linear Document generated with `git diff` (or `git show` / `gh pr diff`). Posts a
+  root comment on the issue for each question. Records `linear = {id, identifier, url, linked: true}` on the message.
+  The message keeps its inbox status (so a `pending` message stays visible in the TUI with its Linear indicator) while
+  pending notifications ignore it.
+- **Unlink and re-track.** Unlinking (`DELETE /v1/messages/{id}/linear`) marks the Linear issue Canceled and sets
+  `linked = false` before releasing the issue lock, so Linear's resulting `canceled` webhook does not dismiss the inbox
+  message. Tracking the message again reuses the existing Linear issue, moves it back to Triage, posts comments for any
+  questions added meanwhile, and sets `linked = true`.
+- **Completion and cancellation.** When a watched issue transitions to a `canceled` workflow state in Linear, the
+  message is dismissed (`done`, `dismissed`), notifying its sender and subscribers. When it transitions to a `completed`
+  state, the server reads the issue's nested reply comments to extract answers to each question comment and reads inline
+  and general comments on the attached Linear Documents: if any document comment thread is unresolved, it sends those
+  comments as a reply (requesting changes), unlinks the watcher, and keeps the message `pending`; otherwise it sends any
+  resolved document notes as a reply and finishes the message as `done` (`answered`).
+
 ## Notifications
 
 Each `[[notify]]` table is a way to tell the user that messages are waiting for them. A message waits for the user
-from the moment it becomes `pending`: published as pending, routed there because no forward rule matched, or moved
+from the moment it becomes `pending` (while not actively linked in Linear): published as pending, routed there because no forward rule matched, or moved
 there by a bot or a patch. A change that leaves a pending message pending (a new title, a `set_status: pending` it
 already had) or only records a delivery doesn't restart its wait; one that moves it out of `pending` ends it, and the
 message waits afresh if it becomes pending again.
@@ -939,7 +989,7 @@ Each step is one PR to `main`, with tests and docs for what it adds.
 | 4 | `hc-inbox-webhook`: the worker, its tests under `wrangler dev` (Miniflare's workerd), deploy docs | 3 (protocol only) |
 | 5 | `hc-bot`: new, list, show, rm, send, start, stop; an example triage SOUL.md | 1 |
 | 6 | Forward rules and reply delivery (hc, bot, http), retries, `hc-inbox-cli triage` | 2, 5 |
-| 7 | `hc-inbox-tui`, with plannotator-tui file, diff and last reviews | 2 |
+| 7 | `hc-inbox-tui`, with plannotator-tui file and diff reviews | 2 |
 | 8 | Service install, release workflow (binaries, cargo-binstall), end-to-end test with a fake bot | 6, 7 |
 | 9 | Notifications: `[[notify]]` commands and Pushover when a message becomes pending | 8 |
 | 10 | Aggregated notifications: after `notify_after`, at most one of any method per `notify_interval`, with a count and the newest 3 | 9 |
@@ -949,7 +999,8 @@ After step 1, steps 2, 3 and 5 can run in parallel; 4 follows 3 and 7 follows 2.
 
 ## Left out
 
-Integrations with particular services live in bots (a SOUL.md plus the agent's MCP servers), not in server code. The
-exceptions are the [notifications](#notifications) that tell the user something waits for them: a command, or Pushover.
+Service-specific triage logic lives in bots (a SOUL.md plus the agent's MCP servers), except for the optional
+[Linear integration](#linear-integration) and the [notifications](#notifications) that tell the user something waits
+for them (a command, or Pushover).
 Multiple users are out of scope: one person. Each server serves its own machine. The CLI and TUI use one
 configured server at a time; they neither forward commands to other machines nor merge inboxes. Feeds may be remote.

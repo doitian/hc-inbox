@@ -112,6 +112,14 @@ pub struct ReplyRequest {
     pub answers: Vec<Answer>,
 }
 
+/// `POST /v1/messages/{id}/linear` and the query of `DELETE /v1/messages/{id}/linear`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinearRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_version: Option<u64>,
+}
+
 /// The query of `GET /v1/events`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventsQuery {
@@ -156,6 +164,9 @@ pub struct Health {
     pub version: String,
     pub last_seq: u64,
     pub counts: Counts,
+    /// Whether Linear integration is configured on the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linear: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

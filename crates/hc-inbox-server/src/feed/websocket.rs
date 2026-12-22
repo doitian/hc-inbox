@@ -146,11 +146,13 @@ impl Connection {
                         Value::String(text) => text,
                         other => other.to_string(),
                     };
+                    let channel = channel.filter(|c| !c.is_empty());
                     return Ok(Some(Item {
                         text,
                         id: id.filter(|id| !id.is_empty()),
                         checkpoint: Some(seq.to_string()),
-                        labels: channel.into_iter().filter(|c| !c.is_empty()).collect(),
+                        labels: channel.iter().cloned().collect(),
+                        channel,
                         ack: Some(seq),
                     }));
                 }
@@ -180,11 +182,13 @@ fn whole_frame(text: &str) -> Option<Item> {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     };
+    let channel = string("channel");
     Some(Item {
         text: text.to_string(),
         id: string("id"),
         checkpoint: Some(seq.to_string()),
-        labels: string("channel").into_iter().collect(),
+        labels: channel.iter().cloned().collect(),
+        channel,
         ack: Some(seq),
     })
 }

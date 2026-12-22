@@ -12,6 +12,7 @@ pub const MAX_SKEW: i64 = 5 * 60;
 
 pub const DEFAULT_SIGNATURE_HEADER: &str = "X-Webhook-Signature";
 pub const DEFAULT_TIMESTAMP_HEADER: &str = "X-Webhook-Timestamp";
+pub const DEFAULT_LINEAR_SIGNATURE_HEADER: &str = "Linear-Signature";
 
 /// The `CHANNELS` setting: channel name → its verification.
 #[derive(Debug, Default, Deserialize)]
@@ -91,6 +92,13 @@ pub enum Channel {
         #[serde(default = "timestamp_header")]
         timestamp_header: String,
     },
+    /// Linear's hex HMAC-SHA256 of the raw body in `signature_header`, with the Unix time in
+    /// milliseconds in the JSON body's `webhookTimestamp` field.
+    Linear {
+        secret: String,
+        #[serde(default = "linear_signature_header")]
+        signature_header: String,
+    },
 }
 
 fn authorization() -> String {
@@ -103,6 +111,10 @@ fn signature_header() -> String {
 
 fn timestamp_header() -> String {
     DEFAULT_TIMESTAMP_HEADER.to_string()
+}
+
+fn linear_signature_header() -> String {
+    DEFAULT_LINEAR_SIGNATURE_HEADER.to_string()
 }
 
 /// Why a webhook was refused, said to its sender.
@@ -130,7 +142,9 @@ impl Refusal {
 impl Channel {
     pub fn secret_name(&self) -> &str {
         match self {
-            Self::Bearer { secret, .. } | Self::Hmac { secret, .. } => secret,
+            Self::Bearer { secret, .. }
+            | Self::Hmac { secret, .. }
+            | Self::Linear { secret, .. } => secret,
         }
     }
 
@@ -187,6 +201,34 @@ impl Channel {
                 mac.verify_slice(&expected)
                     .map_err(|_| Refusal::BadSignature)
             }
+            Self::Linear {
+                signature_header, ..
+            } => {
+                let signature = header(signature_header).ok_or(Refusal::MissingCredentials)?;
+                let signature = signature.trim();
+                let hex = signature.split_once('=').map_or(signature, |(_, hex)| hex);
+                let expected = decode_hex(hex).ok_or(Refusal::BadSignature)?;
+                let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+                    .expect("HMAC takes a key of any length");
+                mac.update(body);
+                mac.verify_slice(&expected)
+                    .map_err(|_| Refusal::BadSignature)?;
+
+                #[derive(Deserialize)]
+                struct Envelope {
+                    #[serde(rename = "webhookTimestamp")]
+                    webhook_timestamp: i64,
+                }
+                let envelope: Envelope =
+                    serde_json::from_slice(body).map_err(|_| Refusal::BadTimestamp)?;
+                if envelope.webhook_timestamp <= 0 {
+                    return Err(Refusal::BadTimestamp);
+                }
+                if (now.saturating_mul(1000) - envelope.webhook_timestamp).abs() > MAX_SKEW * 1000 {
+                    return Err(Refusal::StaleTimestamp);
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -229,6 +271,18 @@ pub fn sign(secret: &str, timestamp: &str, body: &[u8]) -> String {
         .collect()
 }
 
+/// The hex signature [`Channel::Linear`] expects over the raw body, for senders and tests.
+pub fn sign_linear(secret: &str, body: &[u8]) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes a key of any length");
+    mac.update(body);
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,7 +305,8 @@ mod tests {
                 "forge": { "verify": "bearer", "secret": "FORGE_TOKEN", "header": "X-Forge-Token" },
                 "deploys": { "verify": "hmac", "secret": "DEPLOY_KEY" },
                 "alerts": { "verify": "hmac", "secret": "ALERT_KEY",
-                            "signature_header": "X-Sig", "timestamp_header": "X-Time" }
+                            "signature_header": "X-Sig", "timestamp_header": "X-Time" },
+                "linear": { "verify": "linear", "secret": "LINEAR_SECRET" }
             }"#,
         )
         .unwrap()
@@ -276,6 +331,13 @@ mod tests {
             })
         );
         assert_eq!(channels.get("alerts").unwrap().secret_name(), "ALERT_KEY");
+        assert_eq!(
+            channels.get("linear"),
+            Some(&Channel::Linear {
+                secret: "LINEAR_SECRET".into(),
+                signature_header: DEFAULT_LINEAR_SIGNATURE_HEADER.into(),
+            })
+        );
         assert_eq!(channels.get("nope"), None);
     }
 
@@ -465,5 +527,57 @@ mod tests {
         assert!(same_secret("abc", "abc"));
         assert!(!same_secret("abc", "abcd"));
         assert!(!same_secret("", "abc"));
+    }
+
+    #[test]
+    fn linear_checks_raw_body_signature_and_webhook_timestamp() {
+        let linear = channels().get("linear").unwrap().clone();
+        let payload = |ms: i64| {
+            format!(r#"{{"action":"update","type":"Issue","webhookTimestamp":{ms}}}"#).into_bytes()
+        };
+        let now_ms = NOW * 1000;
+        let body = payload(now_ms);
+        let sig = sign_linear("lin-secret", &body);
+        let check = |pairs: &[(&str, &str)], body: &[u8]| {
+            linear.verify("lin-secret", headers(pairs), body, NOW)
+        };
+        assert_eq!(check(&[("linear-signature", &sig)], &body), Ok(()));
+        assert_eq!(
+            check(&[("Linear-Signature", &sig.to_uppercase())], &body),
+            Ok(())
+        );
+        assert_eq!(check(&[], &body), Err(Refusal::MissingCredentials));
+        assert_eq!(
+            check(&[("Linear-Signature", "zz")], &body),
+            Err(Refusal::BadSignature)
+        );
+        assert_eq!(
+            linear.verify("wrong", headers(&[("Linear-Signature", &sig)]), &body, NOW),
+            Err(Refusal::BadSignature)
+        );
+
+        let edge_ok = payload(now_ms - MAX_SKEW * 1000);
+        let edge_sig = sign_linear("lin-secret", &edge_ok);
+        assert_eq!(check(&[("Linear-Signature", &edge_sig)], &edge_ok), Ok(()));
+
+        let stale = payload(now_ms - MAX_SKEW * 1000 - 1);
+        let stale_sig = sign_linear("lin-secret", &stale);
+        assert_eq!(
+            check(&[("Linear-Signature", &stale_sig)], &stale),
+            Err(Refusal::StaleTimestamp)
+        );
+
+        for bad_body in [
+            b"{}".as_slice(),
+            br#"{"webhookTimestamp":"nope"}"#.as_slice(),
+            br#"{"webhookTimestamp":0}"#.as_slice(),
+            b"not json".as_slice(),
+        ] {
+            let bad_sig = sign_linear("lin-secret", bad_body);
+            assert_eq!(
+                check(&[("Linear-Signature", &bad_sig)], bad_body),
+                Err(Refusal::BadTimestamp)
+            );
+        }
     }
 }

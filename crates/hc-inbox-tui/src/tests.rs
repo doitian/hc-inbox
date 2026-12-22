@@ -827,7 +827,7 @@ fn a_terminal_review_finishes_with_the_saved_answers_in_both_visiting_orders() {
                 { "id": "q1", "prompt": "Roll back?", "choices": ["Roll back", "Wait"], "recommended": "Wait" },
                 { "id": "q2", "prompt": "Why?" }
             ],
-            "review": { "kind": "last", "terminal": "t12" }
+            "review": { "kind": "diff", "uncommitted": true, "terminal": "t12" }
         }),
     );
 
@@ -3204,4 +3204,158 @@ fn mouse_handles_sending_forms_done_questions_and_stale_confirmations() {
     assert!(screen(&app).contains("Message changed. Esc to go back."));
     click_text(&mut app, "Message changed");
     assert!(app.confirmation.is_none());
+}
+
+#[test]
+fn linear_tracked_messages_show_indicator_and_require_unlink_before_handling() {
+    let mut app = app_with(vec![rollback()]);
+    app.update(Update::LinearAvailable(true));
+
+    let track_job = job(press(&mut app, "l"));
+    assert_eq!(track_job.id, "m1");
+    assert_eq!(track_job.request, Request::LinearTrack { if_version: 4 });
+
+    let mut tracked = rollback();
+    tracked.version = 5;
+    tracked.linear = Some(hc_inbox_proto::LinearIssue {
+        id: "iss-1".into(),
+        identifier: "ENG-42".into(),
+        url: "https://linear.app/example/issue/ENG-42".into(),
+        linked: true,
+    });
+    app.update(Update::Saved {
+        label: track_job.label,
+        message: Box::new(tracked.clone()),
+        ticket: None,
+    });
+    assert_eq!(
+        app.notice.as_ref().unwrap().text,
+        "Tracked in Linear as ENG-42"
+    );
+    press(&mut app, "\x1b");
+
+    let rendered = screen(&app);
+    assert!(rendered.contains("ENG-42"), "{rendered}");
+    assert!(rendered.contains("Linear ENG-42 (tracked)"), "{rendered}");
+    assert!(rendered.contains("l unlink"), "{rendered}");
+
+    for attempt in ["\n", "r", "d", "x", "l"] {
+        assert!(press(&mut app, attempt).is_none(), "blocked on {attempt:?}");
+        let confirm = screen(&app);
+        assert!(
+            confirm.contains("Unlink ENG-42 from Linear?"),
+            "{attempt:?}: {confirm}"
+        );
+        press(&mut app, "n");
+        assert!(app.confirmation.is_none());
+    }
+
+    assert!(press(&mut app, "d").is_none());
+    let unlink_job = job(press(&mut app, "y"));
+    assert_eq!(unlink_job.id, "m1");
+    assert_eq!(unlink_job.request, Request::LinearUnlink { if_version: 5 });
+
+    let mut unlinked = tracked;
+    unlinked.version = 6;
+    unlinked.linear.as_mut().unwrap().linked = false;
+    app.update(Update::Saved {
+        label: unlink_job.label,
+        message: Box::new(unlinked),
+        ticket: None,
+    });
+    press(&mut app, "\x1b");
+    let after = screen(&app);
+    assert!(after.contains("Linear ENG-42 (unlinked)"), "{after}");
+    assert!(after.contains("l track again"), "{after}");
+
+    press(&mut app, "\n");
+    assert!(matches!(app.mode, Mode::Answer(_)));
+    press(&mut app, "\x1b");
+
+    let retrack_job = job(press(&mut app, "l"));
+    assert_eq!(retrack_job.request, Request::LinearTrack { if_version: 6 });
+}
+
+#[test]
+fn vim_visual_selection_toggles_with_v_and_batches_actions() {
+    let m1 = message("m1", "2026-01-02T03:03:00Z", json!({ "version": 1 }));
+    let m2 = message("m2", "2026-01-02T03:02:00Z", json!({ "version": 2 }));
+    let m3 = message("m3", "2026-01-02T03:01:00Z", json!({ "version": 3 }));
+    let mut app = app_with(vec![m1, m2, m3]);
+
+    assert!(!app.is_selecting());
+    press(&mut app, "v");
+    assert!(app.is_selecting());
+    press(&mut app, "j");
+    assert_eq!(app.selected_range(), Some(0..=1));
+    let rendered = screen(&app);
+    assert!(rendered.contains("Pending (3 · 2 selected)"), "{rendered}");
+    assert!(rendered.contains("● title m1"), "{rendered}");
+    assert!(rendered.contains("● title m2"), "{rendered}");
+    assert!(!rendered.contains("● title m3"), "{rendered}");
+
+    // v again aborts selection.
+    press(&mut app, "v");
+    assert!(!app.is_selecting());
+    assert_eq!(app.selected_range(), None);
+
+    // Batch dismiss from m2 down to m3.
+    press(&mut app, "vj");
+    assert_eq!(app.selected_range(), Some(1..=2));
+    let dismiss_job = job(press(&mut app, "x"));
+    assert!(!app.is_selecting(), "action exits visual selection");
+    assert_eq!(
+        dismiss_job.request,
+        Request::Batch {
+            items: vec![
+                ("m2".into(), Request::Dismiss { if_version: 2 }),
+                ("m3".into(), Request::Dismiss { if_version: 3 }),
+            ]
+        }
+    );
+
+    // Batch track in Linear across all 3 with G.
+    press(&mut app, "gvG");
+    assert_eq!(app.selected_range(), Some(0..=2));
+    let linear_job = job(press(&mut app, "l"));
+    assert_eq!(
+        linear_job.request,
+        Request::Batch {
+            items: vec![
+                ("m1".into(), Request::LinearTrack { if_version: 1 }),
+                ("m2".into(), Request::LinearTrack { if_version: 2 }),
+                ("m3".into(), Request::LinearTrack { if_version: 3 }),
+            ]
+        }
+    );
+
+    // Batch copy prompt lists every selected id.
+    press(&mut app, "gvj");
+    let Some(Effect::CopyPrompt(prompt)) = app.handle_key(ctrl('y')) else {
+        panic!("expected batch prompt");
+    };
+    assert!(prompt.contains("m1, m2"), "{prompt}");
+
+    // Batch forward sends to chosen recipient for every selected message.
+    press(&mut app, "gvj");
+    assert!(matches!(press(&mut app, "f"), Some(Effect::LoadAgents)));
+    app.update(Update::Agents(Ok(chat_agents())));
+    press(&mut app, "\n");
+    let fwd_job = job(press(&mut app, "Please check\n"));
+    assert!(matches!(fwd_job.request, Request::Batch { items } if items.len() == 2));
+}
+
+#[test]
+fn batch_done_confirms_when_any_selected_message_has_questions() {
+    let q_msg = rollback();
+    let plain = message("m2", "2026-01-02T03:01:00Z", json!({ "version": 2 }));
+    let mut app = app_with(vec![q_msg, plain]);
+
+    press(&mut app, "vj");
+    assert!(press(&mut app, "d").is_none());
+    let confirm = screen(&app);
+    assert!(confirm.contains("Mark 2 messages done?"), "{confirm}");
+    assert!(confirm.contains("1 of 2 have questions"), "{confirm}");
+    let done_job = job(press(&mut app, "y"));
+    assert!(matches!(done_job.request, Request::Batch { items } if items.len() == 2));
 }

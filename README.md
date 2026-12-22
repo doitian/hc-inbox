@@ -207,6 +207,25 @@ purge_interval = "1d"
 
 See [Retention](docs/design.md#retention).
 
+### Linear
+
+An optional `[linear]` table lets you triage messages in Linear (`l` in `hc-inbox-tui` or `hc-inbox-cli linear <id>`),
+receiving issue state changes back through an `hc-inbox-webhook` channel configured with `verify = "linear"`:
+
+```toml
+[linear]
+channel = "linear"
+team = "ENG"
+project = "Agent Inbox"                         # optional
+labels = ["inbox"]                              # optional
+token_file = "~/.config/hc-inbox/linear-token"  # or token_env (default HC_INBOX_LINEAR_TOKEN)
+```
+
+Tracking creates a Linear issue in Triage with the message's title, body, URL attachment, labels, review documents
+(`--review-file` or a `git diff` patch for `--review-diff`), and a comment per question. Moving the issue to Done
+extracts answers from nested comment replies and review results from document comments; moving it to Canceled dismisses
+the message. See [Linear integration](docs/design.md#linear-integration).
+
 ### Service
 
 `hc-inbox-server service` runs the server in the background: a launchd agent on macOS, a systemd user unit on Linux,
@@ -284,6 +303,7 @@ hc-inbox-cli update $id --add-label ci --status triage
 hc-inbox-cli forward $id --to hc:t7 --note "Check the last deploy."
 hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done   # or: answer $id --dismiss
 hc-inbox-cli reply $id --text "Rolling back at 5pm."
+hc-inbox-cli linear $id                    # triage in Linear (--unlink cancels and unlinks)
 hc-inbox-cli watch --status pending        # one JSON event per line
 hc-inbox-cli triage                        # work through the triage messages yourself
 ```
@@ -293,12 +313,12 @@ Every command takes `--json`, and `hc-inbox-cli <command> --help` lists its flag
 `--question` before them. `update` turns each flag into one `PATCH` operation, in the order given, and sends the
 message's current version; if the message changes in between, it says what changed and retries once. `publish --to`
 skips the forward rules unless `--rules` is given. `triage` shows the oldest message in triage and reads one action per
-line: `d` dismiss, `p` pending, `q` a question for the user, `f ADDRESS [NOTE]` forward, `s` skip, `x` quit.
+line: `d` dismiss, `p` pending, `q` a question for the user, `f ADDRESS [NOTE]` forward, `l` triage in Linear, `s` skip, `x` quit.
 Forwarding leaves the status unchanged and appends the note only to the delivered copy.
 
-Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from` overrides it. `--review-file`,
-`--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`) and `--review-last`
-attach a plannotator-tui review request; the last two need `$HC_TERMINAL_ID`, whose agent gets the feedback.
+Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from` overrides it. `--review-file` and
+`--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`)
+attach a review request; `--review-diff` needs `$HC_TERMINAL_ID`, whose agent gets the feedback in plannotator-tui.
 
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, take the answers that
 come back, triage and reply. Install it as a skill, or point an agent at the command.
@@ -397,7 +417,9 @@ pane, the top border shows the visible rows and the total. If your terminal send
 | `r`                        | Open the review request in plannotator-tui (again: stop waiting for it)  |
 | `f`                        | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
 | `c`                        | Chat with agents or bots picked with `@`                                 |
-| `Ctrl+Y`                   | Copy a prompt for an agent to check the selected message                 |
+| `l`                        | Triage in Linear, or confirm unlinking a tracked Linear issue            |
+| `v`                        | Start Vim-style selection for batch actions (`v` or `Esc` cancels)       |
+| `Ctrl+Y`                   | Copy a prompt for an agent to check the selected message(s)              |
 | `p`                        | Switch between the message body and raw payload                         |
 | `a`                        | Switch between pending and all messages                                 |
 | `d` / `x`                  | Mark done / dismiss; an agent waiting on an answer is told               |
@@ -419,7 +441,7 @@ Use `j`/`k` or the arrow keys for choices past `9`; `Enter` sends the answer.
 marking done, dismissing, starting a review or finishing with skipped questions. `n` or `Esc` goes back.
 To forward any message without closing it, press `f`, choose the recipient with `Enter`, type an optional note,
 then press `Enter` again to send.
-Answering the last open question without skips finishes immediately. Reviews run `plannotator-tui hc open|review|last`; see
+Answering the last open question without skips finishes immediately. Reviews run `plannotator-tui hc open|review`; see
 [Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for what happens to the message after
 each kind. A review of a message body, or of a file request without a `terminal`, opens on the inbox's own hc
 terminal, so run `hc-inbox-tui` inside hc for those. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries

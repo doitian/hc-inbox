@@ -223,11 +223,11 @@ pub fn answers(matches: &ArgMatches, flags: &AnswerFlags) -> Result<Vec<Answer>>
 #[derive(Debug, Default, Args)]
 pub struct ReviewFlags {
     /// Ask for a review of this file or folder in plannotator-tui
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["review_diff", "review_last"])]
+    #[arg(long, value_name = "PATH", conflicts_with = "review_diff")]
     pub review_file: Option<PathBuf>,
     /// Ask for a review of a diff of the repository $HC_TERMINAL_ID works in, delivered to
     /// it: the uncommitted changes, or the scope given after it
-    #[arg(long, conflicts_with = "review_last")]
+    #[arg(long)]
     pub review_diff: bool,
     /// The diff since this ref
     #[arg(
@@ -254,12 +254,6 @@ pub struct ReviewFlags {
     /// The unstaged changes
     #[arg(long, requires = "review_diff", group = "diff_scope")]
     pub unstaged: bool,
-    /// Ask for a review of the last turn of the agent in $HC_TERMINAL_ID
-    #[arg(long)]
-    pub review_last: bool,
-    /// The transcript of that agent's session
-    #[arg(long, value_name = "TRANSCRIPT", requires = "review_last")]
-    pub session: Option<String>,
 }
 
 impl ReviewFlags {
@@ -297,20 +291,6 @@ impl ReviewFlags {
                 terminal: context.terminal.clone(),
             };
             (at("review_diff"), review)
-        } else if self.review_last {
-            let terminal = context
-                .terminal
-                .clone()
-                .ok_or_else(|| anyhow!("--review-last needs $HC_TERMINAL_ID"))?;
-            let session = self.session.as_ref().map(|session| {
-                let path = Path::new(session);
-                if path.is_relative() && context.absolute(path).exists() {
-                    context.absolute(path).display().to_string()
-                } else {
-                    session.clone()
-                }
-            });
-            (at("review_last"), ReviewRequest::Last { terminal, session })
         } else {
             return Ok(None);
         };
@@ -496,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn review_file_is_absolute_and_review_last_needs_a_terminal() {
+    fn review_file_is_absolute_and_conflicts_with_review_diff() {
         assert_eq!(
             review(&["--review-file", "plan.md"], &context()).unwrap(),
             Some(ReviewRequest::File {
@@ -507,18 +487,7 @@ mod tests {
                 terminal: None,
             })
         );
-        assert_eq!(
-            review(&["--review-last"], &context()).unwrap(),
-            Some(ReviewRequest::Last {
-                terminal: "t12".into(),
-                session: None,
-            })
-        );
-        let no_terminal = Context {
-            terminal: None,
-            ..context()
-        };
-        assert!(review(&["--review-last"], &no_terminal).is_err());
-        assert!(review(&["--review-file", "a", "--review-last"], &context()).is_err());
+        assert!(review(&["--review-file", "a", "--review-diff"], &context()).is_err());
+        assert!(review(&["--review-last"], &context()).is_err());
     }
 }

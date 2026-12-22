@@ -17,6 +17,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::config::{FeedConfig, Split, TitleLines, Transport};
+use crate::linear::Linear;
 use crate::store::{Store, StoreError};
 
 /// Lines and SSE events longer than this are refused.
@@ -129,6 +130,7 @@ struct Item {
     /// The feed's checkpoint once this item is saved.
     checkpoint: Option<String>,
     labels: Vec<String>,
+    channel: Option<String>,
     /// The hc-inbox-webhook sequence number to acknowledge once it is saved.
     ack: Option<u64>,
 }
@@ -200,6 +202,7 @@ impl Connection {
 pub(crate) fn spawn(
     feeds: Vec<Feed>,
     store: Arc<Store>,
+    linear: Option<Arc<Linear>>,
     net: Net,
     timing: FeedTiming,
     stopped: watch::Receiver<bool>,
@@ -209,6 +212,7 @@ pub(crate) fn spawn(
         tasks.spawn(run(
             feed,
             store.clone(),
+            linear.clone(),
             net.clone(),
             timing,
             stopped.clone(),
@@ -220,6 +224,7 @@ pub(crate) fn spawn(
 async fn run(
     feed: Feed,
     store: Arc<Store>,
+    linear: Option<Arc<Linear>>,
     net: Net,
     timing: FeedTiming,
     mut stopped: watch::Receiver<bool>,
@@ -228,7 +233,17 @@ async fn run(
     loop {
         let started = Instant::now();
         let mut delivered = false;
-        match session(&feed, &store, &net, timing, &mut stopped, &mut delivered).await {
+        match session(
+            &feed,
+            &store,
+            linear.as_deref(),
+            &net,
+            timing,
+            &mut stopped,
+            &mut delivered,
+        )
+        .await
+        {
             Ok(Ended::Stopped) => return,
             Ok(Ended::Closed) => tracing::info!(feed = feed.name, "the feed closed the connection"),
             Err(err) => tracing::warn!(feed = feed.name, "{err:#}"),
@@ -255,6 +270,7 @@ enum Ended {
 async fn session(
     feed: &Feed,
     store: &Arc<Store>,
+    linear: Option<&Linear>,
     net: &Net,
     timing: FeedTiming,
     stopped: &mut watch::Receiver<bool>,
@@ -282,6 +298,33 @@ async fn session(
         let Some(item) = item else {
             return Ok(Ended::Closed);
         };
+        if let Some(linear) = linear.filter(|l| l.matches_item(&feed.name, item.channel.as_deref()))
+        {
+            let seen = blocking(store, {
+                let name = feed.name.clone();
+                let id = item.id.clone();
+                move |store| store.is_feed_item_seen(&name, id.as_deref())
+            })
+            .await??;
+            if !seen {
+                linear.handle_webhook(&item.text).await?;
+                *delivered = true;
+            }
+            blocking(store, {
+                let name = feed.name.clone();
+                let id = item.id.clone();
+                let checkpoint = item.checkpoint.clone();
+                move |store| {
+                    store.record_feed_item_seen(&name, id.as_deref(), checkpoint.as_deref())
+                }
+            })
+            .await??;
+            tokio::select! {
+                saved = connection.saved(&item) => saved?,
+                _ = stopped.wait_for(|stop| *stop) => return Ok(Ended::Stopped),
+            }
+            continue;
+        }
         let (request, pointer_id) = item::publish_request(feed, &item);
         let id = item.id.clone().or(pointer_id);
         let saved = save(store, feed, &item, id.clone(), request).await?;

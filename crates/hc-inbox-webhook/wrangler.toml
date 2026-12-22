@@ -25,3 +25,7 @@ new_sqlite_classes = ["Inbox"]
 # secret = "DEPLOY_KEY"
 # signature_header = "X-Webhook-Signature"
 # timestamp_header = "X-Webhook-Timestamp"
+#
+# [vars.CHANNELS.linear]
+# verify = "linear"
+# secret = "LINEAR_SECRET"

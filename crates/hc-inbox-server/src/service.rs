@@ -362,6 +362,12 @@ fn check_paths(file: &Path, config: &Config) -> Result<()> {
             config.http_secret_file.as_deref(),
         ),
     ];
+    if let Some(linear) = &config.linear {
+        paths.push((
+            "token_file of linear".to_string(),
+            linear.token_file.as_deref(),
+        ));
+    }
     for feed in &config.feeds {
         paths.push((
             format!("token_file of feed {}", feed.name),

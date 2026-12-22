@@ -255,13 +255,6 @@ pub enum ReviewRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal: Option<String>,
     },
-    Last {
-        /// Left out, it reads as empty, so validation rather than parsing refuses it.
-        #[serde(default)]
-        terminal: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<String>,
-    },
 }
 
 impl ReviewRequest {
@@ -271,7 +264,6 @@ impl ReviewRequest {
             ReviewRequest::File { terminal, .. } | ReviewRequest::Diff { terminal, .. } => {
                 terminal.as_deref()
             }
-            ReviewRequest::Last { terminal, .. } => Some(terminal),
         }
     }
 
@@ -312,12 +304,19 @@ impl ReviewRequest {
                 }
                 Ok(())
             }
-            ReviewRequest::Last { terminal, .. } if terminal.is_empty() => {
-                Err("a last review needs a terminal: the transcript reviewed is its agent's".into())
-            }
-            _ => Ok(()),
+            ReviewRequest::File { .. } => Ok(()),
         }
     }
+}
+
+/// The Linear issue tracking this inbox message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearIssue {
+    pub id: String,
+    pub identifier: String,
+    pub url: String,
+    /// Whether the server is watching this issue for completion or cancellation.
+    pub linked: bool,
 }
 
 /// A reply in a message's thread, built for the message's sender and its subscribers.
@@ -370,6 +369,9 @@ pub enum HistoryEvent {
     Replied {
         reply: Reply,
     },
+    Linear {
+        issue: LinearIssue,
+    },
     /// One delivery attempt. It records what happened without changing the message, so it keeps the message's
     /// version.
     Delivered {
@@ -400,6 +402,7 @@ impl HistoryEvent {
             HistoryEvent::Forwarded { .. } => "forwarded",
             HistoryEvent::Answered { .. } => "answered",
             HistoryEvent::Replied { .. } => "replied",
+            HistoryEvent::Linear { .. } => "linear",
             HistoryEvent::Delivered { .. } => "delivered",
         }
     }
@@ -436,6 +439,8 @@ pub struct Message {
     pub answers: Vec<Answer>,
     #[serde(default)]
     pub review: Option<ReviewRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<LinearIssue>,
     /// Set only when the status is `done`.
     #[serde(default)]
     pub resolution: Option<Resolution>,
@@ -544,16 +549,17 @@ mod tests {
     }
 
     #[test]
-    fn diff_and_last_reviews_need_a_terminal() {
+    fn diff_reviews_need_a_terminal() {
         for value in [
             serde_json::json!({ "kind": "diff", "repo": "/r", "base": "main" }),
             serde_json::json!({ "kind": "diff", "repo": "/r", "base": "main", "terminal": "" }),
-            serde_json::json!({ "kind": "last", "terminal": "" }),
-            serde_json::json!({ "kind": "last" }),
         ] {
             let review: ReviewRequest = serde_json::from_value(value).unwrap();
             assert!(review.validate().unwrap_err().contains("needs a terminal"));
         }
+        assert!(
+            serde_json::from_value::<ReviewRequest>(serde_json::json!({ "kind": "last" })).is_err()
+        );
         let file: ReviewRequest =
             serde_json::from_value(serde_json::json!({ "kind": "file", "path": "/plan.md" }))
                 .unwrap();

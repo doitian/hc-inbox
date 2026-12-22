@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::fs::Permissions;
@@ -9,8 +9,8 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, Counts, Event, HistoryEntry, HistoryEvent, ListQuery,
-    Message, Op, PublishRequest, Reply, ReplyRequest, Resolution, Status,
+    Address, AddressKind, Answer, AnswerRequest, Counts, Event, HistoryEntry, HistoryEvent,
+    LinearIssue, ListQuery, Message, Op, PublishRequest, Reply, ReplyRequest, Resolution, Status,
 };
 use jiff::Timestamp;
 use redb::backends::FileBackend;
@@ -38,6 +38,10 @@ const FEED_ITEMS: TableDefinition<(&str, &str), &str> = TableDefinition::new("fe
 /// Sequence number → [`Delivery`], so deliveries to one address keep their order.
 const DELIVERIES: TableDefinition<u64, &[u8]> = TableDefinition::new("deliveries");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// Message id → [`LinearRecord`] JSON.
+const LINEAR_TICKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("linear_tickets");
+/// Linear issue id → message id.
+const LINEAR_BY_ISSUE: TableDefinition<&str, &str> = TableDefinition::new("linear_by_issue");
 
 const META_SCHEMA: &str = "schema_version";
 /// The sequence number of the last event, kept once a purge removes events, so a sequence number is never reused.
@@ -113,6 +117,16 @@ pub enum Outcome {
         /// `None` gives the delivery up.
         retry_at: Option<Timestamp>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearRecord {
+    pub issue: LinearIssue,
+    pub team_id: String,
+    #[serde(default)]
+    pub questions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub documents: Vec<(String, String)>,
 }
 
 /// What a change records: its history event and what it sends.
@@ -256,6 +270,250 @@ impl Store {
         Ok(feeds.get(feed)?.map(|value| value.value().to_string()))
     }
 
+    pub fn is_feed_item_seen(&self, feed: &str, item_id: Option<&str>) -> Result<bool> {
+        let Some(item_id) = item_id else {
+            return Ok(false);
+        };
+        let txn = self.db.begin_read()?;
+        let items = txn.open_table(FEED_ITEMS)?;
+        Ok(items.get((feed, item_id))?.is_some())
+    }
+
+    pub fn record_feed_item_seen(
+        &self,
+        feed: &str,
+        item_id: Option<&str>,
+        checkpoint: Option<&str>,
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        if let Some(checkpoint) = checkpoint {
+            txn.open_table(FEEDS)?.insert(feed, checkpoint)?;
+        }
+        if let Some(item_id) = item_id {
+            txn.open_table(FEED_ITEMS)?.insert((feed, item_id), "")?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn linear_record(&self, id: &str) -> Result<Option<LinearRecord>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(LINEAR_TICKETS)?;
+        read_linear(&table, id)
+    }
+
+    pub fn linear_by_issue(&self, issue_id: &str) -> Result<Option<(String, LinearRecord)>> {
+        let txn = self.db.begin_read()?;
+        let by_issue = txn.open_table(LINEAR_BY_ISSUE)?;
+        let Some(id) = by_issue.get(issue_id)?.map(|v| v.value().to_string()) else {
+            return Ok(None);
+        };
+        let tickets = txn.open_table(LINEAR_TICKETS)?;
+        Ok(read_linear(&tickets, &id)?.map(|record| (id, record)))
+    }
+
+    pub fn save_linear(
+        &self,
+        id: &str,
+        if_version: Option<u64>,
+        record: LinearRecord,
+    ) -> Result<Message> {
+        let txn = self.db.begin_write()?;
+        let current = {
+            let messages = txn.open_table(MESSAGES)?;
+            read_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))?
+        };
+        if let Some(expected) = if_version
+            && expected != current.version
+        {
+            return Err(StoreError::Conflict {
+                expected,
+                current: Box::new(current),
+            });
+        }
+        txn.open_table(LINEAR_TICKETS)?
+            .insert(id, serde_json::to_vec(&record)?.as_slice())?;
+        txn.open_table(LINEAR_BY_ISSUE)?
+            .insert(record.issue.id.as_str(), id)?;
+
+        if current.linear.as_ref() == Some(&record.issue) {
+            txn.commit()?;
+            return Ok(current);
+        }
+
+        let mut next = current.clone();
+        next.version += 1;
+        next.updated = (self.now)().max(current.updated);
+        next.linear = Some(record.issue.clone());
+        let entry = HistoryEntry {
+            at: next.updated,
+            version: next.version,
+            event: HistoryEvent::Linear {
+                issue: record.issue,
+            },
+        };
+        next.history.push(entry.clone());
+        self.commit(txn, Some(&current), &next, vec![entry], Vec::new())?;
+        Ok(next)
+    }
+
+    pub fn complete_linear(
+        &self,
+        id: &str,
+        answers: Vec<Answer>,
+        review_notes: Option<String>,
+        request_changes: bool,
+    ) -> Result<Option<Message>> {
+        if request_changes {
+            if !answers.is_empty() {
+                self.answer(
+                    id,
+                    AnswerRequest {
+                        if_version: None,
+                        answers,
+                        done: false,
+                        dismiss: false,
+                    },
+                )?;
+            }
+            if let Some(notes) = review_notes {
+                self.reply(
+                    id,
+                    ReplyRequest {
+                        from: None,
+                        text: Some(notes),
+                        answers: Vec::new(),
+                    },
+                )?;
+            }
+            let Some(mut record) = self.linear_record(id)? else {
+                return Ok(None);
+            };
+            record.issue.linked = false;
+            return self.save_linear(id, None, record).map(Some);
+        }
+
+        if let Some(notes) = review_notes {
+            self.reply(
+                id,
+                ReplyRequest {
+                    from: None,
+                    text: Some(notes),
+                    answers: Vec::new(),
+                },
+            )?;
+        }
+
+        let txn = self.db.begin_write()?;
+        let Some(current) = read_message(&txn.open_table(MESSAGES)?, id)? else {
+            return Ok(None);
+        };
+        let Some(mut record) = read_linear(&txn.open_table(LINEAR_TICKETS)?, id)? else {
+            return Ok(None);
+        };
+        if !record.issue.linked || current.status == Status::Done {
+            return Ok(Some(current));
+        }
+        record.issue.linked = false;
+        txn.open_table(LINEAR_TICKETS)?
+            .insert(id, serde_json::to_vec(&record)?.as_slice())?;
+
+        let mut next = current.clone();
+        next.record_answers(&answers).map_err(StoreError::Invalid)?;
+        next.status = Status::Done;
+        next.resolution = Some(Resolution::Answered);
+        next.linear = Some(record.issue.clone());
+        next.version += 1;
+        next.updated = (self.now)().max(current.updated);
+
+        let changes = vec![
+            HistoryEntry {
+                at: next.updated,
+                version: next.version,
+                event: HistoryEvent::Linear {
+                    issue: record.issue,
+                },
+            },
+            HistoryEntry {
+                at: next.updated,
+                version: next.version,
+                event: HistoryEvent::Answered {
+                    answers,
+                    done: true,
+                    dismissed: false,
+                },
+            },
+        ];
+        next.history.extend(changes.iter().cloned());
+        let reply = Reply {
+            in_reply_to: next.id.clone(),
+            from: Address::user(),
+            original_sender: next.sender.clone(),
+            resolution: Some(Resolution::Answered),
+            answers: next.answers.clone(),
+            text: None,
+            reply_to: reply_command(&next.id),
+        };
+        let deliveries = reply_deliveries(&next, &reply, next.sender_awaits())?;
+        self.commit(txn, Some(&current), &next, changes, deliveries)?;
+        Ok(Some(next))
+    }
+
+    pub fn cancel_linear(&self, id: &str) -> Result<Option<Message>> {
+        let txn = self.db.begin_write()?;
+        let Some(current) = read_message(&txn.open_table(MESSAGES)?, id)? else {
+            return Ok(None);
+        };
+        let Some(mut record) = read_linear(&txn.open_table(LINEAR_TICKETS)?, id)? else {
+            return Ok(None);
+        };
+        if !record.issue.linked || current.status == Status::Done {
+            return Ok(Some(current));
+        }
+        record.issue.linked = false;
+        txn.open_table(LINEAR_TICKETS)?
+            .insert(id, serde_json::to_vec(&record)?.as_slice())?;
+
+        let mut next = current.clone();
+        next.status = Status::Done;
+        next.resolution = Some(Resolution::Dismissed);
+        next.linear = Some(record.issue.clone());
+        next.version += 1;
+        next.updated = (self.now)().max(current.updated);
+
+        let changes = vec![
+            HistoryEntry {
+                at: next.updated,
+                version: next.version,
+                event: HistoryEvent::Linear {
+                    issue: record.issue,
+                },
+            },
+            HistoryEntry {
+                at: next.updated,
+                version: next.version,
+                event: HistoryEvent::Answered {
+                    answers: Vec::new(),
+                    done: true,
+                    dismissed: true,
+                },
+            },
+        ];
+        next.history.extend(changes.iter().cloned());
+        let reply = Reply {
+            in_reply_to: next.id.clone(),
+            from: Address::user(),
+            original_sender: next.sender.clone(),
+            resolution: Some(Resolution::Dismissed),
+            answers: Vec::new(),
+            text: None,
+            reply_to: reply_command(&next.id),
+        };
+        let deliveries = reply_deliveries(&next, &reply, next.sender_awaits())?;
+        self.commit(txn, Some(&current), &next, changes, deliveries)?;
+        Ok(Some(next))
+    }
+
     /// The new message, routed by the forward rules, with its history entries.
     fn new_message(&self, request: PublishRequest) -> Result<(Message, Vec<HistoryEntry>)> {
         if request.title.trim().is_empty() {
@@ -281,6 +539,7 @@ impl Store {
             questions: Vec::new(),
             answers: Vec::new(),
             review: None,
+            linear: None,
             resolution: None,
             history: Vec::new(),
             created: now,
@@ -644,9 +903,18 @@ impl Store {
                 keys.push((updated, id.to_string()));
             }
             let mut messages = txn.open_table(MESSAGES)?;
+            let mut linear_tickets = txn.open_table(LINEAR_TICKETS)?;
+            let mut linear_by_issue = txn.open_table(LINEAR_BY_ISSUE)?;
             for (updated, id) in &keys {
                 index.remove((done, *updated, id.as_str()))?;
                 messages.remove(id.as_str())?;
+                let removed_issue = linear_tickets
+                    .remove(id.as_str())?
+                    .and_then(|bytes| serde_json::from_slice::<LinearRecord>(bytes.value()).ok())
+                    .map(|record| record.issue.id);
+                if let Some(issue_id) = removed_issue {
+                    linear_by_issue.remove(issue_id.as_str())?;
+                }
             }
             let ids: HashSet<String> = keys.into_iter().map(|(_, id)| id).collect();
 
@@ -816,6 +1084,8 @@ fn init(db: &Database) -> Result<u64> {
         txn.open_table(FEEDS)?;
         txn.open_table(FEED_ITEMS)?;
         txn.open_table(DELIVERIES)?;
+        txn.open_table(LINEAR_TICKETS)?;
+        txn.open_table(LINEAR_BY_ISSUE)?;
         let events = txn.open_table(EVENTS)?;
         last_event_seq(&events, &meta)?
     };
@@ -947,6 +1217,16 @@ fn read_message(
     id: &str,
 ) -> Result<Option<Message>> {
     match messages.get(id)? {
+        Some(value) => Ok(Some(serde_json::from_slice(value.value())?)),
+        None => Ok(None),
+    }
+}
+
+fn read_linear(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    id: &str,
+) -> Result<Option<LinearRecord>> {
+    match table.get(id)? {
         Some(value) => Ok(Some(serde_json::from_slice(value.value())?)),
         None => Ok(None),
     }
@@ -1677,9 +1957,15 @@ mod tests {
                 subscribers: vec![Address::new(AddressKind::Bot, "triage"), Address::user()],
                 status: Some(Status::Pending),
                 questions: vec![question(), question()],
-                review: Some(ReviewRequest::Last {
-                    terminal: "t12".into(),
-                    session: None,
+                review: Some(ReviewRequest::Diff {
+                    repo: None,
+                    base: Some("main".into()),
+                    commit: None,
+                    pr: None,
+                    staged: false,
+                    unstaged: false,
+                    uncommitted: false,
+                    terminal: Some("t12".into()),
                 }),
                 ..Default::default()
             })
@@ -1956,9 +2242,15 @@ mod tests {
                 subscribers: vec![Address::new(AddressKind::Bot, "triage"), Address::user()],
                 status: Some(Status::Pending),
                 questions: vec![question()],
-                review: Some(ReviewRequest::Last {
-                    terminal: "t12".into(),
-                    session: None,
+                review: Some(ReviewRequest::Diff {
+                    repo: None,
+                    base: Some("main".into()),
+                    commit: None,
+                    pr: None,
+                    staged: false,
+                    unstaged: false,
+                    uncommitted: false,
+                    terminal: Some("t12".into()),
                 }),
                 ..Default::default()
             })

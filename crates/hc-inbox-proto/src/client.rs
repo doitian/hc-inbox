@@ -15,8 +15,8 @@ use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
 
 use crate::api::{
-    AnswerRequest, ErrorBody, Event, Health, ListQuery, ListResponse, PatchRequest, PublishRequest,
-    ReplyRequest,
+    AnswerRequest, ErrorBody, Event, Health, LinearRequest, ListQuery, ListResponse, PatchRequest,
+    PublishRequest, ReplyRequest,
 };
 use crate::endpoint::{Endpoint, EndpointError};
 use crate::model::Message;
@@ -122,6 +122,22 @@ impl Client {
     pub async fn reply(&self, id: &str, request: &ReplyRequest) -> Result<Message> {
         self.call(Method::POST, &message_path(id, "/replies"), Some(request))
             .await
+    }
+
+    pub async fn track_linear(&self, id: &str, request: &LinearRequest) -> Result<Message> {
+        self.call(Method::POST, &message_path(id, "/linear"), Some(request))
+            .await
+    }
+
+    pub async fn unlink_linear(&self, id: &str, request: &LinearRequest) -> Result<Message> {
+        let query = serde_urlencoded::to_string(request).expect("a flat query always encodes");
+        let base = message_path(id, "/linear");
+        let path = if query.is_empty() {
+            base
+        } else {
+            format!("{base}?{query}")
+        };
+        self.call(Method::DELETE, &path, None::<&()>).await
     }
 
     /// Follows the event stream. `after: Some(0)` replays every event first; `None` sends only
@@ -282,7 +298,8 @@ pub mod blocking {
 
     use super::{Error, Result};
     use crate::api::{
-        AnswerRequest, Event, Health, ListQuery, PatchRequest, PublishRequest, ReplyRequest,
+        AnswerRequest, Event, Health, LinearRequest, ListQuery, PatchRequest, PublishRequest,
+        ReplyRequest,
     };
     use crate::endpoint::Endpoint;
     use crate::model::Message;
@@ -343,6 +360,14 @@ pub mod blocking {
 
         pub fn reply(&self, id: &str, request: &ReplyRequest) -> Result<Message> {
             self.runtime.block_on(self.inner.reply(id, request))
+        }
+
+        pub fn track_linear(&self, id: &str, request: &LinearRequest) -> Result<Message> {
+            self.runtime.block_on(self.inner.track_linear(id, request))
+        }
+
+        pub fn unlink_linear(&self, id: &str, request: &LinearRequest) -> Result<Message> {
+            self.runtime.block_on(self.inner.unlink_linear(id, request))
         }
 
         pub fn events(&self, after: Option<u64>) -> Result<Events> {

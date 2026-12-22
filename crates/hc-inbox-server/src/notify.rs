@@ -461,9 +461,11 @@ impl Tracker {
     }
 
     /// Records the message as a change at `at` leaves it. A message that becomes pending starts waiting at `at`; one
-    /// that stops being pending is forgotten, so it waits afresh if it becomes pending again.
+    /// that stops being pending or is tracked in Linear is forgotten, so it waits afresh if it returns to the inbox.
     fn apply(&mut self, message: &Message, at: Timestamp) {
-        if message.status == Status::Pending {
+        let waiting_in_inbox = message.status == Status::Pending
+            && !message.linear.as_ref().is_some_and(|linear| linear.linked);
+        if waiting_in_inbox {
             let matches = self
                 .whens
                 .iter()

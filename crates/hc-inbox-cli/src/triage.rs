@@ -6,7 +6,9 @@ use std::io::{BufRead, Write};
 
 use anyhow::{Result, bail};
 use hc_inbox_proto::client::blocking::Client;
-use hc_inbox_proto::{Address, ListQuery, Message, Op, PatchRequest, Question, Resolution, Status};
+use hc_inbox_proto::{
+    Address, LinearRequest, ListQuery, Message, Op, PatchRequest, Question, Resolution, Status,
+};
 
 use crate::{print_json, render, update};
 
@@ -15,6 +17,7 @@ d                 dismiss: done, nothing to do
 p                 pending: the user decides
 q                 ask the user a question, then make it pending
 f ADDRESS [NOTE]  forward without closing, such as f hc:t12 Please look at this
+l                 linear: triage in Linear
 s                 skip it for now
 x                 quit";
 
@@ -24,6 +27,7 @@ enum Action {
     Pending,
     Question,
     Forward { to: Address, note: Option<String> },
+    Linear,
     Skip,
     Quit,
 }
@@ -47,6 +51,7 @@ fn parse(line: &str) -> Result<Action, String> {
                 note: (!note.is_empty()).then(|| note.to_owned()),
             });
         }
+        "l" | "linear" => Action::Linear,
         "s" | "skip" => Action::Skip,
         "x" | "quit" => Action::Quit,
         _ => return Err(format!("unknown action {line:?}")),
@@ -75,6 +80,7 @@ const WINDOW: usize = 1000;
 /// Whether `message` still waits in triage for `subscriber`: a bot may have taken it since it was listed.
 fn waiting(message: &Message, subscriber: Option<&Address>) -> bool {
     message.status == Status::Triage
+        && !message.linear.as_ref().is_some_and(|l| l.linked)
         && subscriber.is_none_or(|subscriber| message.has_subscriber(subscriber))
 }
 
@@ -130,11 +136,11 @@ pub fn run(
             render::show(out, &message)?;
             writeln!(out)?;
         }
-        let ops = loop {
+        let chosen = loop {
             let Some(line) = ask(
                 input,
                 log,
-                "[d]ismiss [p]ending [q]uestion [f]orward [s]kip [x] quit (? for help): ",
+                "[d]ismiss [p]ending [q]uestion [f]orward [l]inear [s]kip [x] quit (? for help): ",
             )?
             else {
                 return Ok(());
@@ -146,25 +152,41 @@ pub fn run(
             match parse(&line) {
                 Ok(Action::Quit) => return Ok(()),
                 Ok(Action::Skip) => break None,
+                Ok(Action::Linear) => break Some(Err(())),
                 Ok(action) => match ops(action, input, log)? {
-                    Some(ops) => break Some(ops),
+                    Some(ops) => break Some(Ok(ops)),
                     None => return Ok(()),
                 },
                 Err(err) => writeln!(log, "{err}; ? lists the actions")?,
             }
         };
-        let Some(ops) = ops else {
+        let Some(chosen) = chosen else {
             skipped.insert(message.id);
             continue;
         };
-        let forwarded = matches!(ops.as_slice(), [Op::Forward { .. }]);
-        let request = PatchRequest {
-            if_version: message.version,
-            ops,
+        let result = match chosen {
+            Ok(ops) => {
+                let forwarded = matches!(ops.as_slice(), [Op::Forward { .. }]);
+                let request = PatchRequest {
+                    if_version: message.version,
+                    ops,
+                };
+                client
+                    .patch(&message.id, &request)
+                    .map(|changed| (changed, forwarded))
+            }
+            Err(()) => client
+                .track_linear(
+                    &message.id,
+                    &LinearRequest {
+                        if_version: Some(message.version),
+                    },
+                )
+                .map(|changed| (changed, true)),
         };
-        match client.patch(&message.id, &request) {
-            Ok(changed) => {
-                if forwarded {
+        match result {
+            Ok((changed, keep_skipped)) => {
+                if keep_skipped {
                     skipped.insert(message.id);
                 }
                 if json {
@@ -234,7 +256,7 @@ fn ops(action: Action, input: &mut impl BufRead, log: &mut impl Write) -> Result
                 Op::SetStatus(Status::Pending),
             ]
         }
-        Action::Skip | Action::Quit => unreachable!("handled by the caller"),
+        Action::Linear | Action::Skip | Action::Quit => unreachable!("handled by the caller"),
     }))
 }
 
@@ -247,6 +269,8 @@ mod tests {
     fn actions_parse_by_letter_or_word() {
         assert_eq!(parse("d"), Ok(Action::Dismiss));
         assert_eq!(parse(" pending "), Ok(Action::Pending));
+        assert_eq!(parse("l"), Ok(Action::Linear));
+        assert_eq!(parse("linear"), Ok(Action::Linear));
         assert_eq!(
             parse("f bot:review"),
             Ok(Action::Forward {

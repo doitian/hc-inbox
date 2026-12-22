@@ -12,8 +12,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, ListQuery, Message, Op, Payload, PublishRequest,
-    ReplyRequest, Resolution, Status,
+    Address, AddressKind, AnswerRequest, LinearRequest, ListQuery, Message, Op, Payload,
+    PublishRequest, ReplyRequest, Resolution, Status,
 };
 
 use crate::args::{AnswerFlags, Context, QuestionDetails, ReviewFlags};
@@ -74,6 +74,8 @@ enum Command {
     Answer(AnswerArgs),
     /// Add a reply to a message's thread
     Reply(ReplyArgs),
+    /// Triage a message in Linear, or unlink its Linear issue
+    Linear(LinearArgs),
     /// Print changes as they happen, one JSON event per line
     Watch(WatchArgs),
     /// Work through the messages waiting in triage: show the oldest, then act on it
@@ -210,7 +212,7 @@ struct UpdateArgs {
     #[command(flatten)]
     review: ReviewFlags,
     /// Remove the review request
-    #[arg(long, conflicts_with_all = ["review_file", "review_diff", "review_last"])]
+    #[arg(long, conflicts_with_all = ["review_file", "review_diff"])]
     no_review: bool,
 }
 
@@ -254,6 +256,17 @@ struct ReplyArgs {
     /// Who replies (default: hc:$HC_TERMINAL_ID, else the user)
     #[arg(long, value_name = "ADDRESS")]
     from: Option<Address>,
+}
+
+#[derive(Debug, Args)]
+struct LinearArgs {
+    id: String,
+    /// Stop watching the Linear issue and set its status to Canceled
+    #[arg(long)]
+    unlink: bool,
+    /// Apply only if the message is still at this version, such as 3 or v3
+    #[arg(long, value_name = "N", value_parser = parse_version)]
+    if_version: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -492,6 +505,17 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
                     answers: Vec::new(),
                 },
             )?;
+            print_changed(out, &message, json)
+        }
+        Command::Linear(args) => {
+            let request = LinearRequest {
+                if_version: args.if_version,
+            };
+            let message = if args.unlink {
+                client.unlink_linear(&args.id, &request)?
+            } else {
+                client.track_linear(&args.id, &request)?
+            };
             print_changed(out, &message, json)
         }
         Command::Watch(args) => {
@@ -746,7 +770,8 @@ mod tests {
             "b",
             "--remove-label",
             "ci",
-            "--review-last",
+            "--review-file",
+            "plan.md",
         ])
         .unwrap();
         assert_eq!(
@@ -758,14 +783,15 @@ mod tests {
                 Op::SetResolution(Resolution::Dismissed),
                 Op::SetBody("b".into()),
                 Op::RemoveLabel("ci".into()),
-                Op::SetReview(Some(hc_inbox_proto::ReviewRequest::Last {
-                    terminal: "t12".into(),
-                    session: None
+                Op::SetReview(Some(hc_inbox_proto::ReviewRequest::File {
+                    path: PathBuf::from("/work").join("plan.md").display().to_string(),
+                    terminal: None,
                 })),
             ]
         );
         assert!(self::ops(&["update", "msg_x"]).is_err());
         assert!(self::ops(&["update", "msg_x", "--resolution", "maybe"]).is_err());
+        assert!(parse(&["linear", "msg_x", "--unlink", "--if-version", "v4"]).is_ok());
     }
 
     #[test]

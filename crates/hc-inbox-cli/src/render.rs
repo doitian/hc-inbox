@@ -134,6 +134,13 @@ pub fn show(out: &mut impl Write, message: &Message) -> io::Result<()> {
     if let Some(review) = &message.review {
         put(out, format_args!("Review:     {}", review_line(review)))?;
     }
+    if let Some(linear) = &message.linear {
+        let state = if linear.linked { "tracked" } else { "unlinked" };
+        put(
+            out,
+            format_args!("Linear:     {} ({state}) {}", linear.identifier, linear.url),
+        )?;
+    }
     if let Some(url) = &message.url {
         put(out, format_args!("URL:        {url}"))?;
     }
@@ -228,13 +235,6 @@ fn review_line(review: &ReviewRequest) -> String {
             };
             (what, terminal.as_deref())
         }
-        ReviewRequest::Last { terminal, session } => {
-            let session = session
-                .as_ref()
-                .map(|session| format!(" ({session})"))
-                .unwrap_or_default();
-            (format!("last turn{session}"), Some(terminal.as_str()))
-        }
     };
     match terminal {
         Some(terminal) => format!("{what}, for {terminal}"),
@@ -277,6 +277,10 @@ fn history_detail(entry: &HistoryEntry) -> String {
         HistoryEvent::Replied { reply } => {
             let text = reply.text.as_deref().unwrap_or("");
             format!("from {}: {text}", reply.from)
+        }
+        HistoryEvent::Linear { issue } => {
+            let verb = if issue.linked { "tracked" } else { "unlinked" };
+            format!("{verb} {} ({})", issue.identifier, issue.url)
         }
         HistoryEvent::Delivered {
             to,
@@ -486,6 +490,17 @@ fn write_show_markdown(out: &mut impl Write, message: &Message, html: Html) -> i
         put(
             out,
             format_args!("- **Review:** {}", md(&review_line(review))),
+        )?;
+    }
+    if let Some(linear) = &message.linear {
+        let state = if linear.linked { "tracked" } else { "unlinked" };
+        put(
+            out,
+            format_args!(
+                "- **Linear:** {} ({state}) — {}",
+                md(&linear.identifier),
+                link(&linear.url)
+            ),
         )?;
     }
     put(
