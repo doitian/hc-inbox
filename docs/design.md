@@ -258,8 +258,11 @@ fails. So the TUI waits for that file after a file review (`r` again stops waiti
 done as soon as its launcher succeeds, relying on the direct delivery. `hc review` takes no folder: it reviews the
 repository the `terminal`'s foreground program is in, which is why a diff request needs a `terminal` and its `repo` is
 only informational and the TUI starts every launcher in its own folder. The TUI also refuses to open a diff or last
-request without one. A review records its outcome only against the version of the message it showed: when a newer
-version has arrived since, the TUI records nothing and asks for the review to be done again.
+request without one. It starts each launcher without `HC_TERMINAL_ID`, so the review terminal has no parent and outlives
+the inbox terminal; a file request without a `terminal` names the inbox's own hc terminal as its target and still
+reports through the result file. A review whose result the inbox records takes effect only while the inbox is running.
+A review records its outcome only against the version of the message it showed: when a newer version has arrived since,
+the TUI records nothing and asks for the review to be done again.
 
 ## Feeds
 

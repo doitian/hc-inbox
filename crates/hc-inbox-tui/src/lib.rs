@@ -267,7 +267,10 @@ fn carry_out(
             cancel,
         } => {
             let id = message.id.clone();
-            match review::prepare(&message, token) {
+            let own = std::env::var("HC_TERMINAL_ID")
+                .ok()
+                .filter(|terminal| !terminal.is_empty());
+            match review::prepare(&message, token, own.as_deref()) {
                 Ok(review) => {
                     let program = options.plannotator.clone();
                     let updates = updates.clone();

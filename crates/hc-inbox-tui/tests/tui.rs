@@ -695,7 +695,7 @@ mod plannotator {
                 ..pending("plan")
             })
             .await;
-        let review = review::prepare(&message, 1).unwrap();
+        let review = review::prepare(&message, 1, None).unwrap();
         let events = tokio::task::spawn_blocking(move || {
             let mut events = Vec::new();
             review::run(
@@ -788,7 +788,7 @@ mod plannotator {
     }
 
     async fn run_review(program: &Path, message: &Message) -> Vec<ReviewEvent> {
-        let review = review::prepare(message, 1).unwrap();
+        let review = review::prepare(message, 1, None).unwrap();
         let program = program.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let mut events = Vec::new();
@@ -829,7 +829,7 @@ mod plannotator {
             let mut job = None;
             review::run(
                 &program,
-                review::prepare(&message, token).unwrap(),
+                review::prepare(&message, token, None).unwrap(),
                 &cancel,
                 |event| {
                     if let Some(Effect::Job(next)) = app.update(Update::Review(event)) {

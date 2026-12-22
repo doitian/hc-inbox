@@ -32,10 +32,12 @@ pub struct Launch {
     pub terminal: Option<String>,
 }
 
-pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
+pub fn launch(request: &ReviewRequest, result_file: &Path, own_terminal: Option<&str>) -> Launch {
     let mut args: Vec<String> = vec!["hc".into()];
-    let (result, terminal) = match request {
-        ReviewRequest::File { path, terminal } => {
+    let terminal = request.terminal().map(str::to_string);
+    let target = terminal.as_deref().or(own_terminal);
+    let result = match request {
+        ReviewRequest::File { path, .. } => {
             args.extend([
                 "open".into(),
                 path.clone(),
@@ -43,7 +45,10 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
                 "--result-file".into(),
                 result_file.display().to_string(),
             ]);
-            (Some(result_file.to_path_buf()), terminal)
+            if let Some(target) = target {
+                args.extend(["--terminal".into(), target.to_string()]);
+            }
+            Some(result_file.to_path_buf())
         }
         ReviewRequest::Diff {
             repo: _,
@@ -53,7 +58,7 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
             staged,
             unstaged,
             uncommitted: _,
-            terminal,
+            terminal: _,
         } => {
             args.push("review".into());
             if let Some(base) = base {
@@ -68,27 +73,26 @@ pub fn launch(request: &ReviewRequest, result_file: &Path) -> Launch {
                 args.push("--unstaged".into());
             }
             args.push("--gate".into());
-            (None, terminal)
+            if let Some(target) = target {
+                args.extend(["--terminal".into(), target.to_string()]);
+            }
+            None
         }
-        ReviewRequest::Last { terminal, session } => {
-            args.extend(["last".into(), "--terminal".into(), terminal.clone()]);
+        ReviewRequest::Last { session, .. } => {
+            args.push("last".into());
+            if let Some(target) = target {
+                args.extend(["--terminal".into(), target.to_string()]);
+            }
             if let Some(session) = session {
                 args.extend(["--session".into(), session.clone()]);
             }
-            return Launch {
-                args,
-                result_file: None,
-                terminal: Some(terminal.clone()),
-            };
+            None
         }
     };
-    if let Some(terminal) = terminal {
-        args.extend(["--terminal".into(), terminal.clone()]);
-    }
     Launch {
         args,
         result_file: result,
-        terminal: terminal.clone(),
+        terminal,
     }
 }
 
@@ -104,7 +108,8 @@ pub struct Review {
 }
 
 /// The message's review request, or a file review of its body and payload when it has none.
-pub fn prepare(message: &Message, token: u64) -> io::Result<Review> {
+/// `own_terminal` is the inbox's hc terminal, for a file review without a delivery target.
+pub fn prepare(message: &Message, token: u64, own_terminal: Option<&str>) -> io::Result<Review> {
     let dir = tempfile::Builder::new()
         .prefix("hc-inbox-review")
         .tempdir()?;
@@ -122,7 +127,7 @@ pub fn prepare(message: &Message, token: u64) -> io::Result<Review> {
     Ok(Review {
         id: message.id.clone(),
         token,
-        launch: launch(&request, &dir.path().join("result.json")),
+        launch: launch(&request, &dir.path().join("result.json"), own_terminal),
         _dir: dir,
     })
 }
@@ -256,6 +261,19 @@ pub enum ReviewEvent {
     },
 }
 
+/// Without `HC_TERMINAL_ID`, hc gives the review terminal no parent, so it outlives the
+/// inbox terminal it was opened from.
+fn command(program: &Path, launch: &Launch) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(&launch.args)
+        .env_remove("HC_TERMINAL_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
 /// Starts the review with `program` and reports how it goes, until it ends or `cancel` is set.
 pub fn run(
     program: &Path,
@@ -270,13 +288,7 @@ pub fn run(
         token,
         error,
     };
-    let mut command = Command::new(program);
-    command
-        .args(&review.launch.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = match command.output() {
+    let output = match command(program, &review.launch).output() {
         Ok(output) => output,
         Err(err) => return report(failed(format!("cannot run {}: {err}", program.display()))),
     };
@@ -345,6 +357,7 @@ mod tests {
         let open = launch(
             &request(json!({ "kind": "file", "path": "/work/plan.md" })),
             result,
+            None,
         );
         assert_eq!(
             open.args,
@@ -363,9 +376,49 @@ mod tests {
         let direct = launch(
             &request(json!({ "kind": "file", "path": "/work/plan.md", "terminal": "t12" })),
             result,
+            Some("t7"),
         );
         assert!(direct.args.ends_with(&strings(&["--terminal", "t12"])));
         assert_eq!(direct.terminal.as_deref(), Some("t12"));
+    }
+
+    #[test]
+    fn a_file_review_without_a_target_uses_the_inbox_terminal_without_delivering_to_it() {
+        let result = Path::new("/tmp/r/result.json");
+        let body = launch(
+            &request(json!({ "kind": "file", "path": "/work/plan.md" })),
+            result,
+            Some("t7"),
+        );
+        assert_eq!(
+            body.args,
+            strings(&[
+                "hc",
+                "open",
+                "/work/plan.md",
+                "--gate",
+                "--result-file",
+                "/tmp/r/result.json",
+                "--terminal",
+                "t7"
+            ])
+        );
+        assert_eq!(body.terminal, None);
+    }
+
+    #[test]
+    fn the_launcher_drops_the_inbox_terminal_so_the_review_is_not_its_child() {
+        let launch = launch(
+            &request(json!({ "kind": "file", "path": "/work/plan.md" })),
+            Path::new("/tmp/r/result.json"),
+            Some("t7"),
+        );
+        let command = command(Path::new("plannotator-tui"), &launch);
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "HC_TERMINAL_ID" && value.is_none())
+        );
     }
 
     #[test]
@@ -385,7 +438,7 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(scope.as_object().unwrap().clone());
-            let diff = launch(&request(value), result);
+            let diff = launch(&request(value), result, Some("t7"));
             let mut expected = strings(&["hc", "review"]);
             expected.extend(strings(&flags));
             expected.extend(strings(&["--gate", "--terminal", "t12"]));
@@ -399,6 +452,7 @@ mod tests {
         let last = launch(
             &request(json!({ "kind": "last", "terminal": "t12", "session": "/s.jsonl" })),
             Path::new("/tmp/r/result.json"),
+            Some("t7"),
         );
         assert_eq!(
             last.args,
@@ -416,7 +470,7 @@ mod tests {
             "created": "2026-01-02T03:04:05Z", "updated": "2026-01-02T03:04:05Z"
         }))
         .unwrap();
-        let review = prepare(&message, 1).unwrap();
+        let review = prepare(&message, 1, None).unwrap();
         let path = PathBuf::from(&review.launch.args[2]);
         assert_eq!(review.launch.args[1], "open");
         assert_eq!(
