@@ -210,8 +210,8 @@ pub fn show(out: &mut impl Write, message: &Message) -> io::Result<()> {
 }
 
 fn review_line(review: &ReviewRequest) -> String {
-    let (what, terminal) = match review {
-        ReviewRequest::File { path, terminal } => (format!("file {path}"), terminal.as_deref()),
+    match review {
+        ReviewRequest::File { path, .. } => format!("file {path}"),
         ReviewRequest::Diff {
             repo,
             base,
@@ -231,16 +231,11 @@ fn review_line(review: &ReviewRequest) -> String {
                 _ if *uncommitted => "uncommitted".to_string(),
                 _ => String::new(),
             };
-            let what = match repo {
-                Some(repo) => format!("diff {scope} in {repo}"),
+            match repo.as_deref().or(terminal.as_deref()) {
+                Some(where_) => format!("diff {scope} in {where_}"),
                 None => format!("diff {scope}"),
-            };
-            (what, terminal.as_deref())
+            }
         }
-    };
-    match terminal {
-        Some(terminal) => format!("{what}, for {terminal}"),
-        None => what,
     }
 }
 
@@ -632,7 +627,7 @@ mod tests {
         assert!(text.starts_with("msg_x  v2  pending\n"), "{text}");
         assert!(text.contains("From:       hc:t12 (fix-login)\n"), "{text}");
         assert!(
-            text.contains("Review:     diff since main in /r, for t12\n"),
+            text.contains("Review:     diff since main in /r\n"),
             "{text}"
         );
         assert!(

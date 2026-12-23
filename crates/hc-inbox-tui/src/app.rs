@@ -3,12 +3,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use hc_inbox_proto::{
     Address, AddressKind, Answer, AnswerRequest, Message, Op, PatchRequest, PublishRequest,
-    Question, ReplyRequest, Resolution, ReviewRequest, Status,
+    Question, ReplyRequest, ReviewRequest, Status,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -21,11 +19,7 @@ pub enum Effect {
     Quit,
     CopyPrompt(String),
     Job(Job),
-    Review {
-        message: Box<Message>,
-        token: u64,
-        cancel: Arc<AtomicBool>,
-    },
+    Review(Box<Message>),
     LoadAgents,
 }
 
@@ -595,7 +589,6 @@ pub struct App {
     pub(crate) confirmation: Option<Confirmation>,
     pub notice: Option<Notice>,
     pub connection: Connection,
-    reviews: HashMap<String, Waiting>,
     next_token: u64,
     pub detail_scroll: Cell<u16>,
     pub detail_page: Cell<u16>,
@@ -638,7 +631,6 @@ impl App {
             confirmation: None,
             notice: None,
             connection: Connection::Connecting,
-            reviews: HashMap::new(),
             next_token: 0,
             detail_scroll: Cell::new(0),
             detail_page: Cell::new(1),
@@ -748,10 +740,6 @@ impl App {
 
     pub fn shows_payload(&self, id: &str) -> bool {
         self.payload_shown.as_deref() == Some(id)
-    }
-
-    pub fn is_reviewing(&self, id: &str) -> bool {
-        self.reviews.contains_key(id)
     }
 
     pub(crate) fn select(&mut self, position: usize) {
@@ -1037,45 +1025,15 @@ impl App {
         None
     }
 
-    /// The wait the event belongs to, taken out of [`App::reviews`] when `ends`. An event from
-    /// a launch the user stopped waiting for, or one replaced by a newer launch, has none.
-    fn claim(&mut self, id: &str, token: u64, ends: bool) -> Option<Waiting> {
-        let waiting = self.reviews.get(id).filter(|w| w.token == token)?.clone();
-        if ends {
-            self.reviews.remove(id);
-        }
-        Some(waiting)
-    }
-
     fn review_event(&mut self, event: ReviewEvent) -> Option<Effect> {
         match event {
-            ReviewEvent::Opened {
-                id,
-                token,
-                waits,
-                notice,
-            } => {
-                let waiting = self.claim(&id, token, !waits)?;
-                let notice = notice.map(|n| format!(" ({n})")).unwrap_or_default();
-                if waits {
-                    self.say(format!(
-                        "Review open in plannotator-tui; waiting for its decision, r stops waiting{notice}"
-                    ));
-                    return None;
-                }
-                let label = format!("Review open in plannotator-tui; marked done{notice}");
-                self.finish_by_review(&id, waiting.version, Outcome::Recorded, label)
-            }
             ReviewEvent::Decided {
                 id,
-                token,
+                version,
                 decision,
-                direct,
             } => {
-                let waiting = self.claim(&id, token, true)?;
-                let outcome = review::outcome(Some(&decision), direct);
+                let outcome = review::outcome(&decision);
                 let label = match &outcome {
-                    Outcome::Recorded => "Reviewed; feedback went to the agent, marked done",
                     Outcome::Done => "Approved; marked done",
                     Outcome::ReplyAndDone(_) => "Approved with notes; marked done",
                     Outcome::Reply(_) => "Changes requested; replied, still pending",
@@ -1084,11 +1042,48 @@ impl App {
                         return None;
                     }
                 };
-                self.finish_by_review(&id, waiting.version, outcome, label.to_string())
+                self.finish_by_review(&id, version, outcome, label.to_string())
             }
-            ReviewEvent::Failed { id, token, error } => {
-                self.claim(&id, token, true)?;
-                self.warn(format!("Review failed: {error}"));
+            ReviewEvent::Synced { label, message } => {
+                self.pin_selection();
+                self.upsert(*message);
+                if self.visible().is_empty() {
+                    self.visual_anchor = None;
+                }
+                self.say(label);
+                None
+            }
+            ReviewEvent::Closed { .. } => {
+                self.say("Review closed without a decision");
+                None
+            }
+            ReviewEvent::Failed {
+                error,
+                conflict,
+                saved,
+                ..
+            } => {
+                if let Some(current) = conflict {
+                    let current_version = current.version;
+                    self.pin_selection();
+                    self.upsert(*current);
+                    if self.visible().is_empty() {
+                        self.visual_anchor = None;
+                    }
+                    self.warn(format!(
+                        "The message changed after the review opened (now v{current_version}); \
+                         nothing recorded, review it again"
+                    ));
+                } else {
+                    if let Some(saved) = saved {
+                        self.pin_selection();
+                        self.upsert(*saved);
+                        if self.visible().is_empty() {
+                            self.visual_anchor = None;
+                        }
+                    }
+                    self.warn(format!("Review failed: {error}"));
+                }
                 None
             }
         }
@@ -1121,13 +1116,6 @@ impl App {
                 answers: Vec::new(),
                 done: true,
                 dismiss: false,
-            }),
-            Outcome::Recorded => Request::Patch(PatchRequest {
-                if_version: reviewed,
-                ops: vec![
-                    Op::SetStatus(Status::Done),
-                    Op::SetResolution(Resolution::Answered),
-                ],
             }),
             Outcome::ReplyAndDone(text) => reply(text, reviewed, true),
             Outcome::Reply(text) => reply(text, reviewed, false),
@@ -1547,7 +1535,7 @@ impl App {
                             if_version: version,
                         },
                     ),
-                    Closing::Review => return Some(self.launch_review(message)),
+                    Closing::Review => return Some(Effect::Review(Box::new(message))),
                     Closing::Partial(answers) => return Some(self.send_answers(answers, true)),
                     Closing::UnlinkLinear => unreachable!("handled above"),
                 };
@@ -2203,11 +2191,6 @@ impl App {
         let message = self.selected()?;
         let id = message.id.clone();
         let version = message.version;
-        if let Some(waiting) = self.reviews.remove(&id) {
-            waiting.cancel.store(true, Ordering::Relaxed);
-            self.say("Stopped waiting for the review");
-            return None;
-        }
         let message = self.message(&id)?;
         if is_linear_linked(message) {
             self.confirmation = Some(Confirmation {
@@ -2231,22 +2214,6 @@ impl App {
             },
             false,
         )
-    }
-
-    fn launch_review(&mut self, message: Message) -> Effect {
-        self.next_token += 1;
-        let waiting = Waiting {
-            token: self.next_token,
-            version: message.version,
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
-        self.reviews.insert(message.id.clone(), waiting.clone());
-        self.say("Opening the review…");
-        Effect::Review {
-            message: Box::new(message),
-            token: waiting.token,
-            cancel: waiting.cancel,
-        }
     }
 }
 
@@ -2283,16 +2250,6 @@ fn reply(text: String, if_version: u64, finish: bool) -> Request {
         if_version,
         finish,
     }
-}
-
-/// A review launched from the TUI and not yet finished.
-#[derive(Debug, Clone)]
-struct Waiting {
-    /// Tells this launch's events from those of an earlier launch for the same message.
-    token: u64,
-    /// The version the review shows.
-    version: u64,
-    cancel: Arc<AtomicBool>,
 }
 
 /// The first question without an answer.

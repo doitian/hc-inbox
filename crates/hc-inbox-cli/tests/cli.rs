@@ -183,11 +183,39 @@ async fn publish_update_answer_and_reply() {
             ..
         } => {
             assert_eq!(base.as_deref(), Some("main"));
-            assert_eq!(terminal.as_deref(), Some("t12"));
+            assert_eq!(terminal, &None);
             assert!(PathBuf::from(repo.as_ref().unwrap()).is_absolute());
         }
         other => panic!("{other:?}"),
     }
+
+    let socket = server.socket.clone();
+    let outside_hc = tokio::task::spawn_blocking(move || {
+        command(
+            &socket,
+            &["publish", "--title", "Outside hc", "--review-diff"],
+        )
+        .env_remove("HC_TERMINAL_ID")
+        .output()
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(outside_hc.status.success(), "{outside_hc:?}");
+    let outside_id = String::from_utf8_lossy(&outside_hc.stdout)
+        .trim()
+        .to_string();
+    let outside = server.message(&["show", &outside_id, "--json"]).await;
+    assert_eq!(outside.sender, None);
+    assert!(matches!(
+        outside.review,
+        Some(ReviewRequest::Diff {
+            repo: Some(_),
+            uncommitted: true,
+            terminal: None,
+            ..
+        })
+    ));
 
     let text = server.ok(&["show", &id]).await;
     assert!(text.contains("Deploy failed"), "{text}");

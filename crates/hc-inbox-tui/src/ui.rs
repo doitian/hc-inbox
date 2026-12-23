@@ -119,7 +119,7 @@ const HELP: &[(&str, &str)] = &[
     ("a", "all messages / pending only"),
     ("p", "raw payload / message body"),
     ("enter", "answer questions (←/→ switch, tab for a note)"),
-    ("r", "review in plannotator-tui; again to stop waiting"),
+    ("r", "review in plannotator-tui"),
     ("f", "forward to an hc agent or bot"),
     ("ctrl-y", "copy a prompt for an agent to check this message"),
     ("c", "chat with agents picked with @"),
@@ -365,9 +365,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMa
             if open > 0 {
                 spans.push(Span::raw(format!("?{open} ")).yellow().bold());
             }
-            if app.is_reviewing(&message.id) {
-                spans.push(Span::raw("\u{f252} ").yellow());
-            } else if message.review.is_some() {
+            if message.review.is_some() {
                 spans.push(Span::raw("\u{f0f6} ").magenta());
             }
             if let Some(linear) = message.linear.as_ref().filter(|l| l.linked) {
@@ -524,16 +522,11 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Det
         out.push(Line::from(spans));
     }
     if let Some(review) = &message.review {
-        let hint = if app.is_reviewing(&message.id) {
-            "stop waiting"
-        } else {
-            "review"
-        };
         let start = out.len();
         out.push(Line::from(vec![
             Span::raw(format!("\u{f0f6} {}  ", describe_review(review))).magenta(),
             Span::raw("r ").cyan().bold(),
-            Span::raw(hint),
+            Span::raw("review"),
         ]));
         review_range = Some(start..out.len());
     }
@@ -624,12 +617,8 @@ fn detail_lines(app: &App, message: &Message, width: usize, indent: bool) -> Det
 }
 
 fn describe_review(review: &ReviewRequest) -> String {
-    let to = |terminal: &Option<String>| match terminal {
-        Some(terminal) => format!(", feedback to {}", clean(terminal)),
-        None => String::new(),
-    };
     match review {
-        ReviewRequest::File { path, terminal } => format!("file {}{}", clean(path), to(terminal)),
+        ReviewRequest::File { path, .. } => format!("file {}", clean(path)),
         ReviewRequest::Diff {
             repo,
             base,
@@ -654,10 +643,11 @@ fn describe_review(review: &ReviewRequest) -> String {
                 "uncommitted".into()
             };
             let of = repo
-                .as_ref()
-                .map(|repo| format!(" of {}", clean(repo)))
+                .as_deref()
+                .or(terminal.as_deref())
+                .map(|where_| format!(" of {}", clean(where_)))
                 .unwrap_or_default();
-            format!("diff{of} ({scope}){}", to(terminal))
+            format!("diff{of} ({scope})")
         }
     }
 }
@@ -855,9 +845,7 @@ fn render_footer(
             keys.push(hint_item("?", "help", Some(Shortcut::Help)));
             if let Some(message) = selected {
                 keys.push(hint_item("j/k", "move", None));
-                if app.is_reviewing(&message.id) {
-                    keys.push(hint_item("r", "stop waiting", Some(Shortcut::Review)));
-                } else if message.review.is_some()
+                if message.review.is_some()
                     || !message.body.trim().is_empty()
                     || message.payload.is_some()
                 {
@@ -950,21 +938,14 @@ fn render_confirmation(frame: &mut Frame, app: &App, pending: &Confirmation, hit
                 ]
             } else {
                 let (action, warning) = match &pending.action {
-                    Closing::Done => {
-                        let warning = if message
-                            .review
-                            .as_ref()
-                            .and_then(ReviewRequest::terminal)
-                            .is_some()
-                        {
-                            "Marking done won't send answers to the review agent."
-                        } else if message.answers.is_empty() {
+                    Closing::Done => (
+                        "Mark done?".to_owned(),
+                        if message.answers.is_empty() {
                             "This closes the message without sending any answers."
                         } else {
                             "Only saved answers will be included."
-                        };
-                        ("Mark done?".to_owned(), warning)
-                    }
+                        },
+                    ),
                     Closing::Dismiss => (
                         "Dismiss?".into(),
                         "Dismissal sends no answers, even those already saved.",

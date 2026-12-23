@@ -1,16 +1,14 @@
-//! Review requests, handed to plannotator-tui's hc launchers.
+//! Review requests, run in-place in the inbox's terminal with `plannotator-tui --gate`.
 //!
-//! `plannotator-tui hc open|review` start the review in a terminal of its own and exit as
-//! soon as it is on screen, printing nothing. Only `hc open --gate --result-file` reports how the
-//! review ended, by writing a JSON record to that file when it does. So a file review is waited
-//! on through its result file, and a diff review is done once its launcher succeeds: the
-//! review sends its feedback straight to the agent in `terminal`.
+//! File, folder and body reviews run `plannotator-tui <path> --gate --json --result-file <tmp>`
+//! and write their JSON decision to `<tmp>` when the review closes. Diff reviews run
+//! `plannotator-tui review [<scope>] --gate <repo>` with `PLANNOTATOR_TUI_DELIVER_CMD` set to a
+//! helper in a private temporary folder, so every `Send` and `Approve` hands its text back to
+//! `hc-inbox-tui` to post through `hc-inbox-server`.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hc_inbox_proto::{Message, ReviewRequest};
@@ -19,48 +17,81 @@ use tempfile::TempDir;
 
 use crate::pretty;
 
-const RESULT_POLL: Duration = Duration::from_millis(250);
+const SPOOL_POLL: Duration = Duration::from_millis(25);
+const REVIEW_APPROVED: &str = "# Code Review\n\nCode review completed — no changes requested.";
+const REVIEW_APPROVED_WITH_NOTES_PREFIX: &str = "# Code Review — Approved with Notes\n\n";
+
+const CLEARED_ENV: &[&str] = &[
+    "HC_TERMINAL_ID",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_PLUGIN_CONTEXT_JSON",
+    "REX_SESSION",
+    "REX_BLOCK",
+    "PLANNOTATOR_TUI_PI_PID",
+    "PLANNOTATOR_TUI_REX_BLOCK",
+    "PLANNOTATOR_TUI_REX_PID",
+    "PLANNOTATOR_TUI_HC_TERMINAL",
+    "PLANNOTATOR_TUI_HC_PID",
+    "PLANNOTATOR_TUI_DELIVER_TO",
+    "PLANNOTATOR_TUI_DELIVER_AGENT",
+    "PLANNOTATOR_TUI_DELIVER_CMD",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Capture {
+    ResultFile(PathBuf),
+    DeliverSpool { bin: PathBuf, spool: PathBuf },
+}
 
 /// How to start one review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     /// The arguments after `plannotator-tui`.
     pub args: Vec<String>,
-    /// Where the review writes its decision; only file reviews have one.
-    pub result_file: Option<PathBuf>,
-    /// The agent the review sends its feedback to.
-    pub terminal: Option<String>,
+    pub capture: Capture,
 }
 
-pub fn launch(request: &ReviewRequest, result_file: &Path, own_terminal: Option<&str>) -> Launch {
-    let mut args: Vec<String> = vec!["hc".into()];
-    let terminal = request.terminal().map(str::to_string);
-    let target = terminal.as_deref().or(own_terminal);
-    let result = match request {
+pub fn launch(request: &ReviewRequest, dir: &Path, hc: Option<&Path>) -> Result<Launch, String> {
+    match request {
         ReviewRequest::File { path, .. } => {
-            args.extend([
-                "open".into(),
-                path.clone(),
+            let result_file = dir.join("result.json");
+            let args = vec![
+                file_arg(path),
                 "--gate".into(),
+                "--json".into(),
                 "--result-file".into(),
                 result_file.display().to_string(),
-            ]);
-            if let Some(target) = target {
-                args.extend(["--terminal".into(), target.to_string()]);
-            }
-            Some(result_file.to_path_buf())
+            ];
+            Ok(Launch {
+                args,
+                capture: Capture::ResultFile(result_file),
+            })
         }
         ReviewRequest::Diff {
-            repo: _,
+            repo,
             base,
             commit,
             pr,
             staged,
             unstaged,
             uncommitted: _,
-            terminal: _,
+            terminal,
         } => {
-            args.push("review".into());
+            let repo_dir = match repo.as_deref().filter(|s| !s.is_empty()) {
+                Some(dir) => dir.to_string(),
+                None => {
+                    let terminal = terminal
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "a diff review needs a repo".to_string())?;
+                    let hc = hc.ok_or_else(|| {
+                        format!("diff review has no repo and cannot query terminal {terminal}")
+                    })?;
+                    terminal_cwd(hc, terminal)?
+                }
+            };
+            let mut args = vec!["review".to_string()];
             if let Some(base) = base {
                 args.extend(["--base".into(), base.clone()]);
             } else if let Some(commit) = commit {
@@ -73,51 +104,142 @@ pub fn launch(request: &ReviewRequest, result_file: &Path, own_terminal: Option<
                 args.push("--unstaged".into());
             }
             args.push("--gate".into());
-            if let Some(target) = target {
-                args.extend(["--terminal".into(), target.to_string()]);
-            }
-            None
+            args.push(repo_arg(&repo_dir));
+            let (bin, spool) = write_deliver_helper(dir)
+                .map_err(|err| format!("cannot prepare review delivery helper: {err}"))?;
+            Ok(Launch {
+                args,
+                capture: Capture::DeliverSpool { bin, spool },
+            })
         }
-    };
-    Launch {
-        args,
-        result_file: result,
-        terminal,
     }
 }
 
-/// A review ready to start: the launch, and the folder holding its result file and, for a
-/// message without a request, the body and payload it reviews. The folder goes when the review is dropped.
+fn file_arg(path: &str) -> String {
+    let is_subcommand = matches!(
+        path,
+        "config" | "herdr" | "rex" | "hc" | "pi" | "last" | "review"
+    );
+    if !Path::new(path).is_absolute() && (path.starts_with('-') || is_subcommand) {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
+}
+
+fn repo_arg(repo: &str) -> String {
+    let looks_like_pr_or_flag = repo.starts_with('-')
+        || repo.starts_with('#')
+        || (!repo.is_empty() && repo.chars().all(|c| c.is_ascii_digit()));
+    if !Path::new(repo).is_absolute() && looks_like_pr_or_flag {
+        format!("./{repo}")
+    } else {
+        repo.to_string()
+    }
+}
+
+fn terminal_cwd(hc: &Path, terminal: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Info {
+        cwd: Option<PathBuf>,
+        foreground: Option<Foreground>,
+    }
+    #[derive(Deserialize)]
+    struct Foreground {
+        cwd: Option<PathBuf>,
+    }
+    let output = Command::new(hc)
+        .args(["get", "--json", "--", terminal])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot run {}: {err}", hc.display()))?;
+    if !output.status.success() {
+        return Err(format!("cannot find repository for terminal {terminal}"));
+    }
+    let info: Info = serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("unreadable hc get output for {terminal}: {err}"))?;
+    info.foreground
+        .and_then(|fg| fg.cwd)
+        .or(info.cwd)
+        .map(|cwd| cwd.display().to_string())
+        .ok_or_else(|| format!("terminal {terminal} reported no working directory"))
+}
+
+fn write_deliver_helper(dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let bin = dir.join("bin");
+    let spool = dir.join("spool");
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(&spool)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = bin.join("hc-inbox");
+        let body = "#!/bin/sh\n\
+set -eu\n\
+dir=$HC_INBOX_REVIEW_SPOOL\n\
+n=0\n\
+while [ -e \"$dir/$n.req\" ]; do n=$((n + 1)); done\n\
+cat > \"$dir/$n.tmp\"\n\
+mv \"$dir/$n.tmp\" \"$dir/$n.req\"\n\
+while [ ! -e \"$dir/$n.res\" ]; do sleep 0.02; done\n\
+code=$(sed -n '1p' \"$dir/$n.res\")\n\
+if [ \"$code\" != \"0\" ]; then\n\
+  sed '1d' \"$dir/$n.res\" >&2\n\
+  exit \"$code\"\n\
+fi\n";
+        std::fs::write(&script, body)?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(windows)]
+    {
+        let script = bin.join("hc-inbox.cmd");
+        let body = "@echo off\r\n\
+powershell -NoProfile -Command ^\r\n\
+  \"$dir = $env:HC_INBOX_REVIEW_SPOOL; \" ^\r\n\
+  \"$n = 0; while (Test-Path \\\"$dir\\$n.req\\\") { $n++ }; \" ^\r\n\
+  \"$in = [Console]::In.ReadToEnd(); \" ^\r\n\
+  \"[IO.File]::WriteAllText(\\\"$dir\\$n.tmp\\\", $in); \" ^\r\n\
+  \"Move-Item \\\"$dir\\$n.tmp\\\" \\\"$dir\\$n.req\\\"; \" ^\r\n\
+  \"while (-not (Test-Path \\\"$dir\\$n.res\\\")) { Start-Sleep -Milliseconds 20 }; \" ^\r\n\
+  \"$lines = [IO.File]::ReadAllLines(\\\"$dir\\$n.res\\\"); \" ^\r\n\
+  \"if ($lines[0] -ne '0') { [Console]::Error.WriteLine(($lines[1..($lines.Length-1)] -join \\\"`n\\\")); exit [int]$lines[0] }\"\r\n";
+        std::fs::write(&script, body)?;
+    }
+    Ok((bin, spool))
+}
+
+/// A review ready to start: the launch, and the temporary folder holding its result file or
+/// delivery spool and, for a message without a request, the body and payload it reviews.
 #[derive(Debug)]
 pub struct Review {
     pub id: String,
-    /// Set by the caller for one launch; every event of the launch carries it.
-    pub token: u64,
+    pub version: u64,
     pub launch: Launch,
     _dir: TempDir,
 }
 
 /// The message's review request, or a file review of its body and payload when it has none.
-/// `own_terminal` is the inbox's hc terminal, for a file review without a delivery target.
-pub fn prepare(message: &Message, token: u64, own_terminal: Option<&str>) -> io::Result<Review> {
+pub fn prepare(message: &Message, hc: Option<&Path>) -> Result<Review, String> {
     let dir = tempfile::Builder::new()
         .prefix("hc-inbox-review")
-        .tempdir()?;
+        .tempdir()
+        .map_err(|err| err.to_string())?;
     let request = match &message.review {
         Some(request) => request.clone(),
         None => {
             let path = dir.path().join(format!("{}.md", file_stem(&message.id)));
-            std::fs::write(&path, body_document(message))?;
+            std::fs::write(&path, body_document(message)).map_err(|err| err.to_string())?;
             ReviewRequest::File {
                 path: path.display().to_string(),
                 terminal: None,
             }
         }
     };
+    let launch = launch(&request, dir.path(), hc)?;
     Ok(Review {
         id: message.id.clone(),
-        token,
-        launch: launch(&request, &dir.path().join("result.json"), own_terminal),
+        version: message.version,
+        launch,
         _dir: dir,
     })
 }
@@ -190,14 +312,11 @@ pub struct Decision {
     pub feedback: Option<String>,
 }
 
-/// What a finished review does to its message.
+/// What a finished file or body review does to its message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Done, resolution answered, as the user's answer: those waiting on the message are told.
     Done,
-    /// Done, resolution answered, telling nobody: the review answers the agent itself, and when it reports no
-    /// decision the user has made none yet.
-    Recorded,
     /// A reply with the feedback, then done.
     ReplyAndDone(String),
     /// A reply with the feedback; the message stays pending for a new version.
@@ -205,113 +324,243 @@ pub enum Outcome {
     Nothing,
 }
 
-/// `decision` is `None` when the review reports none (diff reviews). When `direct`,
-/// the review delivered its feedback to the agent itself and the message only records that the
-/// review happened.
-pub fn outcome(decision: Option<&Decision>, direct: bool) -> Outcome {
-    let Some(decision) = decision else {
-        return Outcome::Recorded;
-    };
+pub fn outcome(decision: &Decision) -> Outcome {
     let feedback = decision
         .feedback
         .as_deref()
         .map(str::trim)
         .filter(|feedback| !feedback.is_empty())
         .map(str::to_string);
-    match (decision.decision, direct, feedback) {
-        (Verdict::Dismissed, ..) => Outcome::Nothing,
-        (_, true, _) => Outcome::Recorded,
-        (Verdict::Approved, false, None) => Outcome::Done,
-        (Verdict::Approved, false, Some(feedback)) => Outcome::ReplyAndDone(feedback),
-        (Verdict::Annotated, false, Some(feedback)) => Outcome::Reply(feedback),
-        (Verdict::Annotated, false, None) => Outcome::Nothing,
+    match (decision.decision, feedback) {
+        (Verdict::Dismissed, _) => Outcome::Nothing,
+        (Verdict::Approved, None) => Outcome::Done,
+        (Verdict::Approved, Some(feedback)) => Outcome::ReplyAndDone(feedback),
+        (Verdict::Annotated, Some(feedback)) => Outcome::Reply(feedback),
+        (Verdict::Annotated, None) => Outcome::Nothing,
     }
 }
 
+/// One send or approval emitted by `plannotator-tui review --gate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffAction {
+    Reply(String),
+    Approve { notes: Option<String> },
+}
+
+pub fn parse_diff_delivery(input: &str) -> Option<DiffAction> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == REVIEW_APPROVED {
+        Some(DiffAction::Approve { notes: None })
+    } else if trimmed.starts_with(REVIEW_APPROVED_WITH_NOTES_PREFIX.trim_end()) {
+        Some(DiffAction::Approve {
+            notes: Some(trimmed.to_string()),
+        })
+    } else {
+        Some(DiffAction::Reply(trimmed.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeliverError {
+    pub error: String,
+    pub conflict: Option<Box<Message>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ReviewEvent {
-    /// The launcher put the review on screen. `waits` says a decision will follow;
-    /// `notice` is what the launcher printed, such as how to attach when no window showed it.
-    Opened {
-        id: String,
-        token: u64,
-        waits: bool,
-        notice: Option<String>,
-    },
     Decided {
         id: String,
-        token: u64,
+        version: u64,
         decision: Decision,
-        direct: bool,
+    },
+    Synced {
+        label: String,
+        message: Box<Message>,
+    },
+    Closed {
+        id: String,
     },
     Failed {
         id: String,
-        token: u64,
         error: String,
+        conflict: Option<Box<Message>>,
+        saved: Option<Box<Message>>,
     },
 }
 
-/// Without `HC_TERMINAL_ID`, hc gives the review terminal no parent, so it outlives the
-/// inbox terminal it was opened from.
 fn command(program: &Path, launch: &Launch) -> Command {
     let mut command = Command::new(program);
     command
         .args(&launch.args)
-        .env_remove("HC_TERMINAL_ID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
         .stderr(Stdio::piped());
+    for var in CLEARED_ENV {
+        command.env_remove(var);
+    }
+    if let Capture::DeliverSpool { bin, spool } = &launch.capture {
+        let mut paths = vec![bin.clone()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            command.env("PATH", joined);
+        }
+        command.env("HC_INBOX_REVIEW_SPOOL", spool);
+        command.env("PLANNOTATOR_TUI_DELIVER_CMD", "hc-inbox");
+    }
     command
 }
 
-/// Starts the review with `program` and reports how it goes, until it ends or `cancel` is set.
+/// Runs `review` synchronously in the caller's terminal and returns its outcome.
 pub fn run(
     program: &Path,
     review: Review,
-    cancel: &Arc<AtomicBool>,
-    mut report: impl FnMut(ReviewEvent),
-) {
+    mut deliver: impl FnMut(DiffAction) -> Result<Message, DeliverError>,
+) -> ReviewEvent {
     let id = review.id.clone();
-    let token = review.token;
-    let failed = |error: String| ReviewEvent::Failed {
+    let version = review.version;
+    let failed = |error: String, saved: Option<Message>| ReviewEvent::Failed {
         id: id.clone(),
-        token,
         error,
+        conflict: None,
+        saved: saved.map(Box::new),
     };
-    let output = match command(program, &review.launch).output() {
-        Ok(output) => output,
-        Err(err) => return report(failed(format!("cannot run {}: {err}", program.display()))),
+    let mut child = match command(program, &review.launch).spawn() {
+        Ok(child) => child,
+        Err(err) => return failed(format!("cannot run {}: {err}", program.display()), None),
     };
-    if !output.status.success() {
-        return report(failed(launcher_error(&output.stderr, output.status)));
-    }
-    let notice = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let result_file = review.launch.result_file.clone();
-    report(ReviewEvent::Opened {
-        id: id.clone(),
-        token,
-        waits: result_file.is_some(),
-        notice: (!notice.is_empty()).then_some(notice),
+    let stderr_pipe = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = io::Read::read_to_end(&mut pipe, &mut bytes);
+        }
+        bytes
     });
-    let Some(result_file) = result_file else {
-        return;
-    };
-    let direct = review.launch.terminal.is_some();
-    while !cancel.load(Ordering::Relaxed) {
-        match std::fs::read_to_string(&result_file) {
-            Ok(text) => {
-                return report(match serde_json::from_str(text.trim()) {
+
+    match &review.launch.capture {
+        Capture::ResultFile(result_file) => {
+            let status = match child.wait() {
+                Ok(status) => status,
+                Err(err) => return failed(format!("waiting for plannotator-tui: {err}"), None),
+            };
+            let stderr = stderr_reader.join().unwrap_or_default();
+            if !status.success() {
+                return failed(launcher_error(&stderr, status), None);
+            }
+            match std::fs::read_to_string(result_file) {
+                Ok(text) => match serde_json::from_str(text.trim()) {
                     Ok(decision) => ReviewEvent::Decided {
                         id,
-                        token,
+                        version,
                         decision,
-                        direct,
                     },
-                    Err(err) => failed(format!("unreadable review result: {err}")),
-                });
+                    Err(err) => failed(format!("unreadable review result: {err}"), None),
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => ReviewEvent::Closed { id },
+                Err(err) => failed(format!("cannot read the review result: {err}"), None),
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => std::thread::sleep(RESULT_POLL),
-            Err(err) => return report(failed(format!("cannot read the review result: {err}"))),
+        }
+        Capture::DeliverSpool { spool, .. } => {
+            let mut state = SpoolState::default();
+            let status = loop {
+                state.drain(spool, &mut deliver);
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => std::thread::sleep(SPOOL_POLL),
+                    Err(err) => {
+                        return failed(
+                            format!("waiting for plannotator-tui: {err}"),
+                            state.last_saved,
+                        );
+                    }
+                }
+            };
+            state.drain(spool, &mut deliver);
+            let stderr = stderr_reader.join().unwrap_or_default();
+            if !status.success() {
+                return failed(launcher_error(&stderr, status), state.last_saved);
+            }
+            if let Some(err) = state.last_error {
+                return ReviewEvent::Failed {
+                    id,
+                    error: err.error,
+                    conflict: err.conflict,
+                    saved: state.last_saved.map(Box::new),
+                };
+            }
+            match state.last_saved {
+                Some(message) => {
+                    let label = match (state.approved, state.sent_notes) {
+                        (true, true) => "Approved with notes; marked done",
+                        (true, false) => "Approved; marked done",
+                        (false, _) => "Changes requested; replied, still pending",
+                    };
+                    ReviewEvent::Synced {
+                        label: label.into(),
+                        message: Box::new(message),
+                    }
+                }
+                None => ReviewEvent::Closed { id },
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SpoolState {
+    next: usize,
+    last_saved: Option<Message>,
+    sent_notes: bool,
+    approved: bool,
+    last_error: Option<DeliverError>,
+}
+
+impl SpoolState {
+    fn drain(
+        &mut self,
+        spool: &Path,
+        deliver: &mut impl FnMut(DiffAction) -> Result<Message, DeliverError>,
+    ) {
+        loop {
+            let req = spool.join(format!("{}.req", self.next));
+            let Ok(content) = std::fs::read_to_string(&req) else {
+                break;
+            };
+            let res_body = match parse_diff_delivery(&content) {
+                None => "0\n".to_string(),
+                Some(action) => {
+                    let has_notes = matches!(
+                        &action,
+                        DiffAction::Reply(_) | DiffAction::Approve { notes: Some(_) }
+                    );
+                    let is_approve = matches!(&action, DiffAction::Approve { .. });
+                    match deliver(action) {
+                        Ok(message) => {
+                            self.sent_notes |= has_notes;
+                            self.approved |= is_approve;
+                            self.last_saved = Some(message);
+                            self.last_error = None;
+                            "0\n".to_string()
+                        }
+                        Err(err) => {
+                            let body = format!("1\n{}\n", err.error);
+                            self.last_error = Some(err);
+                            body
+                        }
+                    }
+                }
+            };
+            let tmp = spool.join(format!("{}.res.tmp", self.next));
+            let res = spool.join(format!("{}.res", self.next));
+            if std::fs::write(&tmp, res_body).is_ok() {
+                let _ = std::fs::rename(&tmp, &res);
+            }
+            self.next += 1;
         }
     }
 }
@@ -320,7 +569,11 @@ fn launcher_error(stderr: &[u8], status: std::process::ExitStatus) -> String {
     let stderr = String::from_utf8_lossy(stderr);
     let message = stderr
         .lines()
-        .map(|line| line.trim_start_matches("plannotator_tui: ").trim())
+        .map(|line| {
+            line.trim_start_matches("plannotator_tui: ")
+                .trim_start_matches("plannotator-tui: ")
+                .trim()
+        })
         .find(|line| !line.is_empty());
     match message {
         Some(message) => message.to_string(),
@@ -342,78 +595,70 @@ mod tests {
     }
 
     #[test]
-    fn a_file_review_is_gated_with_a_result_file() {
-        let result = Path::new("/tmp/r/result.json");
+    fn a_file_review_uses_direct_gate_with_json_result_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected_result = dir.path().join("result.json");
         let open = launch(
             &request(json!({ "kind": "file", "path": "/work/plan.md" })),
-            result,
+            dir.path(),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             open.args,
             strings(&[
-                "hc",
-                "open",
                 "/work/plan.md",
                 "--gate",
+                "--json",
                 "--result-file",
-                "/tmp/r/result.json"
+                &expected_result.display().to_string(),
             ])
         );
-        assert_eq!(open.result_file.as_deref(), Some(result));
-        assert_eq!(open.terminal, None);
+        assert_eq!(open.capture, Capture::ResultFile(expected_result));
 
-        let direct = launch(
-            &request(json!({ "kind": "file", "path": "/work/plan.md", "terminal": "t12" })),
-            result,
-            Some("t7"),
-        );
-        assert!(direct.args.ends_with(&strings(&["--terminal", "t12"])));
-        assert_eq!(direct.terminal.as_deref(), Some("t12"));
+        let subcommand_named = launch(
+            &request(json!({ "kind": "file", "path": "review" })),
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(subcommand_named.args[0], "./review");
     }
 
     #[test]
-    fn a_file_review_without_a_target_uses_the_inbox_terminal_without_delivering_to_it() {
-        let result = Path::new("/tmp/r/result.json");
-        let body = launch(
+    fn the_command_clears_ambient_agent_delivery_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_launch = launch(
             &request(json!({ "kind": "file", "path": "/work/plan.md" })),
-            result,
-            Some("t7"),
-        );
-        assert_eq!(
-            body.args,
-            strings(&[
-                "hc",
-                "open",
-                "/work/plan.md",
-                "--gate",
-                "--result-file",
-                "/tmp/r/result.json",
-                "--terminal",
-                "t7"
-            ])
-        );
-        assert_eq!(body.terminal, None);
-    }
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        let cmd = command(Path::new("plannotator-tui"), &file_launch);
+        for key in ["HC_TERMINAL_ID", "HERDR_ENV", "HERDR_PLUGIN_CONTEXT_JSON"] {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "missing env_remove for {key}"
+            );
+        }
 
-    #[test]
-    fn the_launcher_drops_the_inbox_terminal_so_the_review_is_not_its_child() {
-        let launch = launch(
-            &request(json!({ "kind": "file", "path": "/work/plan.md" })),
-            Path::new("/tmp/r/result.json"),
-            Some("t7"),
-        );
-        let command = command(Path::new("plannotator-tui"), &launch);
+        let diff_launch = launch(
+            &request(json!({ "kind": "diff", "repo": "/work/app", "uncommitted": true })),
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        let diff_cmd = command(Path::new("plannotator-tui"), &diff_launch);
         assert!(
-            command
+            diff_cmd
                 .get_envs()
-                .any(|(key, value)| key == "HC_TERMINAL_ID" && value.is_none())
+                .any(|(k, v)| k == "PLANNOTATOR_TUI_DELIVER_CMD"
+                    && v == Some(std::ffi::OsStr::new("hc-inbox")))
         );
     }
 
     #[test]
-    fn a_diff_review_names_its_scope() {
-        let result = Path::new("/tmp/r/result.json");
+    fn a_diff_review_names_its_scope_and_repo() {
         let cases = [
             (json!({ "base": "main" }), vec!["--base", "main"]),
             (json!({ "commit": "abc1" }), vec!["--commit", "abc1"]),
@@ -423,18 +668,28 @@ mod tests {
             (json!({ "uncommitted": true }), vec![]),
         ];
         for (scope, flags) in cases {
-            let mut value = json!({ "kind": "diff", "repo": "/work/app", "terminal": "t12" });
+            let dir = tempfile::tempdir().unwrap();
+            let mut value = json!({ "kind": "diff", "repo": "/work/app" });
             value
                 .as_object_mut()
                 .unwrap()
                 .extend(scope.as_object().unwrap().clone());
-            let diff = launch(&request(value), result, Some("t7"));
-            let mut expected = strings(&["hc", "review"]);
+            let diff = launch(&request(value), dir.path(), None).unwrap();
+            let mut expected = strings(&["review"]);
             expected.extend(strings(&flags));
-            expected.extend(strings(&["--gate", "--terminal", "t12"]));
+            expected.extend(strings(&["--gate", "/work/app"]));
             assert_eq!(diff.args, expected);
-            assert_eq!(diff.result_file, None, "hc review reports no decision");
+            assert!(matches!(diff.capture, Capture::DeliverSpool { .. }));
         }
+
+        let dir = tempfile::tempdir().unwrap();
+        let numeric = launch(
+            &request(json!({ "kind": "diff", "repo": "123", "uncommitted": true })),
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(numeric.args.last().unwrap(), "./123");
     }
 
     #[test]
@@ -445,17 +700,24 @@ mod tests {
             "created": "2026-01-02T03:04:05Z", "updated": "2026-01-02T03:04:05Z"
         }))
         .unwrap();
-        let review = prepare(&message, 1, None).unwrap();
-        let path = PathBuf::from(&review.launch.args[2]);
-        assert_eq!(review.launch.args[1], "open");
+        let review = prepare(&message, None).unwrap();
+        let path = PathBuf::from(&review.launch.args[0]);
+        assert_eq!(review.launch.args[1], "--gate");
+        assert_eq!(review.launch.args[2], "--json");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "# Plan\n\nStep one\n"
         );
-        let result = review.launch.result_file.clone().unwrap();
+        let Capture::ResultFile(result) = &review.launch.capture else {
+            panic!("expected ResultFile");
+        };
         assert!(!result.exists() && result.parent().unwrap().is_dir());
+        let result = result.clone();
         drop(review);
-        assert!(!path.exists(), "the folder goes with the review");
+        assert!(
+            !path.exists() && !result.exists(),
+            "the folder goes with the review"
+        );
     }
 
     #[test]
@@ -509,35 +771,50 @@ mod tests {
     }
 
     #[test]
+    fn diff_deliveries_distinguish_bare_approval_approval_with_notes_and_feedback() {
+        assert_eq!(
+            parse_diff_delivery(REVIEW_APPROVED),
+            Some(DiffAction::Approve { notes: None })
+        );
+        let with_notes = format!(
+            "{REVIEW_APPROVED_WITH_NOTES_PREFIX}Review directory: /app\n\n# Code Review Feedback\n\n## a.rs:1\n\nnit"
+        );
+        assert_eq!(
+            parse_diff_delivery(&with_notes),
+            Some(DiffAction::Approve {
+                notes: Some(with_notes)
+            })
+        );
+        assert_eq!(
+            parse_diff_delivery("# Code Review Feedback\n\n1. fix this"),
+            Some(DiffAction::Reply(
+                "# Code Review Feedback\n\n1. fix this".into()
+            ))
+        );
+        assert_eq!(parse_diff_delivery("  \n"), None);
+    }
+
+    #[test]
     fn outcomes_follow_the_design() {
         let decision = |verdict, feedback: Option<&str>| Decision {
             decision: verdict,
             feedback: feedback.map(str::to_string),
         };
-        assert_eq!(outcome(None, true), Outcome::Recorded);
-        assert_eq!(outcome(None, false), Outcome::Recorded);
+        assert_eq!(outcome(&decision(Verdict::Approved, None)), Outcome::Done);
         assert_eq!(
-            outcome(Some(&decision(Verdict::Annotated, Some("x"))), true),
-            Outcome::Recorded
-        );
-        assert_eq!(
-            outcome(Some(&decision(Verdict::Dismissed, None)), true),
-            Outcome::Nothing
-        );
-        assert_eq!(
-            outcome(Some(&decision(Verdict::Approved, None)), false),
-            Outcome::Done
-        );
-        assert_eq!(
-            outcome(Some(&decision(Verdict::Approved, Some("nit"))), false),
+            outcome(&decision(Verdict::Approved, Some("nit"))),
             Outcome::ReplyAndDone("nit".into())
         );
         assert_eq!(
-            outcome(Some(&decision(Verdict::Annotated, Some("fix"))), false),
+            outcome(&decision(Verdict::Annotated, Some("fix"))),
             Outcome::Reply("fix".into())
         );
         assert_eq!(
-            outcome(Some(&decision(Verdict::Dismissed, None)), false),
+            outcome(&decision(Verdict::Annotated, None)),
+            Outcome::Nothing
+        );
+        assert_eq!(
+            outcome(&decision(Verdict::Dismissed, None)),
             Outcome::Nothing
         );
     }
@@ -547,8 +824,8 @@ mod tests {
     fn launcher_errors_lose_the_program_prefix() {
         let status = Command::new("false").status().unwrap();
         assert_eq!(
-            launcher_error(b"plannotator_tui: no hc terminal\n", status),
-            "no hc terminal"
+            launcher_error(b"plannotator_tui: no such file or folder\n", status),
+            "no such file or folder"
         );
         assert!(launcher_error(b"", status).starts_with("plannotator-tui failed"));
     }

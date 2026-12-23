@@ -678,8 +678,7 @@ impl Store {
                     _ => message.answers.clone(),
                 };
                 Send::Reply {
-                    to_sender: message.sender_awaits()
-                        && !may_only_open_a_review(message, &request),
+                    to_sender: message.sender_awaits(),
                     reply: Box::new(Reply {
                         in_reply_to: message.id.clone(),
                         from: Address::user(),
@@ -1200,19 +1199,6 @@ fn queued_messages(message: &Message, to: &[Address], body: &str) -> Vec<Deliver
         .filter(|subscriber| subscriber.kind != AddressKind::User)
         .map(|subscriber| queued(message, subscriber.clone(), false, body.to_owned()))
         .collect()
-}
-
-/// Whether `request` may come from a TUI that only opened the message's review, not from the user finishing the
-/// message. A TUI from before it closed such a message with a `PATCH` sends an answer that answers nothing and
-/// finishes the message, as soon as a review that plannotator-tui answers in a terminal itself is open. Marking that
-/// message done by hand sends the same request, so neither tells the sender it was answered; a dismissal does.
-fn may_only_open_a_review(message: &Message, request: &AnswerRequest) -> bool {
-    request.answers.is_empty()
-        && !request.dismiss
-        && message
-            .review
-            .as_ref()
-            .is_some_and(|review| review.terminal().is_some())
 }
 
 /// A reply goes to the message's subscribers and, with `to_sender`, to its sender, except the user and whoever wrote
@@ -2186,10 +2172,10 @@ mod tests {
                 to_sender(Resolution::Dismissed),
             ),
             (
-                "a diff review finished without an answer, as a TUI from before did when it opened",
+                "a diff review approved without notes",
                 Some(diff.clone()),
                 false,
-                vec![],
+                to_sender(Resolution::Answered),
             ),
             (
                 "a dismissed diff review",
@@ -2264,8 +2250,8 @@ mod tests {
         }
     }
 
-    /// A message with a question and a review plannotator-tui answers itself, also sent to a bot.
-    fn question_and_direct_review(store: &Store) -> Message {
+    /// A message with a question and a diff review, also sent to a bot.
+    fn question_and_diff_review(store: &Store) -> Message {
         let message = store
             .publish(PublishRequest {
                 title: "t".into(),
@@ -2274,14 +2260,14 @@ mod tests {
                 status: Some(Status::Pending),
                 questions: vec![question()],
                 review: Some(ReviewRequest::Diff {
-                    repo: None,
+                    repo: Some("/work/app".into()),
                     base: Some("main".into()),
                     commit: None,
                     pr: None,
                     staged: false,
                     unstaged: false,
                     uncommitted: false,
-                    terminal: Some("t12".into()),
+                    terminal: None,
                 }),
                 ..Default::default()
             })
@@ -2305,54 +2291,8 @@ mod tests {
         }
     }
 
-    /// The TUI closes a message as a review plannotator-tui answers itself opens, before the user has decided
-    /// anything: with a `PATCH` now, with an answer that answers nothing before.
     #[test]
-    fn a_review_opening_never_tells_the_sender_its_message_was_answered() {
-        let (_dir, store) = store();
-        let opened = question_and_direct_review(&store);
-        let closed = store
-            .patch(
-                &opened.id,
-                opened.version,
-                vec![
-                    Op::SetStatus(Status::Done),
-                    Op::SetResolution(Resolution::Answered),
-                ],
-            )
-            .unwrap();
-        assert_eq!(closed.resolution, Some(Resolution::Answered));
-        assert!(replies(&store).is_empty(), "the PATCH tells nobody");
-
-        let to_bot = [("bot:triage".to_string(), Some(Resolution::Answered))];
-        let opened = question_and_direct_review(&store);
-        finish(&store, &opened.id, false);
-        assert_eq!(
-            replies(&store),
-            to_bot,
-            "an older TUI's close reaches the subscribers, as it did, and not the sender"
-        );
-
-        let opened = question_and_direct_review(&store);
-        store
-            .answer(
-                &opened.id,
-                AnswerRequest {
-                    answers: vec![no()],
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        finish(&store, &opened.id, false);
-        assert_eq!(
-            replies(&store),
-            to_bot,
-            "nor when a question was answered before the review opened"
-        );
-    }
-
-    #[test]
-    fn an_answer_or_a_dismissal_of_a_message_with_a_direct_review_tells_the_sender() {
+    fn approving_or_dismissing_a_diff_review_tells_the_sender_and_subscribers() {
         let (_dir, store) = store();
         let both = |resolution| {
             [
@@ -2360,7 +2300,25 @@ mod tests {
                 ("bot:triage".to_string(), Some(resolution)),
             ]
         };
-        let answered = question_and_direct_review(&store);
+        let patched = question_and_diff_review(&store);
+        let closed = store
+            .patch(
+                &patched.id,
+                patched.version,
+                vec![
+                    Op::SetStatus(Status::Done),
+                    Op::SetResolution(Resolution::Answered),
+                ],
+            )
+            .unwrap();
+        assert_eq!(closed.resolution, Some(Resolution::Answered));
+        assert!(replies(&store).is_empty(), "a PATCH sends no reply");
+
+        let bare = question_and_diff_review(&store);
+        finish(&store, &bare.id, false);
+        assert_eq!(replies(&store), both(Resolution::Answered));
+
+        let answered = question_and_diff_review(&store);
         store
             .answer(
                 &answered.id,
@@ -2373,7 +2331,7 @@ mod tests {
             .unwrap();
         assert_eq!(replies(&store), both(Resolution::Answered));
 
-        let dismissed = question_and_direct_review(&store);
+        let dismissed = question_and_diff_review(&store);
         finish(&store, &dismissed.id, true);
         assert_eq!(replies(&store), both(Resolution::Dismissed));
     }

@@ -71,17 +71,6 @@ fn job(effect: Option<Effect>) -> Job {
     }
 }
 
-/// The message marked done at `if_version` without an answer, so nobody is sent a reply.
-fn recorded(if_version: u64) -> Request {
-    Request::Patch(hc_inbox_proto::PatchRequest {
-        if_version,
-        ops: vec![
-            Op::SetStatus(Status::Done),
-            Op::SetResolution(Resolution::Answered),
-        ],
-    })
-}
-
 fn confirm_close(app: &mut App, keys: &str) -> Option<Effect> {
     assert!(
         press(app, keys).is_none(),
@@ -1608,7 +1597,6 @@ fn accidental_close_can_be_cancelled_and_the_thread_answered() {
         assert!(press(&mut app, action).is_none());
         assert!(press(&mut app, "\n").is_none());
         app.handle_paste("y\n");
-        assert!(!app.is_reviewing("m1"));
         assert!(screen(&app).contains("y confirm"));
         press(&mut app, "\x1b");
         let request = answer_request(press(&mut app, "\n\n"));
@@ -1838,67 +1826,50 @@ fn j_and_k_are_typed_in_the_forward_filter() {
     assert_eq!(forward.query, "jk");
 }
 
-/// Presses `r` and returns the launch's token.
+/// Presses `r` and returns the reviewed message's version.
 fn start_review(app: &mut App) -> u64 {
     match confirm_close(app, "r") {
-        Some(Effect::Review { token, .. }) => token,
+        Some(Effect::Review(message)) => message.version,
         other => panic!("r reviews, got {other:?}"),
     }
 }
 
-fn opened(id: &str, token: u64, waits: bool) -> Update {
-    Update::Review(ReviewEvent::Opened {
-        id: id.into(),
-        token,
-        waits,
-        notice: None,
-    })
-}
-
-fn decided(id: &str, token: u64, verdict: Verdict, feedback: Option<&str>, direct: bool) -> Update {
+fn decided(id: &str, version: u64, verdict: Verdict, feedback: Option<&str>) -> Update {
     Update::Review(ReviewEvent::Decided {
         id: id.into(),
-        token,
+        version,
         decision: Decision {
             decision: verdict,
             feedback: feedback.map(str::to_string),
         },
-        direct,
     })
 }
 
 #[test]
-fn r_starts_a_review_and_again_stops_waiting() {
-    let mut app = app_with(vec![message(
-        "m",
-        "2026-01-02T03:04:00Z",
+fn r_starts_a_file_or_diff_review() {
+    for review in [
         json!({ "review": { "kind": "file", "path": "/plan.md" } }),
-    )]);
-    let Some(Effect::Review {
-        message, cancel, ..
-    }) = press(&mut app, "r")
-    else {
-        panic!("r reviews");
-    };
-    assert_eq!(message.id, "m");
-    assert!(app.is_reviewing("m"));
-    assert!(press(&mut app, "r").is_none());
-    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(!app.is_reviewing("m"));
+        json!({ "review": { "kind": "diff", "repo": "/work/app", "base": "main" } }),
+    ] {
+        let mut app = app_with(vec![message("m", "2026-01-02T03:04:00Z", review)]);
+        let Some(Effect::Review(launched)) = press(&mut app, "r") else {
+            panic!("r reviews");
+        };
+        assert_eq!(launched.id, "m");
+    }
 }
 
 #[test]
-fn r_refuses_a_diff_request_without_a_terminal() {
+fn r_refuses_a_diff_request_without_a_repo_or_terminal() {
     let mut app = app_with(vec![message(
         "m",
         "2026-01-02T03:04:00Z",
-        json!({ "review": { "kind": "diff", "repo": "/work/app", "base": "main" } }),
+        json!({ "review": { "kind": "diff", "base": "main" } }),
     )]);
     assert!(press(&mut app, "r").is_none());
     let notice = app.notice.clone().unwrap();
     assert!(notice.error);
-    assert!(notice.text.contains("needs a terminal"), "{}", notice.text);
-    assert!(!app.is_reviewing("m"));
+    assert!(notice.text.contains("needs a repo"), "{}", notice.text);
 }
 
 #[test]
@@ -1910,60 +1881,59 @@ fn r_needs_a_request_or_a_body() {
         "2026-01-02T03:04:00Z",
         json!({ "body": "a long plan" }),
     )]);
-    assert!(matches!(press(&mut app, "r"), Some(Effect::Review { .. })));
-}
-
-#[test]
-fn a_review_that_reports_nothing_marks_the_message_done_once_open() {
-    let mut app = app_with(vec![rollback()]);
-    assert!(!rollback().questions.is_empty());
-    let token = start_review(&mut app);
-    assert_eq!(
-        job(app.update(opened("m1", token, false))).request,
-        recorded(4),
-        "not as the user's answer: they have decided nothing, and the question is still open"
-    );
-    assert!(!app.is_reviewing("m1"));
+    assert!(matches!(press(&mut app, "r"), Some(Effect::Review(_))));
 }
 
 #[test]
 fn a_file_review_decision_becomes_the_answer() {
-    let outcome = |verdict, feedback: Option<&str>, direct| {
+    let outcome = |verdict, feedback: Option<&str>| {
         let mut app = app_with(vec![rollback()]);
-        let token = start_review(&mut app);
-        assert!(
-            app.update(opened("m1", token, true)).is_none(),
-            "a file review waits for its decision"
-        );
-        app.update(decided("m1", token, verdict, feedback, direct))
+        let version = start_review(&mut app);
+        app.update(decided("m1", version, verdict, feedback))
             .map(|effect| job(Some(effect)).request)
     };
-    assert_eq!(
-        outcome(Verdict::Annotated, Some("1. fix"), true),
-        Some(recorded(4)),
-        "the review sent the feedback to the agent itself"
-    );
     assert!(matches!(
-        outcome(Verdict::Approved, None, false),
+        outcome(Verdict::Approved, None),
         Some(Request::Answer(AnswerRequest { done: true, .. }))
     ));
     let Some(Request::Reply {
         reply,
         if_version,
         finish,
-    }) = outcome(Verdict::Approved, Some("nit"), false)
+    }) = outcome(Verdict::Approved, Some("nit"))
     else {
         panic!("an approval with notes replies");
     };
     assert!(finish);
     assert_eq!(if_version, 4, "against the version reviewed");
     assert_eq!(reply.text.as_deref(), Some("nit"));
-    let Some(Request::Reply { finish, .. }) = outcome(Verdict::Annotated, Some("fix"), false)
-    else {
+    let Some(Request::Reply { finish, .. }) = outcome(Verdict::Annotated, Some("fix")) else {
         panic!("requested changes reply");
     };
     assert!(!finish, "the message stays pending");
-    assert_eq!(outcome(Verdict::Dismissed, None, false), None);
+    assert_eq!(outcome(Verdict::Dismissed, None), None);
+}
+
+#[test]
+fn a_synced_diff_review_updates_the_message_and_status() {
+    let mut app = app_with(vec![rollback()]);
+    let _version = start_review(&mut app);
+    let mut updated = rollback();
+    updated.version = 6;
+    updated.status = Status::Done;
+    updated.resolution = Some(hc_inbox_proto::Resolution::Answered);
+    assert!(
+        app.update(Update::Review(ReviewEvent::Synced {
+            label: "Approved with notes; marked done".into(),
+            message: Box::new(updated),
+        }))
+        .is_none()
+    );
+    assert!(app.visible().is_empty(), "done message leaves pending list");
+    assert_eq!(
+        app.notice.as_ref().unwrap().text,
+        "Approved with notes; marked done"
+    );
 }
 
 #[test]
@@ -1972,70 +1942,40 @@ fn a_review_of_an_older_version_records_nothing() {
         let mut rewritten = rollback();
         rewritten.version = 5;
         rewritten.body = "A different plan.".into();
-        Update::Event(Box::new(event(rewritten)))
+        rewritten
     };
     for verdict in [Verdict::Approved, Verdict::Annotated] {
         let mut app = app_with(vec![rollback()]);
-        let token = start_review(&mut app);
-        app.update(opened("m1", token, true));
-        app.update(newer());
+        let version = start_review(&mut app);
+        app.update(Update::Event(Box::new(event(newer()))));
         assert!(
-            app.update(decided("m1", token, verdict, Some("notes"), false))
+            app.update(decided("m1", version, verdict, Some("notes")))
                 .is_none(),
             "{verdict:?} of v4 after v5 arrived"
         );
         let notice = app.notice.clone().unwrap();
         assert!(notice.error && notice.text.contains("changed after the review"));
-        assert!(!app.is_reviewing("m1"));
     }
-    let mut app = app_with(vec![rollback()]);
-    let token = start_review(&mut app);
-    app.update(newer());
-    assert!(
-        app.update(opened("m1", token, false)).is_none(),
-        "nor does the diff fallback finish a newer version"
-    );
-}
 
-#[test]
-fn a_launch_the_user_stopped_waiting_for_changes_nothing() {
     let mut app = app_with(vec![rollback()]);
-    let token = start_review(&mut app);
-    press(&mut app, "r");
-    assert!(app.update(opened("m1", token, false)).is_none());
-    assert_eq!(
-        app.notice.as_ref().unwrap().text,
-        "Stopped waiting for the review"
-    );
+    start_review(&mut app);
     assert!(
-        app.update(decided("m1", token, Verdict::Approved, None, false))
-            .is_none()
+        app.update(Update::Review(ReviewEvent::Failed {
+            id: "m1".into(),
+            error: "conflict".into(),
+            conflict: Some(Box::new(newer())),
+            saved: None,
+        }))
+        .is_none()
     );
-}
-
-#[test]
-fn late_events_from_a_replaced_launch_leave_the_new_one_alone() {
-    let mut app = app_with(vec![rollback()]);
-    let first = start_review(&mut app);
-    press(&mut app, "r");
-    let second = start_review(&mut app);
-    assert_ne!(first, second);
-    assert!(app.update(opened("m1", first, false)).is_none());
-    app.update(Update::Review(ReviewEvent::Failed {
-        id: "m1".into(),
-        token: first,
-        error: "late".into(),
-    }));
+    assert_eq!(app.selected().unwrap().version, 5);
     assert!(
-        app.update(decided("m1", first, Verdict::Approved, None, false))
-            .is_none()
+        app.notice
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("changed after the review")
     );
-    assert!(app.is_reviewing("m1"), "the second launch still waits");
-    assert!(!app.notice.as_ref().unwrap().text.contains("late"));
-    assert!(matches!(
-        app.update(decided("m1", second, Verdict::Approved, None, false)),
-        Some(Effect::Job(_))
-    ));
 }
 
 #[test]
@@ -2339,7 +2279,7 @@ fn r_reviews_a_message_with_only_a_payload() {
         "2026-01-02T03:04:00Z",
         json!({ "payload": { "n": 1 } }),
     )]);
-    assert!(matches!(press(&mut app, "r"), Some(Effect::Review { .. })));
+    assert!(matches!(press(&mut app, "r"), Some(Effect::Review(_))));
 }
 
 #[test]
@@ -2885,7 +2825,7 @@ fn mouse_wheel_scrolls_detail_and_clicks_open_questions_or_reviews() {
     click_text(&mut app, "r review");
     assert!(screen_sized(&app, 100, 16).contains("Start review?"));
     let effect = click_text_end(&mut app, "y confirm");
-    assert!(matches!(effect, Some(Effect::Review { .. })));
+    assert!(matches!(effect, Some(Effect::Review(_))));
 
     while !screen_sized(&app, 100, 16).contains("q2: Why?") {
         wheel(&mut app, 60, 5, true, KeyModifiers::NONE);

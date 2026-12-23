@@ -233,10 +233,9 @@ pub enum ReviewRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal: Option<String>,
     },
-    /// Takes exactly one of `base`, `commit`, `pr`, `staged`, `unstaged` and `uncommitted`, and
-    /// a `terminal`: plannotator-tui reviews the repository that terminal's program is in.
+    /// Takes `repo` (or a legacy `terminal`) and exactly one of `base`, `commit`, `pr`,
+    /// `staged`, `unstaged` and `uncommitted`.
     Diff {
-        /// For people reading the request; the review doesn't use it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,7 +257,7 @@ pub enum ReviewRequest {
 }
 
 impl ReviewRequest {
-    /// The terminal plannotator-tui sends the review's feedback to itself, if the request names one.
+    /// Legacy terminal recorded on older review requests.
     pub fn terminal(&self) -> Option<&str> {
         match self {
             ReviewRequest::File { terminal, .. } | ReviewRequest::Diff { terminal, .. } => {
@@ -273,6 +272,7 @@ impl ReviewRequest {
                 Err("a file review needs a path".into())
             }
             ReviewRequest::Diff {
+                repo,
                 base,
                 commit,
                 pr,
@@ -280,13 +280,11 @@ impl ReviewRequest {
                 unstaged,
                 uncommitted,
                 terminal,
-                ..
             } => {
-                if terminal.as_deref().is_none_or(str::is_empty) {
-                    return Err(
-                        "a diff review needs a terminal: the repository reviewed is the one its program is in"
-                            .into(),
-                    );
+                let has_repo = repo.as_deref().is_some_and(|s| !s.is_empty());
+                let has_terminal = terminal.as_deref().is_some_and(|s| !s.is_empty());
+                if !has_repo && !has_terminal {
+                    return Err("a diff review needs a repo".into());
                 }
                 let scopes = [
                     base.is_some(),
@@ -555,13 +553,21 @@ mod tests {
     }
 
     #[test]
-    fn diff_reviews_need_a_terminal() {
+    fn diff_reviews_need_a_repo_or_legacy_terminal() {
         for value in [
-            serde_json::json!({ "kind": "diff", "repo": "/r", "base": "main" }),
-            serde_json::json!({ "kind": "diff", "repo": "/r", "base": "main", "terminal": "" }),
+            serde_json::json!({ "kind": "diff", "base": "main" }),
+            serde_json::json!({ "kind": "diff", "repo": "", "base": "main" }),
+            serde_json::json!({ "kind": "diff", "repo": "", "terminal": "", "base": "main" }),
         ] {
             let review: ReviewRequest = serde_json::from_value(value).unwrap();
-            assert!(review.validate().unwrap_err().contains("needs a terminal"));
+            assert!(review.validate().unwrap_err().contains("needs a repo"));
+        }
+        for valid in [
+            serde_json::json!({ "kind": "diff", "repo": "/r", "base": "main" }),
+            serde_json::json!({ "kind": "diff", "terminal": "t12", "base": "main" }),
+        ] {
+            let review: ReviewRequest = serde_json::from_value(valid).unwrap();
+            review.validate().unwrap();
         }
         assert!(
             serde_json::from_value::<ReviewRequest>(serde_json::json!({ "kind": "last" })).is_err()

@@ -395,10 +395,8 @@ async fn the_users_answer_and_a_dismissal_are_typed_to_the_agent_that_asked() {
     inbox.stop().await;
 }
 
-/// A TUI from before this change, such as one left running across an upgrade, finishes a message with an answer
-/// that answers nothing as soon as a diff or last review opens, before the user has reviewed anything.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_older_tuis_close_as_a_review_opens_types_nothing_to_the_agent() {
+async fn approving_or_dismissing_a_diff_review_delivers_the_resolution_to_the_sender() {
     let inbox = Inbox::start("").await;
     let client = inbox.client();
     let review = client
@@ -409,31 +407,31 @@ async fn an_older_tuis_close_as_a_review_opens_types_nothing_to_the_agent() {
             subscribers: vec![Address::user()],
             status: Some(Status::Pending),
             review: Some(ReviewRequest::Diff {
-                repo: None,
+                repo: Some("/work/app".into()),
                 base: None,
                 commit: None,
                 pr: None,
                 staged: false,
                 unstaged: false,
                 uncommitted: true,
-                terminal: Some("t12".into()),
+                terminal: None,
             }),
             ..Default::default()
         })
         .await
         .unwrap();
-    let legacy = AnswerRequest {
-        if_version: Some(review.version),
-        done: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        serde_json::to_string(&legacy).unwrap(),
-        r#"{"if_version":1,"answers":[],"done":true}"#,
-        "what the released TUI sends"
-    );
-    let closed = client.answer(&review.id, &legacy).await.unwrap();
-    assert_eq!(closed.resolution, Some(Resolution::Answered));
+    let approved = client
+        .answer(
+            &review.id,
+            &AnswerRequest {
+                if_version: Some(review.version),
+                done: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved.resolution, Some(Resolution::Answered));
 
     let dismissed = client
         .publish(&PublishRequest {
@@ -456,22 +454,13 @@ async fn an_older_tuis_close_as_a_review_opens_types_nothing_to_the_agent() {
         )
         .await
         .unwrap();
-    let calls = inbox.wait_for_calls("hc", 1).await;
-    let reply = typed_reply(&calls[0], "t12");
-    assert_eq!(
-        reply.in_reply_to, dismissed.id,
-        "deliveries to one terminal keep their order, so the close sent none"
-    );
-    assert_eq!(reply.resolution, Some(Resolution::Dismissed));
-    let closed = client.get(&review.id).await.unwrap();
-    assert!(
-        !closed
-            .history
-            .iter()
-            .any(|entry| entry.event.name() == "delivered"),
-        "{:?}",
-        closed.history
-    );
+    let calls = inbox.wait_for_calls("hc", 2).await;
+    let first = typed_reply(&calls[0], "t12");
+    assert_eq!(first.in_reply_to, review.id);
+    assert_eq!(first.resolution, Some(Resolution::Answered));
+    let second = typed_reply(&calls[1], "t12");
+    assert_eq!(second.in_reply_to, dismissed.id);
+    assert_eq!(second.resolution, Some(Resolution::Dismissed));
 
     inbox.stop().await;
 }

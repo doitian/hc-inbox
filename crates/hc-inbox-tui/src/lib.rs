@@ -7,6 +7,7 @@ pub mod review;
 pub mod ui;
 pub mod worker;
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -15,11 +16,11 @@ use anyhow::{Context as _, Result};
 use hc_inbox_proto::Endpoint;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use ratatui::crossterm::execute;
+use ratatui::crossterm::{cursor, execute, terminal as term};
 
 use crate::app::{App, Effect};
 use crate::worker::{ClipboardTarget, Job, Update};
@@ -136,7 +137,16 @@ fn event_loop(
         while let Ok(update) = received.try_recv() {
             redraw = true;
             if let Some(effect) = app.update(update)
-                && !carry_out(effect, &mut app, options, updates, jobs)
+                && !carry_out(
+                    effect,
+                    terminal,
+                    &mut inbox_keys,
+                    &mut app,
+                    options,
+                    received,
+                    updates,
+                    jobs,
+                )?
             {
                 return Ok(());
             }
@@ -175,7 +185,16 @@ fn event_loop(
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 redraw = true;
                 if let Some(effect) = app.handle_key(key)
-                    && !carry_out(effect, &mut app, options, updates, jobs)
+                    && !carry_out(
+                        effect,
+                        terminal,
+                        &mut inbox_keys,
+                        &mut app,
+                        options,
+                        received,
+                        updates,
+                        jobs,
+                    )?
                 {
                     return Ok(());
                 }
@@ -199,7 +218,16 @@ fn event_loop(
             {
                 redraw = true;
                 if let Some(effect) = app.handle_mouse(mouse)
-                    && !carry_out(effect, &mut app, options, updates, jobs)
+                    && !carry_out(
+                        effect,
+                        terminal,
+                        &mut inbox_keys,
+                        &mut app,
+                        options,
+                        received,
+                        updates,
+                        jobs,
+                    )?
                 {
                     return Ok(());
                 }
@@ -243,64 +271,107 @@ fn copy_to_clipboard(text: String, kind: ClipboardText, updates: &Sender<Update>
     });
 }
 
-/// Returns `false` to quit.
+fn suspend_terminal(mouse: bool, inbox_keys: &mut Option<InboxKeys>) {
+    *inbox_keys = None;
+    if mouse {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    }
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    let _ = execute!(std::io::stdout(), cursor::Show);
+    let _ = std::io::stdout().flush();
+}
+
+fn resume_terminal(terminal: &mut DefaultTerminal, mouse: bool) -> Result<()> {
+    term::enable_raw_mode().context("enable raw mode after review")?;
+    execute!(
+        std::io::stdout(),
+        term::EnterAlternateScreen,
+        cursor::Hide,
+        DisableFocusChange,
+        EnableBracketedPaste,
+    )
+    .context("restore screen after review")?;
+    if mouse {
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        let _ = event::read();
+    }
+    terminal.clear().context("clear terminal after review")?;
+    Ok(())
+}
+
+/// Returns `Ok(false)` to quit.
+#[allow(clippy::too_many_arguments)]
 fn carry_out(
     effect: Effect,
+    terminal: &mut DefaultTerminal,
+    inbox_keys: &mut Option<InboxKeys>,
     app: &mut App,
     options: &Options,
+    received: &Receiver<Update>,
     updates: &Sender<Update>,
     jobs: &Sender<Job>,
-) -> bool {
-    match effect {
-        Effect::Quit => return false,
-        Effect::CopyPrompt(prompt) => copy_to_clipboard(prompt, ClipboardText::Prompt, updates),
-        Effect::Job(job) => {
-            if let Err(mpsc::SendError(job)) = jobs.send(job) {
-                let error = "the request thread stopped";
-                app.connection = app::Connection::Lost(error.into());
-                app.update(job.unsent(error.into()));
-            }
-        }
-        Effect::Review {
-            message,
-            token,
-            cancel,
-        } => {
-            let id = message.id.clone();
-            let own = std::env::var("HC_TERMINAL_ID")
-                .ok()
-                .filter(|terminal| !terminal.is_empty());
-            match review::prepare(&message, token, own.as_deref()) {
-                Ok(review) => {
-                    let program = options.plannotator.clone();
-                    let updates = updates.clone();
-                    std::thread::spawn(move || {
-                        review::run(&program, review, &cancel, |event| {
-                            let _ = updates.send(Update::Review(event));
-                        });
-                    });
-                }
-                Err(err) => {
-                    app.update(Update::Review(review::ReviewEvent::Failed {
-                        id,
-                        token,
-                        error: format!("cannot prepare the review: {err}"),
-                    }));
+) -> Result<bool> {
+    let mut queue = vec![effect];
+    while let Some(effect) = queue.pop() {
+        match effect {
+            Effect::Quit => return Ok(false),
+            Effect::CopyPrompt(prompt) => copy_to_clipboard(prompt, ClipboardText::Prompt, updates),
+            Effect::Job(job) => {
+                if let Err(mpsc::SendError(job)) = jobs.send(job) {
+                    let error = "the request thread stopped";
+                    app.connection = app::Connection::Lost(error.into());
+                    app.update(job.unsent(error.into()));
                 }
             }
-        }
-        Effect::LoadAgents => {
-            let hc = options.hc.clone();
-            let hc_bot = options.hc_bot.clone();
-            let updates = updates.clone();
-            std::thread::spawn(move || {
-                let own = std::env::var("HC_TERMINAL_ID").ok();
-                let agents = worker::agents(&hc, &hc_bot, own.as_deref());
-                let _ = updates.send(Update::Agents(agents));
-            });
+            Effect::Review(message) => {
+                let id = message.id.clone();
+                match review::prepare(&message, Some(&options.hc)) {
+                    Ok(prepared) => {
+                        suspend_terminal(options.mouse, inbox_keys);
+                        let event =
+                            worker::run_review(&options.endpoint, &options.plannotator, prepared);
+                        let resumed = resume_terminal(terminal, options.mouse);
+                        app.detail_mouse = None;
+                        resumed?;
+                        while let Ok(update) = received.try_recv() {
+                            if let Some(next) = app.update(update) {
+                                queue.push(next);
+                            }
+                        }
+                        if let Some(next) = app.update(Update::Review(event)) {
+                            queue.push(next);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(next) =
+                            app.update(Update::Review(review::ReviewEvent::Failed {
+                                id,
+                                error: format!("cannot prepare the review: {err}"),
+                                conflict: None,
+                                saved: None,
+                            }))
+                        {
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+            Effect::LoadAgents => {
+                let hc = options.hc.clone();
+                let hc_bot = options.hc_bot.clone();
+                let updates = updates.clone();
+                std::thread::spawn(move || {
+                    let own = std::env::var("HC_TERMINAL_ID").ok();
+                    let agents = worker::agents(&hc, &hc_bot, own.as_deref());
+                    let _ = updates.send(Update::Agents(agents));
+                });
+            }
         }
     }
-    true
+    Ok(true)
 }
 
 #[cfg(test)]

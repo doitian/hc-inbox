@@ -108,23 +108,22 @@ hc-inbox-cli publish --to user --status pending --title "Review my change" --rev
 hc-inbox-cli publish --to user --status pending --title "Review the branch" --review-diff --base main
 ```
 
-`--review-diff` reviews the uncommitted changes of the repository your terminal
-(`$HC_TERMINAL_ID`) is working in; follow it with `--base REF`, `--commit SHA`, `--pr N`,
-`--staged` or `--unstaged` to review something else. Diff reviews need `$HC_TERMINAL_ID`;
-in plannotator-tui their feedback goes straight to that terminal, and the inbox sends you
-nothing more except a reply with `resolution` `dismissed` when the person dismisses the
-request instead of reviewing (when reviewed in Linear instead, document comments and the
-resolution come back as inbox replies). For a summary or walkthrough of your work, write
+`--review-diff` reviews the uncommitted changes of the repository in your current
+working directory; follow it with `--base REF`, `--commit SHA`, `--pr N`, `--staged` or
+`--unstaged` to review something else. For a summary or walkthrough of your work, write
 a Markdown file and pass `--review-file`.
 
-A file review's result comes back to you as reply lines, like an answer. A request for
-changes is a reply with the annotations in `text` and no `resolution` (and no
-`linear.linked: true`): the message stays
-pending, so publish the revised file as a new message. An approval is a reply with
-`resolution` `answered`, after a reply with the annotations in `text` when there are any.
-Without a terminal to type them into, read them with `hc-inbox-cli show $id`: the
-annotations are `replied` entries in its history. Don't wait for a file review with
-`watch --status done`, which never sees a request for changes.
+Both file and diff review outcomes come back through the inbox as reply lines, like an
+answer (whether reviewed in `hc-inbox-tui` with `plannotator-tui --gate` or in Linear).
+A request for changes is a reply with the annotations in `text` and no `resolution` (and
+no `linear.linked: true`): the message stays pending (for `--review-file`, publish the
+revised file as a new message; for `--review-diff`, update the working tree/branch or
+reply in the thread). An approval is a reply with `resolution` `answered`, after a reply
+with the annotations in `text` when there are any; a dismissal is a reply with
+`resolution` `dismissed`. Outside herdr-core (no `$HC_TERMINAL_ID` and no `--from`
+address for the server to deliver to), watch the message with `hc-inbox-cli watch`
+(without `--status done`, which misses requests for changes) or poll `hc-inbox-cli show
+$id`: the annotations are `replied` entries in its history.
 
 ## Triage a message (as a bot)
 

@@ -291,28 +291,7 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
             reply,
             if_version,
             finish,
-        } => {
-            let current = client.get(&job.id)?;
-            if current.version != *if_version {
-                return Err(conflict(current));
-            }
-            let replied = client.reply(&job.id, reply)?;
-            if !finish {
-                return Ok(replied);
-            }
-            if replied.version != if_version + 1 {
-                return Err(conflict(replied));
-            }
-            client.answer(
-                &job.id,
-                &AnswerRequest {
-                    if_version: Some(replied.version),
-                    answers: Vec::new(),
-                    done: true,
-                    dismiss: false,
-                },
-            )
-        }
+        } => reply_with_version(client, &job.id, reply, *if_version, *finish),
         Request::LinearTrack {
             if_version,
             project,
@@ -332,6 +311,105 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
         ),
         Request::Send { .. } | Request::Batch { .. } => unreachable!("serve_jobs handles these"),
     }
+}
+
+fn reply_with_version(
+    client: &Client,
+    id: &str,
+    reply: &ReplyRequest,
+    if_version: u64,
+    finish: bool,
+) -> hc_inbox_proto::client::Result<Message> {
+    let current = client.get(id)?;
+    if current.version != if_version {
+        return Err(conflict(current));
+    }
+    let replied = client.reply(id, reply)?;
+    if !finish {
+        return Ok(replied);
+    }
+    if replied.version != if_version + 1 {
+        return Err(conflict(replied));
+    }
+    client.answer(
+        id,
+        &AnswerRequest {
+            if_version: Some(replied.version),
+            answers: Vec::new(),
+            done: true,
+            dismiss: false,
+        },
+    )
+}
+
+pub fn run_review(
+    endpoint: &Endpoint,
+    program: &Path,
+    review: crate::review::Review,
+) -> ReviewEvent {
+    let id = review.id.clone();
+    let mut version = review.version;
+    let mut client: Option<Client> = None;
+    crate::review::run(program, review, |action| {
+        let client = match &mut client {
+            Some(client) => client,
+            None => client.insert(Client::new(endpoint.clone()).map_err(|err| {
+                crate::review::DeliverError {
+                    error: err.to_string(),
+                    conflict: None,
+                }
+            })?),
+        };
+        deliver_diff_action(client, &id, &mut version, action).map_err(|err| {
+            crate::review::DeliverError {
+                conflict: err.current().cloned().map(Box::new),
+                error: err.to_string(),
+            }
+        })
+    })
+}
+
+fn deliver_diff_action(
+    client: &Client,
+    id: &str,
+    version: &mut u64,
+    action: crate::review::DiffAction,
+) -> hc_inbox_proto::client::Result<Message> {
+    let message = match action {
+        crate::review::DiffAction::Reply(notes) => reply_with_version(
+            client,
+            id,
+            &ReplyRequest {
+                from: None,
+                text: Some(notes),
+                answers: Vec::new(),
+            },
+            *version,
+            false,
+        )?,
+        crate::review::DiffAction::Approve { notes: None } => client.answer(
+            id,
+            &AnswerRequest {
+                if_version: Some(*version),
+                answers: Vec::new(),
+                done: true,
+                dismiss: false,
+            },
+        )?,
+        crate::review::DiffAction::Approve { notes: Some(notes) } => reply_with_version(
+            client,
+            id,
+            &ReplyRequest {
+                from: None,
+                text: Some(notes),
+                answers: Vec::new(),
+            },
+            *version,
+            true,
+        )?,
+    };
+    *version = message.version;
+    Ok(message)
 }
 
 /// Whether `err` is how a server from before `dismiss` refuses a dismissal: it drops the key it doesn't know, and

@@ -320,7 +320,8 @@ Forwarding leaves the status unchanged and appends the note only to the delivere
 
 Messages and replies are sent as `hc:$HC_TERMINAL_ID` when that is set; `--from` overrides it. `--review-file` and
 `--review-diff` (the uncommitted changes, or `--base`, `--commit`, `--pr`, `--staged`, `--unstaged`)
-attach a review request; `--review-diff` needs `$HC_TERMINAL_ID`, whose agent gets the feedback in plannotator-tui.
+attach a review request whose feedback and approval come back as inbox replies (watch or poll with `hc-inbox-cli`
+outside herdr-core).
 
 `hc-inbox-cli --skill` prints a SKILL.md that teaches a coding agent to publish, ask questions, take the answers that
 come back, triage and reply. Install it as a skill, or point an agent at the command.
@@ -416,7 +417,7 @@ pane, the top border shows the visible rows and the total. If your terminal send
 | `j`/`k`, `ctrl-j`/`ctrl-k` | Move (`ctrl-j`/`ctrl-k` also move in prompts, where `j`/`k` are typed)   |
 | `enter`                    | Answer the first open question: a choice and an optional note, or text   |
 | `1`–`9` / `o`              | Pick or toggle a numbered choice / open Other, without sending           |
-| `r`                        | Open the review request in plannotator-tui (again: stop waiting for it)  |
+| `r`                        | Open the review request in plannotator-tui                               |
 | `f`                        | Forward to an hc terminal (listed by `hc ls`) or an address like `bot:x` |
 | `c`                        | Chat with agents or bots picked with `@`                                 |
 | `l`                        | Triage in Linear (pick optional project, empty by default) or unlink a tracked issue |
@@ -443,11 +444,10 @@ Use `j`/`k` or the arrow keys for choices past `9`; `Enter` sends the answer.
 marking done, dismissing, starting a review or finishing with skipped questions. `n` or `Esc` goes back.
 To forward any message without closing it, press `f`, choose the recipient with `Enter`, type an optional note,
 then press `Enter` again to send.
-Answering the last open question without skips finishes immediately. Reviews run `plannotator-tui hc open|review`; see
-[Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for what happens to the message after
-each kind. A review of a message body, or of a file request without a `terminal`, opens on the inbox's own hc
-terminal, so run `hc-inbox-tui` inside hc for those. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries
-when they aren't on `PATH`.
+Answering the last open question without skips finishes immediately. Reviews run `plannotator-tui --gate` in-place
+in the inbox's terminal, working both inside Herdr (including peek windows) and in plain terminals; see
+[Questions and plannotator-tui](docs/design.md#questions-and-plannotator-tui) for how feedback and approvals are
+delivered. `--plannotator` and `--hc` (or `$HC_INBOX_HC`) name the binaries when they aren't on `PATH`.
 
 ## Development
 

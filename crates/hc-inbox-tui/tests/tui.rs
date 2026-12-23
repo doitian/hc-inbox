@@ -653,9 +653,8 @@ async fn a_retry_after_a_publish_forwards_what_was_published() {
 #[cfg(unix)]
 mod plannotator {
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::AtomicBool;
 
-    use hc_inbox_proto::ReviewRequest;
+    use hc_inbox_proto::{HistoryEvent, Op, PatchRequest, Resolution, ReviewRequest};
     use hc_inbox_tui::review::{self, ReviewEvent, Verdict};
 
     use super::*;
@@ -663,7 +662,11 @@ mod plannotator {
     impl TestServer {
         /// A stand-in for plannotator-tui: `script` runs with the arguments it was given.
         fn fake_plannotator(&self, script: &str) -> PathBuf {
-            let path = self.dir.path().join("plannotator-tui");
+            self.fake_program("plannotator-tui", script)
+        }
+
+        fn fake_program(&self, name: &str, script: &str) -> PathBuf {
+            let path = self.dir.path().join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path
@@ -681,10 +684,15 @@ mod plannotator {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_file_review_waits_for_the_result_file() {
+    async fn a_file_review_reads_its_decision_from_the_result_file() {
         let server = TestServer::start().await;
-        let program = server.fake_plannotator(&result_file_writer(
-            r#"{"decision":"approved","feedback":"1. typo"}"#,
+        let program = server.fake_plannotator(&format!(
+            r#"if [ -n "${{HERDR_ENV:-}}" ] || [ -n "${{HC_TERMINAL_ID:-}}" ]; then
+      echo "ambient env leaked" >&2
+      exit 1
+    fi
+    {}"#,
+            result_file_writer(r#"{"decision":"approved","feedback":"1. typo"}"#)
         ));
         let message = server
             .publish(PublishRequest {
@@ -695,48 +703,35 @@ mod plannotator {
                 ..pending("plan")
             })
             .await;
-        let review = review::prepare(&message, 1, None).unwrap();
-        let events = tokio::task::spawn_blocking(move || {
-            let mut events = Vec::new();
-            review::run(
-                &program,
-                review,
-                &Arc::new(AtomicBool::new(false)),
-                |event| events.push(event),
-            );
-            events
-        })
-        .await
-        .unwrap();
-        assert!(matches!(
-            &events[0],
-            ReviewEvent::Opened {
-                waits: true,
-                notice: None,
-                ..
-            }
-        ));
+        let review = review::prepare(&message, None).unwrap();
+        let endpoint = server.endpoint();
+        let event =
+            tokio::task::spawn_blocking(move || worker::run_review(&endpoint, &program, review))
+                .await
+                .unwrap();
         let ReviewEvent::Decided {
-            decision, direct, ..
-        } = &events[1]
+            version, decision, ..
+        } = event
         else {
-            panic!("then the decision: {events:?}");
+            panic!("expected Decided, got {event:?}");
         };
+        assert_eq!(version, message.version);
         assert_eq!(decision.decision, Verdict::Approved);
         assert_eq!(decision.feedback.as_deref(), Some("1. typo"));
-        assert!(!direct);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_diff_review_is_done_when_its_launcher_succeeds_and_failures_say_why() {
+    async fn a_diff_review_delivers_notes_and_approvals_through_hc_inbox() {
         let server = TestServer::start().await;
-        let args_file = server.dir.path().join("args");
-        let program = server.fake_plannotator(&format!(
-            "pwd > {0}; echo \"$@\" >> {0}",
-            args_file.display()
-        ));
         let repo = server.dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
+
+        let args_file = server.dir.path().join("args");
+        let send_only = server.fake_plannotator(&format!(
+            r#"printf '%s\n' "$*" > "{0}"
+    printf '# Code Review Feedback\n\n1. fix this\n' | sh -c "$PLANNOTATOR_TUI_DELIVER_CMD""#,
+            args_file.display()
+        ));
         let message = server
             .publish(PublishRequest {
                 review: Some(ReviewRequest::Diff {
@@ -747,61 +742,153 @@ mod plannotator {
                     staged: false,
                     unstaged: false,
                     uncommitted: false,
-                    terminal: Some("t12".into()),
+                    terminal: None,
                 }),
                 ..pending("diff")
             })
             .await;
-        let events = run_review(&program, &message).await;
+        let event = run_review(&server, &send_only, None, &message).await;
+        let ReviewEvent::Synced {
+            label,
+            message: after_send,
+        } = event
+        else {
+            panic!("expected Synced, got {event:?}");
+        };
+        assert_eq!(label, "Changes requested; replied, still pending");
+        assert_eq!(after_send.status, Status::Pending);
         assert_eq!(
-            events,
-            [ReviewEvent::Opened {
-                id: message.id.clone(),
-                token: 1,
-                waits: false,
-                notice: None
-            }]
-        );
-        let recorded = std::fs::read_to_string(&args_file).unwrap();
-        let mut lines = recorded.lines();
-        assert_eq!(
-            Path::new(lines.next().unwrap()).canonicalize().unwrap(),
-            std::env::current_dir().unwrap().canonicalize().unwrap(),
-            "repo is informational: the launcher runs where the inbox does"
-        );
-        assert_eq!(
-            lines.next().unwrap(),
-            "hc review --base main --gate --terminal t12"
+            std::fs::read_to_string(&args_file).unwrap().trim(),
+            format!("review --base main --gate {}", repo.display())
         );
 
-        let failing = server.fake_plannotator(
-            "echo 'plannotator_tui: a review of t12 is already open' >&2; exit 1",
+        let approve_with_notes = server.fake_plannotator(
+            r##"printf '# Code Review — Approved with Notes\n\nCode review completed — the changes are approved.\n\n1. nit\n' | sh -c "$PLANNOTATOR_TUI_DELIVER_CMD""##,
         );
+        let event = run_review(&server, &approve_with_notes, None, &after_send).await;
+        let ReviewEvent::Synced {
+            label,
+            message: after_approve,
+        } = event
+        else {
+            panic!("expected Synced, got {event:?}");
+        };
+        assert_eq!(label, "Approved with notes; marked done");
+        assert_eq!(after_approve.status, Status::Done);
+        assert_eq!(after_approve.resolution, Some(Resolution::Answered));
+
+        let stored = server.client().get(&message.id).await.unwrap();
+        let replies: Vec<String> = stored
+            .history
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                HistoryEvent::Replied { reply } => reply.text.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert!(replies[0].contains("1. fix this"));
+        assert!(replies[1].contains("Approved with Notes"));
+
+        let fake_hc = server.fake_program(
+            "fake-hc",
+            &format!(
+                r#"if [ "$1" = get ]; then printf '{{"foreground":{{"cwd":"{}"}}}}'; else exit 1; fi"#,
+                repo.display()
+            ),
+        );
+        let legacy = server
+            .publish(PublishRequest {
+                review: Some(ReviewRequest::Diff {
+                    repo: None,
+                    base: None,
+                    commit: None,
+                    pr: None,
+                    staged: false,
+                    unstaged: false,
+                    uncommitted: true,
+                    terminal: Some("t12".into()),
+                }),
+                ..pending("legacy diff")
+            })
+            .await;
+        let bare_approve = server.fake_plannotator(
+            r##"printf '# Code Review\n\nCode review completed — no changes requested.\n' | sh -c "$PLANNOTATOR_TUI_DELIVER_CMD""##,
+        );
+        let event = run_review(&server, &bare_approve, Some(&fake_hc), &legacy).await;
+        assert!(matches!(
+            event,
+            ReviewEvent::Synced { ref label, ref message }
+                if label == "Approved; marked done" && message.status == Status::Done
+        ));
+
+        let conflicted = server
+            .publish(PublishRequest {
+                review: Some(ReviewRequest::Diff {
+                    repo: Some(repo.display().to_string()),
+                    base: None,
+                    commit: None,
+                    pr: None,
+                    staged: false,
+                    unstaged: false,
+                    uncommitted: true,
+                    terminal: None,
+                }),
+                ..pending("conflict diff")
+            })
+            .await;
+        server
+            .client()
+            .patch(
+                &conflicted.id,
+                &PatchRequest {
+                    if_version: conflicted.version,
+                    ops: vec![Op::SetTitle("updated".into())],
+                },
+            )
+            .await
+            .unwrap();
+        let conflict_try = server.fake_plannotator(
+            r##"sh -c "$PLANNOTATOR_TUI_DELIVER_CMD" <<'EOF' || exit 0
+# Code Review
+
+Code review completed — no changes requested.
+EOF"##,
+        );
+        let event = run_review(&server, &conflict_try, None, &conflicted).await;
+        assert!(matches!(
+            event,
+            ReviewEvent::Failed {
+                conflict: Some(_),
+                ..
+            }
+        ));
+
+        let failing = server
+            .fake_plannotator("echo 'plannotator_tui: No unstaged changes in app' >&2; exit 1");
         assert_eq!(
-            run_review(&failing, &message).await,
-            [ReviewEvent::Failed {
+            run_review(&server, &failing, None, &message).await,
+            ReviewEvent::Failed {
                 id: message.id.clone(),
-                token: 1,
-                error: "a review of t12 is already open".into()
-            }]
+                error: "No unstaged changes in app".into(),
+                conflict: None,
+                saved: None,
+            }
         );
     }
 
-    async fn run_review(program: &Path, message: &Message) -> Vec<ReviewEvent> {
-        let review = review::prepare(message, 1, None).unwrap();
+    async fn run_review(
+        server: &TestServer,
+        program: &Path,
+        hc: Option<&Path>,
+        message: &Message,
+    ) -> ReviewEvent {
+        let review = review::prepare(message, hc).unwrap();
+        let endpoint = server.endpoint();
         let program = program.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let mut events = Vec::new();
-            review::run(
-                &program,
-                review,
-                &Arc::new(AtomicBool::new(false)),
-                |event| events.push(event),
-            );
-            events
-        })
-        .await
-        .unwrap()
+        tokio::task::spawn_blocking(move || worker::run_review(&endpoint, &program, review))
+            .await
+            .unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -818,29 +905,22 @@ mod plannotator {
         let saved = tokio::task::spawn_blocking(move || {
             let mut app = App::new(false);
             app.update(Update::Connected(vec![message]));
-            let Some(Effect::Review {
-                message,
-                token,
-                cancel,
-            }) = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            let Some(Effect::Review(message)) =
+                app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
             else {
                 panic!("r reviews the body");
             };
-            let mut job = None;
-            review::run(
+            let event = worker::run_review(
+                &endpoint,
                 &program,
-                review::prepare(&message, token, None).unwrap(),
-                &cancel,
-                |event| {
-                    if let Some(Effect::Job(next)) = app.update(Update::Review(event)) {
-                        job = Some(next);
-                    }
-                },
+                review::prepare(&message, None).unwrap(),
             );
+            let Some(Effect::Job(job)) = app.update(Update::Review(event)) else {
+                panic!("an approval finishes the message");
+            };
             let (jobs, queued) = mpsc::channel();
             let (send, receive) = mpsc::channel();
-            jobs.send(job.expect("an approval finishes the message"))
-                .unwrap();
+            jobs.send(job).unwrap();
             drop(jobs);
             worker::serve_jobs(endpoint, queued, send);
             receive.recv().unwrap()

@@ -258,10 +258,10 @@ async fn patch_checks_the_version_and_applies_all_or_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn diff_reviews_without_a_terminal_or_unknown_kinds_are_rejected() {
+async fn diff_reviews_without_a_repo_or_unknown_kinds_are_rejected() {
     let server = TestServer::start().await;
     let message = server.unix().publish(&titled("review")).await.unwrap();
-    let review = r#"{"kind":"diff","repo":"/work/app","base":"main"}"#;
+    let review = r#"{"kind":"diff","base":"main"}"#;
     let publish = send(
         "POST",
         "/v1/messages",
@@ -269,10 +269,7 @@ async fn diff_reviews_without_a_terminal_or_unknown_kinds_are_rejected() {
     );
     let response = raw_local(&server.socket, &publish).await;
     assert!(response.starts_with("HTTP/1.1 422"), "{review}: {response}");
-    assert!(
-        response.contains("needs a terminal"),
-        "{review}: {response}"
-    );
+    assert!(response.contains("needs a repo"), "{review}: {response}");
 
     let patch = send(
         "PATCH",
@@ -281,10 +278,7 @@ async fn diff_reviews_without_a_terminal_or_unknown_kinds_are_rejected() {
     );
     let response = raw_local(&server.socket, &patch).await;
     assert!(response.starts_with("HTTP/1.1 422"), "{review}: {response}");
-    assert!(
-        response.contains("needs a terminal"),
-        "{review}: {response}"
-    );
+    assert!(response.contains("needs a repo"), "{review}: {response}");
 
     let bad_kind = send(
         "POST",
@@ -308,7 +302,7 @@ async fn diff_reviews_without_a_terminal_or_unknown_kinds_are_rejected() {
                     staged: false,
                     unstaged: false,
                     uncommitted: false,
-                    terminal: Some("t12".into()),
+                    terminal: None,
                 }))],
             },
         )

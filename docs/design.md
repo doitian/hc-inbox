@@ -118,7 +118,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
     "multi": false
   }],
   "answers": [{ "question": "q1", "selected": ["Roll back"], "other": null, "note": "after 5pm" }],
-  "review": { "kind": "diff", "repo": "/path/to/repo", "base": "main", "terminal": "t12" },  // optional, see below
+  "review": { "kind": "diff", "repo": "/path/to/repo", "base": "main" },  // optional, see below
   "linear": { "id": "…", "identifier": "ENG-123", "url": "https://linear.app/…", "linked": true }, // optional
   "notify_on_linear": true,       // optional (default false): notify sender when tracked in Linear
   "resolution": null,             // done: answered | dismissed (older messages may have forwarded)
@@ -203,19 +203,9 @@ sender too.
 The sender is left out of one kind of reply, the one that tells it nothing: a reply without text or answers that
 finishes a message it isn't waiting on. A sender waits on a message that has questions or a review request. So a
 notice the user marks done or dismisses sends its sender nothing, since a line would only wake an agent to no
-purpose, while a question closed without an answer, a file review approved without notes and a dismissed review
+purpose, while a question closed without an answer, a review approved without notes and a dismissed review
 request each send a reply with only the `resolution`. Subscribers asked to hear of the message, and are sent every
 reply.
-
-Only what the user decides is an answer. The TUI marks a message done on its own when plannotator-tui answers the
-review's agent itself (a review request with a `terminal`, below), and for a diff review it does so as soon as
-the review opens, before the user has decided anything. It closes those with a `PATCH` (`done`, `answered`), so nobody
-is sent a reply that would read as the user's answer, and a question on the same message isn't reported answered.
-A TUI from before that sent an answer in its place, one that answers nothing and has `done`, and a TUI left running
-across an upgrade still does. So the server never sends the sender the reply to that request when the message's
-review has a `terminal`, whether or not it has questions or earlier answers; subscribers get it, as they did. Marking
-such a message done by hand (`d`) is the same request and tells its sender nothing either: dismissing it (`x`) is how
-the user says the review won't happen, and answering its questions tells the sender as for any message.
 
 What the sender isn't told: a forward. The user forwarding a question to another agent (`f`) is a `PATCH`, and the
 agent it went to gets the message with its `sender` and answers with a reply, which reaches the sender. Deliveries
@@ -228,46 +218,50 @@ The question and answer shapes follow Plannotator Inbox's `:::question` blocks: 
 recommended, multi-select, a free-text "other", and a note on each choice. An agent that already writes those blocks
 can post the same content.
 
-A message can carry a **review request**, which the TUI hands to plannotator-tui's hc subcommands. Each kind maps to
-one of them:
+A message can carry a **review request**, which `hc-inbox-tui` opens in-place in its own terminal by suspending its
+screen and running `plannotator-tui` with `--gate`, then restoring the inbox screen when `plannotator-tui` exits. Running
+in the same terminal keeps keyboard focus when `hc-inbox-tui` runs inside a Herdr peek window and works in any terminal,
+with or without Herdr or `hc`:
 
 | `kind`  | Fields                                                     | The TUI runs                                              |
 | ------- | ---------------------------------------------------------- | --------------------------------------------------------- |
-| `file`  | `path` (a file or folder)                                  | `plannotator-tui hc open <path> --gate --result-file <tmp>` |
-| `diff`  | `terminal`, one of `base`, `commit`, `pr`, `staged`, `unstaged`, `uncommitted`, optional `repo` | `plannotator-tui hc review <scope> --gate --terminal <t>`; no scope for `uncommitted` |
+| `file`  | `path` (a file or folder)                                  | `plannotator-tui <path> --gate --json --result-file <tmp>` |
+| `diff`  | `repo` (or legacy `terminal`), one of `base`, `commit`, `pr`, `staged`, `unstaged`, `uncommitted` | `plannotator-tui review <scope> --gate <repo>`; no scope for `uncommitted` |
 
-`terminal` is the agent waiting on the review, usually the sender. `diff` requires it, and the server refuses
-a request without it (422, at publish and in `set_review`): plannotator-tui reviews the repository of the
-program in that terminal, so without one there is nothing to review. `diff`'s `repo` is used when generating a patch for
-Linear and is informational in plannotator-tui. A `file` request
-may leave `terminal` out. Agents that want a summary or walkthrough reviewed prepare a Markdown file and use `file`. The TUI passes `terminal` as
-`--terminal`, so plannotator-tui delivers the feedback straight to that agent, and the server only records that the
-review happened and marks the message done: a `PATCH`, which sends no reply. Without a `terminal`, the result
-(approval and annotations) becomes the answer: approved → done, with the annotations sent first as a reply; changes requested → a reply with the annotations,
-and the message stays pending until its sender publishes a new version. Both replies are the user's, so they reach the
-sender and the subscribers: the agent that asked for the review is sent the annotations, then the reply that finishes
-the message.
+`diff` requires `repo` (or a legacy `terminal`, resolved with `hc get` when `repo` is absent), and the server refuses
+a request with neither (422, at publish and in `set_review`). Agents that want a summary or walkthrough reviewed prepare
+a Markdown file and use `file`.
+
+Because `plannotator-tui` draws its UI on `stdout` and requires `stdout` to be a terminal, `hc-inbox-tui` leaves `stdin`
+and `stdout` attached to the terminal, clears ambient agent-delivery variables (`HERDR_*`, `HC_TERMINAL_ID`, `REX_*`,
+`PLANNOTATOR_TUI_*`) so `plannotator-tui` never sends directly to another pane or opens an agent picker, and captures
+each review's output itself:
+
+- For `file` (and body/payload) reviews, `plannotator-tui` writes `{"decision": "approved" | "annotated" | "dismissed",
+  "feedback": …}` to `--result-file` when the review ends.
+- For `diff` reviews (`review --gate`, which has no `--result-file`), `hc-inbox-tui` sets `PLANNOTATOR_TUI_DELIVER_CMD`
+  to a helper script in a private temporary folder prepended to `PATH`. Pressing `Send` (`E`) in `plannotator-tui` pipes
+  the diff annotations to the helper while keeping the diff open; pressing `Approve` (`A`) pipes the approval (with any
+  unsent notes) and closes `plannotator-tui`.
+
+`hc-inbox-tui` sends every review outcome through `hc-inbox-server` as the user's replies and answer: approved → `done`
+(`answered`), with any notes sent first as a reply (`POST /replies` then `POST /answers`); changes requested (`annotated`
+or `Send`) → a reply with the annotations, and the message stays `pending`; closed without a decision (`dismissed` / `q`)
+→ nothing sent, and the message stays `pending`. Both replies reach the message's `sender` and `subscribers`.
 
 An agent attaches a request when it publishes: `hc-inbox-cli publish --review-file plan.md` or
-`--review-diff [--base main | --commit SHA | --pr N | --staged | --unstaged]`. `--review-diff` fills in
-`terminal` from `$HC_TERMINAL_ID`, fails without it, and records the folder as `repo`. A bare `--review-diff` asks for the
-`uncommitted` scope, what plannotator-tui reviews when given none. A message with no request opens as a `file` review of its body and payload: a markdown file of the title on one line, a
-`Payload` section and then the body (under `Body` when a payload comes first), with the payload and a body that is a
-JSON object or array each pretty-printed in a `json` code block. The body comes last, so Markdown it leaves open, such
-as a code fence the end of the file closes, can't take in the payload.
+`--review-diff [--base main | --commit SHA | --pr N | --staged | --unstaged]`. `--review-diff` records the current
+folder as `repo` and needs no `$HC_TERMINAL_ID`: an agent outside herdr-core (without an `hc` sender address for push
+delivery) can publish either kind of review and read the replies and resolution with `hc-inbox-cli watch` or by polling
+`hc-inbox-cli show`. A bare `--review-diff` asks for the `uncommitted` scope, what `plannotator-tui` reviews when given
+none. A message with no request opens as a `file` review of its body and payload: a markdown file of the title on one
+line, a `Payload` section and then the body (under `Body` when a payload comes first), with the payload and a body that
+is a JSON object or array each pretty-printed in a `json` code block. The body comes last, so Markdown it leaves open,
+such as a code fence the end of the file closes, can't take in the payload.
 
-What the launchers return (checked on plannotator-tui 0.24): `hc open` and `hc review` start the review in
-a terminal of its own (`hc run --bg --rm`), show it, and exit 0 with nothing on stdout as soon as it is on screen,
-before the review ends. Only `hc open --gate --result-file` reports a decision: the review writes
-`{"decision": "approved" | "annotated" | "dismissed", "feedback": …}` to the file when it ends, and nothing when it
-fails. So the TUI waits for that file after a file review (`r` again stops waiting), and marks a diff review
-done as soon as its launcher succeeds, relying on the direct delivery. `hc review` takes no folder: it reviews the
-repository the `terminal`'s foreground program is in, which is why a diff request needs a `terminal` and the TUI starts every launcher in its own folder. The TUI also refuses to open a diff
-request without one. It starts each launcher without `HC_TERMINAL_ID`, so the review terminal has no parent and outlives
-the inbox terminal; a file request without a `terminal` names the inbox's own hc terminal as its target and still
-reports through the result file. A review whose result the inbox records takes effect only while the inbox is running.
-A review records its outcome only against the version of the message it showed: when a newer version has arrived since,
-the TUI records nothing and asks for the review to be done again.
+A review records its outcome only against the version of the message it showed (advancing across replies sent within the
+same diff review session): when another change has arrived meanwhile, the TUI refuses to overwrite it and asks for the
+review to be done again.
 
 ## Feeds
 
