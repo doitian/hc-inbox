@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.6.1](https://github.com/doitian/hc-inbox/releases/tag/v0.6.1) - 2026-12-23
+
+### Fixed
+
+- Fix unused Linear test values on Windows ([97e38c8](https://github.com/doitian/hc-inbox/commit/97e38c88afca99417b5c6e71184e0658033ec176))
+
 ## [0.6.0](https://github.com/doitian/hc-inbox/releases/tag/v0.6.0) - 2026-12-23
 
 ### Added
