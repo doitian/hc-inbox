@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.6.0](https://github.com/doitian/hc-inbox/releases/tag/v0.6.0) - 2026-12-23
+
+### Added
+
+- Add numbered question choices and keyboard shortcuts ([114bcb1](https://github.com/doitian/hc-inbox/commit/114bcb10beea25c0453596b7b47ea61436da660c))
+- Add Linear project picker and sender tracking notices ([a18cd78](https://github.com/doitian/hc-inbox/commit/a18cd78874f6a93d2c0d41ca6bd4cf49938412d5))
+
+### Changed
+
+- Make notify_on_linear also deliver tracking notices to subscribers ([2ccd197](https://github.com/doitian/hc-inbox/commit/2ccd197fe5bb84c904b334b9436643f66ca2b39d))
+
+### Fixed
+
+- Fix copy question text without opening the answer dialog ([f388ef9](https://github.com/doitian/hc-inbox/commit/f388ef990313d2ac717f6a5bb504437b024d4f31))
+- Fix keep reviews running when the inbox terminal closes ([1952ea7](https://github.com/doitian/hc-inbox/commit/1952ea741d637227cd9fcfedcc35b1fd7ca79991))
+- Fix Linear GraphQL query complexity and rename Linear secret names ([02020d5](https://github.com/doitian/hc-inbox/commit/02020d5a84f17661f5b66f4ab6afa3d1285a1170))
+
+### ⚠️ Breaking Changes
+
+- Rework forwarding to preserve message status ([f7b3835](https://github.com/doitian/hc-inbox/commit/f7b383534fd5ea1c9fb3aef8d3280afc5e25f3e3))
+- Add optional Linear integration and TUI batch selection ([b00b4d2](https://github.com/doitian/hc-inbox/commit/b00b4d274fe256f6c7287bf8d87ed5cbd11cc88d))
+- Rework reviews to run plannotator-tui --gate in-place and deliver through the inbox ([f8391e9](https://github.com/doitian/hc-inbox/commit/f8391e9222f065b4ae7df3b23cdad51d0c3b7ad9))
+
 ## [0.5.0](https://github.com/doitian/hc-inbox/releases/tag/v0.5.0) - 2026-12-21
 
 ### Added
