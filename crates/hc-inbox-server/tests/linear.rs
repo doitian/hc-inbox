@@ -13,7 +13,9 @@ use hc_inbox_proto::{
     Address, AddressKind, Answer, Client, Endpoint, LinearRequest, ListQuery, PublishRequest,
     Question, Reply, Resolution, ReviewRequest, Status,
 };
-use hc_inbox_server::config::{FeedConfig, LinearConfig, NotifyConfig};
+#[cfg(unix)]
+use hc_inbox_server::config::NotifyConfig;
+use hc_inbox_server::config::{FeedConfig, LinearConfig};
 use hc_inbox_server::{Config, DeliveryTiming, FeedTiming, Server};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -415,7 +417,9 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
     std::fs::write(&token_file, LINEAR_API_TOKEN).unwrap();
     let http_secret = dir.path().join("http-secret");
     std::fs::write(&http_secret, "secret").unwrap();
+    #[cfg(unix)]
     let notify_marker = dir.path().join("notified.json");
+    #[cfg(unix)]
     let notify_script = dir.path().join("notify.sh");
     #[cfg(unix)]
     {
