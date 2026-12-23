@@ -355,10 +355,7 @@ impl Store {
             },
         };
         next.history.push(entry.clone());
-        let deliveries = if newly_linked
-            && next.notify_on_linear
-            && let Some(sender) = next.sender.as_ref().filter(|s| s.kind != AddressKind::User)
-        {
+        let deliveries = if newly_linked && next.notify_on_linear {
             let reply = Reply {
                 in_reply_to: next.id.clone(),
                 from: Address::user(),
@@ -372,8 +369,7 @@ impl Store {
                 linear: Some(record.issue),
                 reply_to: reply_command(&next.id),
             };
-            let body = serde_json::to_string(&reply)?;
-            vec![queued(&next, sender.clone(), true, body)]
+            reply_deliveries(&next, &reply, true)?
         } else {
             Vec::new()
         };
@@ -2672,7 +2668,7 @@ mod tests {
     }
 
     #[test]
-    fn notify_on_linear_delivers_tracking_notice_only_to_sender() {
+    fn notify_on_linear_delivers_tracking_notice_to_sender_and_subscribers() {
         let (_dir, store) = store();
         let sender = Address::new(AddressKind::Hc, "t12");
         let bot = Address::new(AddressKind::Bot, "triage");
@@ -2681,11 +2677,14 @@ mod tests {
             .publish(PublishRequest {
                 title: "quiet".into(),
                 sender: Some(sender.clone()),
-                subscribers: vec![Address::user()],
+                subscribers: vec![Address::user(), bot.clone()],
                 status: Some(Status::Pending),
                 ..Default::default()
             })
             .unwrap();
+        for d in store.deliveries().unwrap() {
+            store.record_attempt(d.seq, Outcome::Delivered).unwrap();
+        }
         let record = |id: &str, linked: bool| LinearRecord {
             issue: LinearIssue {
                 id: id.into(),
@@ -2719,15 +2718,20 @@ mod tests {
             .save_linear(&loud.id, None, record("iss-2", true))
             .unwrap();
         let deliveries = store.deliveries().unwrap();
-        assert_eq!(deliveries.len(), 1, "only sender receives tracking notice");
+        assert_eq!(
+            deliveries.len(),
+            2,
+            "sender and non-user subscribers receive tracking notice"
+        );
         assert_eq!(deliveries[0].to, sender);
-        assert!(deliveries[0].reply);
-        let reply: Reply = serde_json::from_str(&deliveries[0].body).unwrap();
-        assert_eq!(reply.resolution, None);
-        assert!(reply.linear.as_ref().unwrap().linked);
-        store
-            .record_attempt(deliveries[0].seq, Outcome::Delivered)
-            .unwrap();
+        assert_eq!(deliveries[1].to, bot);
+        for d in &deliveries {
+            assert!(d.reply);
+            let reply: Reply = serde_json::from_str(&d.body).unwrap();
+            assert_eq!(reply.resolution, None);
+            assert!(reply.linear.as_ref().unwrap().linked);
+            store.record_attempt(d.seq, Outcome::Delivered).unwrap();
+        }
 
         // Unlinking sends no tracking notice; re-tracking sends it again.
         store
@@ -2737,6 +2741,36 @@ mod tests {
         store
             .save_linear(&loud.id, None, record("iss-2", true))
             .unwrap();
-        assert_eq!(store.deliveries().unwrap().len(), 1);
+        let retrack = store.deliveries().unwrap();
+        assert_eq!(retrack.len(), 2);
+        for d in retrack {
+            store.record_attempt(d.seq, Outcome::Delivered).unwrap();
+        }
+
+        // A webhook/feed message has no sender; subscribers still receive the tracking notice.
+        let (feed_msg, _) = store
+            .publish(PublishRequest {
+                title: "from feed".into(),
+                sender: None,
+                subscribers: vec![Address::user(), bot.clone()],
+                status: Some(Status::Pending),
+                notify_on_linear: true,
+                ..Default::default()
+            })
+            .unwrap();
+        for d in store.deliveries().unwrap() {
+            store.record_attempt(d.seq, Outcome::Delivered).unwrap();
+        }
+        store
+            .save_linear(&feed_msg.id, None, record("iss-3", true))
+            .unwrap();
+        let deliveries = store.deliveries().unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].to, bot);
+        assert!(deliveries[0].reply);
+        let reply: Reply = serde_json::from_str(&deliveries[0].body).unwrap();
+        assert_eq!(reply.original_sender, None);
+        assert_eq!(reply.resolution, None);
+        assert!(reply.linear.as_ref().unwrap().linked);
     }
 }

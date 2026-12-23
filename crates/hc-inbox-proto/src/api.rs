@@ -38,7 +38,7 @@ pub struct PublishRequest {
     /// Checks the forward rules even though `subscribers` is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rules: bool,
-    /// Sends a notice reply to `sender` when the user tracks the message in Linear.
+    /// Sends a notice reply to `sender` and `subscribers` when the user tracks the message in Linear.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_on_linear: bool,
 }

@@ -40,8 +40,8 @@ id=$(hc-inbox-cli publish --to user --status pending --notify-on-linear --title 
 questions when the person marks it done in the terminal inbox.
 
 Pass `--notify-on-linear` (on any `publish`, or `--notify-on-linear` /
-`--no-notify-on-linear` on `update`) when you want a reply notice to the sender as soon as
-the person chooses to triage the message in Linear:
+`--no-notify-on-linear` on `update`) when you want a reply notice to the sender and
+subscribers as soon as the person chooses to triage the message in Linear:
 
 ```json
 {"in_reply_to":"msg_…","from":{"kind":"user"},"original_sender":{"kind":"hc","address":"t12"},"text":"Tracked in Linear as SOL-42: https://linear.app/…","linear":{"id":"…","identifier":"SOL-42","url":"https://linear.app/…","linked":true},"reply_to":"hc-inbox-cli reply msg_… --text …"}

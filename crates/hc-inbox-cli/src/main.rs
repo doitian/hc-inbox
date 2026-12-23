@@ -128,7 +128,7 @@ struct PublishArgs {
     /// Check the forward rules even with --to
     #[arg(long, requires = "to")]
     rules: bool,
-    /// Notify the sender when the user tracks this message in Linear
+    /// Notify the sender and subscribers when the user tracks this message in Linear
     #[arg(long)]
     notify_on_linear: bool,
     /// The sender (default: hc:$HC_TERMINAL_ID)
@@ -217,10 +217,10 @@ struct UpdateArgs {
     /// Remove the review request
     #[arg(long, conflicts_with_all = ["review_file", "review_diff"])]
     no_review: bool,
-    /// Notify the sender when the user tracks this message in Linear
+    /// Notify the sender and subscribers when the user tracks this message in Linear
     #[arg(long, conflicts_with = "no_notify_on_linear")]
     notify_on_linear: bool,
-    /// Do not notify the sender when the user tracks this message in Linear
+    /// Do not notify the sender and subscribers when the user tracks this message in Linear
     #[arg(long, conflicts_with = "notify_on_linear")]
     no_notify_on_linear: bool,
 }

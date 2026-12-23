@@ -141,7 +141,10 @@ pub fn show(out: &mut impl Write, message: &Message) -> io::Result<()> {
             format_args!("Linear:     {} ({state}) {}", linear.identifier, linear.url),
         )?;
     } else if message.notify_on_linear {
-        put(out, "Linear:     notify sender when tracked")?;
+        put(
+            out,
+            "Linear:     notify sender and subscribers when tracked",
+        )?;
     }
     if let Some(url) = &message.url {
         put(out, format_args!("URL:        {url}"))?;

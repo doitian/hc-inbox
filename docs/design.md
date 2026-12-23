@@ -120,7 +120,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
   "answers": [{ "question": "q1", "selected": ["Roll back"], "other": null, "note": "after 5pm" }],
   "review": { "kind": "diff", "repo": "/path/to/repo", "base": "main" },  // optional, see below
   "linear": { "id": "…", "identifier": "ENG-123", "url": "https://linear.app/…", "linked": true }, // optional
-  "notify_on_linear": true,       // optional (default false): notify sender when tracked in Linear
+  "notify_on_linear": true,       // optional (default false): notify sender and subscribers when tracked in Linear
   "resolution": null,             // done: answered | dismissed (older messages may have forwarded)
   "history": [ /* events: created, updated, forwarded, answered, replied, linear, delivered */ ],
   "created": "…", "updated": "…"
@@ -735,9 +735,9 @@ When the user tracks a message in Linear (`POST /v1/messages/{id}/linear`, `l` i
   review requests as a fenced `diff` Linear Document generated with `git diff` (or `git show` / `gh pr diff`). Posts a
   root comment on the issue for each question. Records `linear = {id, identifier, url, linked: true}` on the message.
   The message keeps its inbox status (so a `pending` message stays visible in the TUI with its Linear indicator) while
-  pending notifications ignore it. By default tracking sends nothing to the message's sender until the issue finishes;
+  pending notifications ignore it. By default tracking sends nothing until the issue finishes;
   when `notify_on_linear` is `true` on the message (`--notify-on-linear`), tracking (or re-tracking after an unlink)
-  queues a `Reply` to `sender` (without waking other subscribers) carrying `linear = {id, identifier, url, linked: true}`,
+  queues a `Reply` to `sender` and `subscribers` carrying `linear = {id, identifier, url, linked: true}`,
   `text = "Tracked in Linear as …"`, and no `resolution`, and completion or cancellation in Linear also notifies `sender`
   even when the message had no questions or review.
 - **Unlink and re-track.** Unlinking (`DELETE /v1/messages/{id}/linear`) marks the Linear issue Canceled and sets
