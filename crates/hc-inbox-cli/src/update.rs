@@ -59,7 +59,7 @@ pub fn describe_changes(before: &Message, after: &Message) -> String {
     if before.status != after.status {
         changed.push(format!("status {} → {}", before.status, after.status));
     }
-    let fields: [(&str, bool); 9] = [
+    let fields: [(&str, bool); 11] = [
         ("resolution", before.resolution != after.resolution),
         ("title", before.title != after.title),
         ("body", before.body != after.body),
@@ -68,6 +68,11 @@ pub fn describe_changes(before: &Message, after: &Message) -> String {
         ("questions", before.questions != after.questions),
         ("answers", before.answers != after.answers),
         ("review", before.review != after.review),
+        ("linear", before.linear != after.linear),
+        (
+            "notify_on_linear",
+            before.notify_on_linear != after.notify_on_linear,
+        ),
         ("sender", before.sender != after.sender),
     ];
     changed.extend(

@@ -3209,11 +3209,25 @@ fn mouse_handles_sending_forms_done_questions_and_stale_confirmations() {
 #[test]
 fn linear_tracked_messages_show_indicator_and_require_unlink_before_handling() {
     let mut app = app_with(vec![rollback()]);
-    app.update(Update::LinearAvailable(true));
+    app.update(Update::LinearConfig {
+        available: true,
+        projects: vec!["Gradual".into(), "Agent Inbox".into()],
+    });
 
-    let track_job = job(press(&mut app, "l"));
+    assert!(press(&mut app, "l").is_none());
+    let picker = screen(&app);
+    assert!(picker.contains("Track in Linear"), "{picker}");
+    assert!(picker.contains("(No project)"), "{picker}");
+    assert!(picker.contains("Gradual"), "{picker}");
+    let track_job = job(press(&mut app, "\n"));
     assert_eq!(track_job.id, "m1");
-    assert_eq!(track_job.request, Request::LinearTrack { if_version: 4 });
+    assert_eq!(
+        track_job.request,
+        Request::LinearTrack {
+            if_version: 4,
+            project: Some(String::new()),
+        }
+    );
 
     let mut tracked = rollback();
     tracked.version = 5;
@@ -3272,8 +3286,17 @@ fn linear_tracked_messages_show_indicator_and_require_unlink_before_handling() {
     assert!(matches!(app.mode, Mode::Answer(_)));
     press(&mut app, "\x1b");
 
-    let retrack_job = job(press(&mut app, "l"));
-    assert_eq!(retrack_job.request, Request::LinearTrack { if_version: 6 });
+    // Pick a configured project via mouse or filter before submitting re-track.
+    assert!(press(&mut app, "l").is_none());
+    click_text(&mut app, "Agent Inbox");
+    let retrack_job = job(click_text_end(&mut app, "enter track"));
+    assert_eq!(
+        retrack_job.request,
+        Request::LinearTrack {
+            if_version: 6,
+            project: Some("Agent Inbox".into()),
+        }
+    );
 }
 
 #[test]
@@ -3314,17 +3337,37 @@ fn vim_visual_selection_toggles_with_v_and_batches_actions() {
         }
     );
 
-    // Batch track in Linear across all 3 with G.
+    // Batch track in Linear across all 3 with G, picking a custom project name.
     press(&mut app, "gvG");
     assert_eq!(app.selected_range(), Some(0..=2));
-    let linear_job = job(press(&mut app, "l"));
+    assert!(press(&mut app, "l").is_none());
+    assert!(screen(&app).contains("Track 3 in Linear"));
+    let linear_job = job(press(&mut app, "Gradual\n"));
     assert_eq!(
         linear_job.request,
         Request::Batch {
             items: vec![
-                ("m1".into(), Request::LinearTrack { if_version: 1 }),
-                ("m2".into(), Request::LinearTrack { if_version: 2 }),
-                ("m3".into(), Request::LinearTrack { if_version: 3 }),
+                (
+                    "m1".into(),
+                    Request::LinearTrack {
+                        if_version: 1,
+                        project: Some("Gradual".into()),
+                    }
+                ),
+                (
+                    "m2".into(),
+                    Request::LinearTrack {
+                        if_version: 2,
+                        project: Some("Gradual".into()),
+                    }
+                ),
+                (
+                    "m3".into(),
+                    Request::LinearTrack {
+                        if_version: 3,
+                        project: Some("Gradual".into()),
+                    }
+                ),
             ]
         }
     );

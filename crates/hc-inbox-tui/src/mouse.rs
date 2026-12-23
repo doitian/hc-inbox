@@ -133,6 +133,7 @@ pub(crate) enum Target {
     AnswerChoice(usize),
     AnswerFocus(Focus),
     ForwardItem(usize),
+    LinearItem(usize),
     ChatCandidate(usize),
 }
 
@@ -144,6 +145,7 @@ pub(crate) enum ScrollTarget {
     AnswerChoices { other_overflow: bool },
     AnswerEditor,
     ForwardList,
+    LinearList,
     ChatList,
 }
 
@@ -339,6 +341,16 @@ impl App {
                 }
                 None
             }
+            Target::LinearItem(index) => {
+                if let Mode::Linear(linear) = &mut self.mode {
+                    let last = linear
+                        .choices(&self.linear_projects)
+                        .len()
+                        .saturating_sub(1);
+                    linear.cursor = index.min(last);
+                }
+                None
+            }
             Target::ChatCandidate(index) => {
                 if let Mode::Chat(chat) = &mut self.mode {
                     let last = chat.candidates().len().saturating_sub(1);
@@ -453,6 +465,19 @@ impl App {
                         (forward.cursor + 1).min(last)
                     } else {
                         forward.cursor.saturating_sub(1)
+                    };
+                }
+            }
+            ScrollTarget::LinearList => {
+                if let Mode::Linear(linear) = &mut self.mode {
+                    let last = linear
+                        .choices(&self.linear_projects)
+                        .len()
+                        .saturating_sub(1);
+                    linear.cursor = if down {
+                        (linear.cursor + 1).min(last)
+                    } else {
+                        linear.cursor.saturating_sub(1)
                     };
                 }
             }

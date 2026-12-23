@@ -31,8 +31,8 @@ pub struct LinearConfig {
     pub feed: Option<String>,
     /// Linear team key (such as `"ENG"`), name or id.
     pub team: String,
-    /// Optional Linear project name, `slugId` or id.
-    pub project: Option<String>,
+    /// Configured Linear projects (names, `slugId`s or ids) offered when picking a project.
+    pub projects: Vec<String>,
     /// Default labels attached to every created ticket besides the message's own labels.
     pub labels: Vec<String>,
     /// File holding the Linear API key; takes precedence over `token_env`.
@@ -57,9 +57,10 @@ pub struct Linear {
     channel: String,
     feed: Option<String>,
     team: String,
-    project: Option<String>,
+    projects: Vec<String>,
     default_labels: Vec<String>,
     auth_header: String,
+    webhook_secret_token: bool,
     api_url: Url,
     http: reqwest::Client,
     hc: PathBuf,
@@ -110,16 +111,16 @@ impl Linear {
         if team.is_empty() {
             bail!("linear.team is empty");
         }
-        let project = match &config.project {
-            Some(project) => {
-                let trimmed = project.trim();
-                if trimmed.is_empty() {
-                    bail!("linear.project is empty");
-                }
-                Some(trimmed.to_string())
+        let mut projects: Vec<String> = Vec::new();
+        for project in &config.projects {
+            let trimmed = project.trim();
+            if trimmed.is_empty() {
+                bail!("linear.projects contains an empty project");
             }
-            None => None,
-        };
+            if !projects.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+                projects.push(trimmed.to_string());
+            }
+        }
         let mut default_labels = Vec::with_capacity(config.labels.len());
         for label in &config.labels {
             let trimmed = label.trim();
@@ -135,6 +136,7 @@ impl Linear {
                     "linear needs token_file, or the variable named by token_env (default {LINEAR_TOKEN_ENV})"
                 )
             })?;
+        let webhook_secret_token = token.trim().starts_with("lin_wh_");
         let auth_header = format_auth_header(&token);
         let raw_url = config.api_url.as_deref().unwrap_or(LINEAR_API_URL);
         let api_url = Url::parse(raw_url)
@@ -146,15 +148,20 @@ impl Linear {
             channel: channel.to_string(),
             feed,
             team: team.to_string(),
-            project,
+            projects,
             default_labels,
             auth_header,
+            webhook_secret_token,
             api_url,
             http,
             hc,
             store,
             locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn projects(&self) -> &[String] {
+        &self.projects
     }
 
     pub fn matches_item(&self, feed_name: &str, item_channel: Option<&str>) -> bool {
@@ -176,7 +183,12 @@ impl Linear {
 
     /// Creates a Linear ticket for `id` (or moves its existing ticket back to Triage) and starts
     /// watching Linear webhook events for it.
-    pub async fn track(&self, id: &str, if_version: Option<u64>) -> Result<Message, LinearError> {
+    pub async fn track(
+        &self,
+        id: &str,
+        if_version: Option<u64>,
+        project: Option<&str>,
+    ) -> Result<Message, LinearError> {
         let lock = self.message_lock(id).await;
         let _guard = lock.lock().await;
 
@@ -204,12 +216,14 @@ impl Linear {
             ));
         }
         if let Some(record) = existing {
-            if record.issue.linked {
+            if record.issue.linked && project.is_none() {
                 return Ok(message);
             }
-            return self.retrack(&message, if_version, record).await;
+            return self.retrack(&message, if_version, record, project).await;
         }
-        self.create_and_track(&message, if_version).await
+        let wanted_project = project.map(str::trim).filter(|s| !s.is_empty());
+        self.create_and_track(&message, if_version, wanted_project)
+            .await
     }
 
     async fn retrack(
@@ -217,13 +231,23 @@ impl Linear {
         message: &Message,
         if_version: Option<u64>,
         mut record: LinearRecord,
+        project: Option<&str>,
     ) -> Result<Message, LinearError> {
+        let project_update = match project.map(str::trim) {
+            None => None,
+            Some("") => Some(None),
+            Some(want) => Some(Some(self.resolve_project_id(want).await?)),
+        };
         let states = self.team_states(&record.team_id).await?;
         let triage_id = state_of_type(&states, "triage").ok_or_else(|| {
             LinearError::Upstream("the Linear team has no Triage workflow state".into())
         })?;
-        self.update_issue_state(&record.issue.id, &triage_id)
-            .await?;
+        self.update_issue_state(
+            &record.issue.id,
+            &triage_id,
+            project_update.as_ref().map(Option::as_deref),
+        )
+        .await?;
 
         for question in &message.questions {
             if !record.questions.contains_key(&question.id) {
@@ -246,13 +270,16 @@ impl Linear {
         &self,
         message: &Message,
         if_version: Option<u64>,
+        wanted_project: Option<&str>,
     ) -> Result<Message, LinearError> {
         let prepared_docs = match &message.review {
             Some(review) => self.prepare_review_documents(review).await?,
             None => Vec::new(),
         };
 
-        let context = self.resolve_create_context(&message.labels).await?;
+        let context = self
+            .resolve_create_context(&message.labels, wanted_project)
+            .await?;
         let title = single_line_title(&message.title);
         let mut input = json!({
             "teamId": context.team_id,
@@ -339,7 +366,7 @@ impl Linear {
             Ok(updated) => Ok(updated),
             Err(err @ StoreError::Conflict { .. }) => {
                 if let Some(canceled_id) = context.canceled_state_id {
-                    let _ = self.update_issue_state(&issue.id, &canceled_id).await;
+                    let _ = self.update_issue_state(&issue.id, &canceled_id, None).await;
                 }
                 Err(LinearError::Store(err))
             }
@@ -379,7 +406,7 @@ impl Linear {
         let canceled_id = state_of_type(&states, "canceled").ok_or_else(|| {
             LinearError::Upstream("the Linear team has no Canceled workflow state".into())
         })?;
-        self.update_issue_state(&record.issue.id, &canceled_id)
+        self.update_issue_state(&record.issue.id, &canceled_id, None)
             .await?;
 
         let mut unlinked = record;
@@ -512,11 +539,13 @@ impl Linear {
     async fn resolve_create_context(
         &self,
         message_labels: &[String],
+        wanted_project: Option<&str>,
     ) -> Result<CreateContext, LinearError> {
         #[derive(Deserialize)]
         struct Data {
             teams: Nodes<TeamNode>,
-            projects: Nodes<ProjectNode>,
+            #[serde(default)]
+            projects: Option<Nodes<ProjectNode>>,
             #[serde(rename = "issueLabels")]
             issue_labels: Nodes<LabelNode>,
         }
@@ -526,13 +555,6 @@ impl Linear {
             key: String,
             name: String,
             states: Nodes<WorkflowState>,
-        }
-        #[derive(Deserialize)]
-        struct ProjectNode {
-            id: String,
-            name: String,
-            #[serde(rename = "slugId")]
-            slug_id: String,
         }
         #[derive(Deserialize)]
         struct LabelNode {
@@ -547,25 +569,35 @@ impl Linear {
             id: String,
         }
 
-        let data: Data = self
-            .graphql(
-                "query ResolveContext {
-                    teams(first: 250) {
-                        nodes {
-                            id key name
-                            states(first: 100) { nodes { id name type position } }
-                        }
+        let query = if wanted_project.is_some() {
+            "query ResolveContext {
+                teams(first: 250) {
+                    nodes {
+                        id key name
+                        states(first: 100) { nodes { id name type position } }
                     }
-                    projects(first: 250) {
-                        nodes { id name slugId }
+                }
+                projects(first: 250) {
+                    nodes { id name slugId }
+                }
+                issueLabels(first: 250) {
+                    nodes { id name isGroup team { id } }
+                }
+            }"
+        } else {
+            "query ResolveContext {
+                teams(first: 250) {
+                    nodes {
+                        id key name
+                        states(first: 100) { nodes { id name type position } }
                     }
-                    issueLabels(first: 250) {
-                        nodes { id name isGroup team { id } }
-                    }
-                }",
-                json!({}),
-            )
-            .await?;
+                }
+                issueLabels(first: 250) {
+                    nodes { id name isGroup team { id } }
+                }
+            }"
+        };
+        let data: Data = self.graphql(query, json!({})).await?;
 
         let target = &self.team;
         let team = data
@@ -587,21 +619,10 @@ impl Linear {
         })?;
         let canceled_state_id = state_of_type(&team.states.nodes, "canceled");
 
-        let project_id = match &self.project {
+        let project_id = match wanted_project {
             Some(want) => {
-                let project = data
-                    .projects
-                    .nodes
-                    .into_iter()
-                    .find(|p| {
-                        p.id == *want
-                            || p.slug_id.eq_ignore_ascii_case(want)
-                            || p.name.eq_ignore_ascii_case(want)
-                    })
-                    .ok_or_else(|| {
-                        LinearError::Upstream(format!("no Linear project matches {want:?}"))
-                    })?;
-                Some(project.id)
+                let nodes = data.projects.map(|p| p.nodes).unwrap_or_default();
+                Some(find_project_id(&nodes, want)?)
             }
             None => None,
         };
@@ -648,6 +669,24 @@ impl Linear {
             project_id,
             label_ids,
         })
+    }
+
+    async fn resolve_project_id(&self, want: &str) -> Result<String, LinearError> {
+        #[derive(Deserialize)]
+        struct Data {
+            projects: Nodes<ProjectNode>,
+        }
+        let data: Data = self
+            .graphql(
+                "query ResolveProject {
+                    projects(first: 250) {
+                        nodes { id name slugId }
+                    }
+                }",
+                json!({}),
+            )
+            .await?;
+        find_project_id(&data.projects.nodes, want)
     }
 
     async fn team_states(&self, team_id: &str) -> Result<Vec<WorkflowState>, LinearError> {
@@ -803,11 +842,23 @@ impl Linear {
             .id)
     }
 
-    async fn update_issue_state(&self, issue_id: &str, state_id: &str) -> Result<(), LinearError> {
+    async fn update_issue_state(
+        &self,
+        issue_id: &str,
+        state_id: &str,
+        project_id: Option<Option<&str>>,
+    ) -> Result<(), LinearError> {
         #[derive(Deserialize)]
         struct Data {
             #[serde(rename = "issueUpdate")]
             update: SuccessOnly,
+        }
+        let mut input = json!({ "stateId": state_id });
+        if let Some(project) = project_id {
+            input["projectId"] = match project {
+                Some(id) => Value::String(id.to_string()),
+                None => Value::Null,
+            };
         }
         let data: Data = self
             .graphql(
@@ -816,7 +867,7 @@ impl Linear {
                 }",
                 json!({
                     "id": issue_id,
-                    "input": { "stateId": state_id }
+                    "input": input,
                 }),
             )
             .await?;
@@ -975,6 +1026,13 @@ impl Linear {
         query: &str,
         variables: Value,
     ) -> Result<T, LinearError> {
+        if self.webhook_secret_token {
+            return Err(LinearError::Upstream(
+                "token starts with lin_wh_ (a webhook signing secret); expected a Personal API key (lin_api_…)"
+                    .into(),
+            ));
+        }
+
         #[derive(Deserialize)]
         struct Envelope<D> {
             data: Option<D>,
@@ -1047,6 +1105,26 @@ struct CreateContext {
 #[derive(Deserialize)]
 struct Nodes<T> {
     nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct ProjectNode {
+    id: String,
+    name: String,
+    #[serde(rename = "slugId")]
+    slug_id: String,
+}
+
+fn find_project_id(nodes: &[ProjectNode], want: &str) -> Result<String, LinearError> {
+    nodes
+        .iter()
+        .find(|p| {
+            p.id == want
+                || p.slug_id.eq_ignore_ascii_case(want)
+                || p.name.eq_ignore_ascii_case(want)
+        })
+        .map(|p| p.id.clone())
+        .ok_or_else(|| LinearError::Upstream(format!("no Linear project matches {want:?}")))
 }
 
 #[derive(Deserialize)]

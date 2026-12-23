@@ -128,6 +128,9 @@ struct PublishArgs {
     /// Check the forward rules even with --to
     #[arg(long, requires = "to")]
     rules: bool,
+    /// Notify the sender when the user tracks this message in Linear
+    #[arg(long)]
+    notify_on_linear: bool,
     /// The sender (default: hc:$HC_TERMINAL_ID)
     #[arg(long, value_name = "ADDRESS")]
     from: Option<Address>,
@@ -214,6 +217,12 @@ struct UpdateArgs {
     /// Remove the review request
     #[arg(long, conflicts_with_all = ["review_file", "review_diff"])]
     no_review: bool,
+    /// Notify the sender when the user tracks this message in Linear
+    #[arg(long, conflicts_with = "no_notify_on_linear")]
+    notify_on_linear: bool,
+    /// Do not notify the sender when the user tracks this message in Linear
+    #[arg(long, conflicts_with = "notify_on_linear")]
+    no_notify_on_linear: bool,
 }
 
 #[derive(Debug, Args)]
@@ -261,6 +270,12 @@ struct ReplyArgs {
 #[derive(Debug, Args)]
 struct LinearArgs {
     id: String,
+    /// Assign the issue to this Linear project (name, slugId or id); omitted by default
+    #[arg(long, value_name = "PROJECT", conflicts_with_all = ["unlink", "no_project"])]
+    project: Option<String>,
+    /// Clear any project on the Linear issue when tracking again
+    #[arg(long, conflicts_with_all = ["unlink", "project"])]
+    no_project: bool,
     /// Stop watching the Linear issue and set its status to Canceled
     #[arg(long)]
     unlink: bool,
@@ -508,13 +523,32 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
             print_changed(out, &message, json)
         }
         Command::Linear(args) => {
-            let request = LinearRequest {
-                if_version: args.if_version,
-            };
+            if let Some(project) = &args.project
+                && project.trim().is_empty()
+            {
+                bail!("--project cannot be empty; use --no-project to clear a project");
+            }
             let message = if args.unlink {
-                client.unlink_linear(&args.id, &request)?
+                client.unlink_linear(
+                    &args.id,
+                    &LinearRequest {
+                        if_version: args.if_version,
+                        project: None,
+                    },
+                )?
             } else {
-                client.track_linear(&args.id, &request)?
+                let project = if args.no_project {
+                    Some(String::new())
+                } else {
+                    args.project
+                };
+                client.track_linear(
+                    &args.id,
+                    &LinearRequest {
+                        if_version: args.if_version,
+                        project,
+                    },
+                )?
             };
             print_changed(out, &message, json)
         }
@@ -595,6 +629,7 @@ fn publish_request(
         status: args.status,
         idempotency_key: args.idempotency_key,
         rules: args.rules,
+        notify_on_linear: args.notify_on_linear,
     })
 }
 
@@ -646,6 +681,20 @@ fn update_ops(args: UpdateArgs, matches: &ArgMatches, context: &Context) -> Resu
         "no_review",
         args.no_review
             .then_some(Op::SetReview(None))
+            .into_iter()
+            .collect(),
+    );
+    add(
+        "notify_on_linear",
+        args.notify_on_linear
+            .then_some(Op::SetNotifyOnLinear(true))
+            .into_iter()
+            .collect(),
+    );
+    add(
+        "no_notify_on_linear",
+        args.no_notify_on_linear
+            .then_some(Op::SetNotifyOnLinear(false))
             .into_iter()
             .collect(),
     );
@@ -792,6 +841,27 @@ mod tests {
         assert!(self::ops(&["update", "msg_x"]).is_err());
         assert!(self::ops(&["update", "msg_x", "--resolution", "maybe"]).is_err());
         assert!(parse(&["linear", "msg_x", "--unlink", "--if-version", "v4"]).is_ok());
+        assert!(parse(&["linear", "msg_x", "--project", "Gradual"]).is_ok());
+        assert!(parse(&["linear", "msg_x", "--no-project"]).is_ok());
+        assert!(parse(&["linear", "msg_x", "--unlink", "--project", "Gradual"]).is_err());
+        assert!(parse(&["linear", "msg_x", "--no-project", "--project", "Gradual"]).is_err());
+        assert_eq!(
+            self::ops(&["update", "msg_x", "--notify-on-linear"]).unwrap(),
+            [Op::SetNotifyOnLinear(true)]
+        );
+        assert_eq!(
+            self::ops(&["update", "msg_x", "--no-notify-on-linear"]).unwrap(),
+            [Op::SetNotifyOnLinear(false)]
+        );
+        assert!(
+            parse(&[
+                "update",
+                "msg_x",
+                "--notify-on-linear",
+                "--no-notify-on-linear"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

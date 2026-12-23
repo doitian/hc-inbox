@@ -507,11 +507,54 @@ fn chat_request(text: &str) -> PublishRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinearTrack {
+    /// Messages `(id, version)` when the picker opened.
+    pub targets: Vec<(String, u64)>,
+    pub query: String,
+    pub cursor: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearChoice<'a> {
+    None,
+    Project(&'a str),
+}
+
+impl LinearTrack {
+    pub fn choices<'a>(&self, projects: &'a [String]) -> Vec<LinearChoice<'a>> {
+        let query = self.query.trim().to_lowercase();
+        if query.is_empty() {
+            std::iter::once(LinearChoice::None)
+                .chain(projects.iter().map(|p| LinearChoice::Project(p.as_str())))
+                .collect()
+        } else {
+            projects
+                .iter()
+                .filter(|project| {
+                    let lower = project.to_lowercase();
+                    query.split_whitespace().all(|word| lower.contains(word))
+                })
+                .map(|p| LinearChoice::Project(p.as_str()))
+                .collect()
+        }
+    }
+
+    pub(crate) fn chosen(&self, projects: &[String]) -> String {
+        match self.choices(projects).get(self.cursor) {
+            Some(LinearChoice::None) => String::new(),
+            Some(LinearChoice::Project(name)) => (*name).to_string(),
+            None => self.query.trim().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     Help,
     Answer(Answering),
     Forward(Forward),
+    Linear(LinearTrack),
     Chat(Chat),
 }
 
@@ -542,6 +585,7 @@ pub struct App {
     messages: Vec<Message>,
     pub show_all: bool,
     pub linear_configured: bool,
+    pub linear_projects: Vec<String>,
     selected: Option<String>,
     /// Where the selection was, for when its message leaves the list.
     selected_index: usize,
@@ -586,6 +630,7 @@ impl App {
             messages: Vec::new(),
             show_all,
             linear_configured: false,
+            linear_projects: Vec::new(),
             selected: None,
             selected_index: 0,
             visual_anchor: None,
@@ -826,7 +871,20 @@ impl App {
 
     fn apply(&mut self, update: Update) -> Option<Effect> {
         match update {
-            Update::LinearAvailable(linear) => self.linear_configured = linear,
+            Update::LinearConfig {
+                available,
+                projects,
+            } => {
+                self.linear_configured = available;
+                self.linear_projects = projects;
+                if let Mode::Linear(linear) = &mut self.mode {
+                    let last = linear
+                        .choices(&self.linear_projects)
+                        .len()
+                        .saturating_sub(1);
+                    linear.cursor = linear.cursor.min(last);
+                }
+            }
             Update::Connected(messages) => {
                 self.pin_selection();
                 self.messages.clear();
@@ -1119,6 +1177,11 @@ impl App {
                 forward.input().push_str(&text);
                 self.mode = Mode::Forward(forward);
             }
+            Mode::Linear(mut linear) => {
+                linear.query.push_str(&text);
+                linear.cursor = 0;
+                self.mode = Mode::Linear(linear);
+            }
             Mode::Chat(mut chat) => {
                 chat.text.push_str(&text);
                 chat.cursor = 0;
@@ -1149,6 +1212,7 @@ impl App {
             Mode::Help => None,
             Mode::Answer(answering) => self.answer_key(answering, key),
             Mode::Forward(forward) => self.forward_key(forward, key),
+            Mode::Linear(linear) => self.linear_key(linear, key),
             Mode::Chat(chat) => self.chat_key(chat, key),
         }
     }
@@ -1277,20 +1341,12 @@ impl App {
                 .map(|(id, v, _)| (id.clone(), *v))
                 .collect();
             if !unlinked.is_empty() {
-                self.visual_anchor = None;
-                let count = unlinked.len();
-                self.say(if count == 1 {
-                    "Tracking in Linear…".to_string()
-                } else {
-                    format!("Tracking {count} messages in Linear…")
+                self.mode = Mode::Linear(LinearTrack {
+                    targets: unlinked,
+                    query: String::new(),
+                    cursor: 0,
                 });
-                return Some(batch_or_single_job(
-                    "Tracked in Linear".into(),
-                    unlinked
-                        .into_iter()
-                        .map(|(id, if_version)| (id, Request::LinearTrack { if_version }))
-                        .collect(),
-                ));
+                return None;
             }
             let linked: Vec<(String, u64)> = open.into_iter().map(|(id, v, _)| (id, v)).collect();
             self.confirmation = Some(Confirmation {
@@ -1315,15 +1371,12 @@ impl App {
             self.warn("Cannot track in Linear: the message is already done");
             return None;
         }
-        let id = message.id.clone();
-        let if_version = message.version;
-        self.say("Tracking in Linear…");
-        Some(Effect::Job(Job {
-            ticket: None,
-            id,
-            label: "Tracked in Linear".into(),
-            request: Request::LinearTrack { if_version },
-        }))
+        self.mode = Mode::Linear(LinearTrack {
+            targets: vec![(message.id.clone(), message.version)],
+            query: String::new(),
+            cursor: 0,
+        });
+        None
     }
 
     pub(crate) fn request_close(&mut self, action: Closing) -> Option<Effect> {
@@ -1922,6 +1975,80 @@ impl App {
         }
         self.mode = Mode::Forward(forward);
         None
+    }
+
+    fn linear_key(&mut self, mut linear: LinearTrack, key: KeyEvent) -> Option<Effect> {
+        if let Some(delta) = movement(key, false) {
+            let last = linear
+                .choices(&self.linear_projects)
+                .len()
+                .saturating_sub(1);
+            linear.cursor = linear.cursor.saturating_add_signed(delta).min(last);
+            self.mode = Mode::Linear(linear);
+            return None;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Enter => return self.submit_linear(linear),
+            KeyCode::Backspace => {
+                linear.query.pop();
+                linear.cursor = 0;
+            }
+            KeyCode::Char('u') if control => {
+                linear.query.clear();
+                linear.cursor = 0;
+            }
+            KeyCode::Char('w') if control => {
+                delete_word(&mut linear.query);
+                linear.cursor = 0;
+            }
+            KeyCode::Char(c) if !control => {
+                linear.query.push(c);
+                linear.cursor = 0;
+            }
+            _ => {}
+        }
+        self.mode = Mode::Linear(linear);
+        None
+    }
+
+    fn submit_linear(&mut self, linear: LinearTrack) -> Option<Effect> {
+        let all_match = linear.targets.iter().all(|(id, version)| {
+            self.message(id)
+                .is_some_and(|m| m.version == *version && m.status != Status::Done)
+        });
+        if !all_match {
+            let msg = if linear.targets.len() == 1 {
+                "Message changed; nothing sent. Check it and try again."
+            } else {
+                "Messages changed; nothing sent. Check them and try again."
+            };
+            self.warn(msg);
+            return None;
+        }
+        self.visual_anchor = None;
+        let project = Some(linear.chosen(&self.linear_projects));
+        let count = linear.targets.len();
+        self.say(if count == 1 {
+            "Tracking in Linear…".to_string()
+        } else {
+            format!("Tracking {count} messages in Linear…")
+        });
+        let items: Vec<(String, Request)> = linear
+            .targets
+            .into_iter()
+            .map(|(id, if_version)| {
+                (
+                    id,
+                    Request::LinearTrack {
+                        if_version,
+                        project: project.clone(),
+                    },
+                )
+            })
+            .collect();
+        Some(batch_or_single_job("Tracked in Linear".into(), items))
     }
 
     fn chat_key(&mut self, mut chat: Chat, key: KeyEvent) -> Option<Effect> {

@@ -334,6 +334,9 @@ pub struct Reply {
     pub answers: Vec<Answer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Set when this reply reports Linear tracking or completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<LinearIssue>,
     /// The command that answers this reply.
     pub reply_to: String,
 }
@@ -441,6 +444,9 @@ pub struct Message {
     pub review: Option<ReviewRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear: Option<LinearIssue>,
+    /// Sends a notice reply to `sender` when the user tracks this message in Linear.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_on_linear: bool,
     /// Set only when the status is `done`.
     #[serde(default)]
     pub resolution: Option<Resolution>,

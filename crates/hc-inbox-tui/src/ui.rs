@@ -10,8 +10,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{
-    App, Closing, ConfirmTarget, Confirmation, Connection, Mode, Outgoing, current_question,
-    is_linear_linked, mention, title as chat_title,
+    App, Closing, ConfirmTarget, Confirmation, Connection, LinearChoice, Mode, Outgoing,
+    current_question, is_linear_linked, mention, title as chat_title,
 };
 use crate::mouse::{DetailMouse, HitMap, ModalKind, ScrollTarget, Shortcut, Target};
 use crate::pretty;
@@ -318,7 +318,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     match &app.mode {
         Mode::Normal => {}
         Mode::Help => render_help(frame, &mut hits),
-        mode => render_prompt(frame, mode, &app.unsent, &mut hits),
+        mode => render_prompt(frame, app, mode, &app.unsent, &mut hits),
     }
     *app.mouse.borrow_mut() = hits;
 }
@@ -1171,6 +1171,12 @@ const FORWARD_SEND_HINTS: &[Hint] = &[
     hint_item("esc", "back", Some(Shortcut::Escape)),
 ];
 
+const LINEAR_PICK_HINTS: &[Hint] = &[
+    hint_item("enter", "track", Some(Shortcut::Submit)),
+    hint_item("esc", "cancel", Some(Shortcut::Escape)),
+    hint_item("ctrl-j/k", "move", None),
+];
+
 const CHAT_PICK_HINTS: &[Hint] = &[
     hint_item("enter/tab", "add", Some(Shortcut::ChatPick)),
     hint_item("esc", "close", Some(Shortcut::Escape)),
@@ -1184,10 +1190,17 @@ const CHAT_SEND_HINTS: &[Hint] = &[
     hint_item("backspace", "on empty text drops a recipient", None),
 ];
 
-fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut HitMap) {
+fn render_prompt(
+    frame: &mut Frame,
+    app: &App,
+    mode: &Mode,
+    unsent: &[Outgoing],
+    hits: &mut HitMap,
+) {
     let dim = Style::new().fg(Color::DarkGray);
     let mut head: Vec<Line> = Vec::new();
     let mut items: Vec<&Agent> = Vec::new();
+    let mut linear_choices: Vec<LinearChoice> = Vec::new();
     let mut cursor = None;
     let screen = frame.area();
     let max_height = screen.height.saturating_sub(2).max(3);
@@ -1195,7 +1208,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
     let inset = u16::from(columns >= 40);
     let width = usize::from(columns - 2 * inset);
     let mut picking_candidates = false;
-    let (title, hint_items): (&str, &'static [Hint]) = match mode {
+    let (title, hint_items): (String, &'static [Hint]) = match mode {
         Mode::Answer(form) => return answer::render(frame, form, hits),
         Mode::Forward(crate::app::Forward {
             recipient: Some(to),
@@ -1216,7 +1229,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
             let rows = usize::from(max_height.saturating_sub(3)).max(1);
             let start = note.len().saturating_sub(rows);
             head.extend(note.into_iter().skip(start));
-            ("\u{f064} Forward", FORWARD_SEND_HINTS)
+            ("\u{f064} Forward".into(), FORWARD_SEND_HINTS)
         }
         Mode::Forward(forward) => {
             let mut query = Line::from(vec![
@@ -1250,7 +1263,34 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
                     }
                 }
             }
-            ("\u{f064} Forward", FORWARD_PICK_HINTS)
+            ("\u{f064} Forward".into(), FORWARD_PICK_HINTS)
+        }
+        Mode::Linear(linear) => {
+            let mut query = Line::from(vec![
+                Span::raw("project: ").cyan(),
+                Span::raw(clean(&linear.query)),
+                Span::raw("▏").cyan(),
+            ]);
+            if linear.query.is_empty() {
+                query.push_span(Span::raw(" optional; filter or type project").dark_gray());
+            } else if query.width() > width {
+                query = query.right_aligned();
+            }
+            head.push(query);
+            linear_choices = linear.choices(&app.linear_projects);
+            if !linear_choices.is_empty() {
+                cursor = Some(linear.cursor);
+            } else {
+                head.push(
+                    Line::raw(format!("Use project \"{}\"", clean(linear.query.trim()))).yellow(),
+                );
+            }
+            let title = if linear.targets.len() == 1 {
+                "\u{f08e} Track in Linear".into()
+            } else {
+                format!("\u{f08e} Track {} in Linear", linear.targets.len())
+            };
+            (title, LINEAR_PICK_HINTS)
         }
         Mode::Chat(chat) => {
             let to = if chat.recipients.is_empty() {
@@ -1320,7 +1360,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
             } else {
                 CHAT_SEND_HINTS
             };
-            ("\u{f086} Chat", hints)
+            ("\u{f086} Chat".into(), hints)
         }
         Mode::Normal | Mode::Help => return,
     };
@@ -1330,24 +1370,52 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
     let mut item_rows = Vec::new();
     let mut top_count = None;
     if let Some(cursor) = cursor {
-        let shown = window(items.len(), cursor, rows);
-        if shown.len() < items.len() {
-            top_count = Some((cursor + 1, items.len()));
-        }
-        for (index, agent) in items
-            .into_iter()
-            .enumerate()
-            .skip(shown.start)
-            .take(shown.len())
-        {
-            let row = head.len();
-            let line = agent_line(agent);
-            head.push(if index == cursor {
-                line.style(selection())
-            } else {
-                line
-            });
-            item_rows.push((row, index));
+        if !linear_choices.is_empty() {
+            let shown = window(linear_choices.len(), cursor, rows);
+            if shown.len() < linear_choices.len() {
+                top_count = Some((cursor + 1, linear_choices.len()));
+            }
+            for (index, choice) in linear_choices
+                .into_iter()
+                .enumerate()
+                .skip(shown.start)
+                .take(shown.len())
+            {
+                let row = head.len();
+                let line = match choice {
+                    LinearChoice::None => Line::styled("(No project)", Style::new().italic()),
+                    LinearChoice::Project(name) => Line::from(vec![
+                        Span::raw("\u{f07b} ").cyan(),
+                        Span::raw(clean(name)).bold(),
+                    ]),
+                };
+                head.push(if index == cursor {
+                    line.style(selection())
+                } else {
+                    line
+                });
+                item_rows.push((row, index));
+            }
+        } else {
+            let shown = window(items.len(), cursor, rows);
+            if shown.len() < items.len() {
+                top_count = Some((cursor + 1, items.len()));
+            }
+            for (index, agent) in items
+                .into_iter()
+                .enumerate()
+                .skip(shown.start)
+                .take(shown.len())
+            {
+                let row = head.len();
+                let line = agent_line(agent);
+                head.push(if index == cursor {
+                    line.style(selection())
+                } else {
+                    line
+                });
+                item_rows.push((row, index));
+            }
         }
     }
     let area = popup(screen, (head.len() as u16 + 2).min(max_height));
@@ -1355,6 +1423,9 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
     match mode {
         Mode::Forward(forward) if forward.recipient.is_none() => {
             hits.scroll(area, ScrollTarget::ForwardList);
+        }
+        Mode::Linear(_) => {
+            hits.scroll(area, ScrollTarget::LinearList);
         }
         Mode::Chat(_) if picking_candidates => hits.scroll(area, ScrollTarget::ChatList),
         _ => {}
@@ -1364,6 +1435,7 @@ fn render_prompt(frame: &mut Frame, mode: &Mode, unsent: &[Outgoing], hits: &mut
         if row < inner_height {
             let target = match mode {
                 Mode::Forward(_) => Target::ForwardItem(index),
+                Mode::Linear(_) => Target::LinearItem(index),
                 _ => Target::ChatCandidate(index),
             };
             hits.click(

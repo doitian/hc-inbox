@@ -38,6 +38,9 @@ pub struct PublishRequest {
     /// Checks the forward rules even though `subscribers` is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rules: bool,
+    /// Sends a notice reply to `sender` when the user tracks the message in Linear.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_on_linear: bool,
 }
 
 /// The query of `GET /v1/messages`. Results are the most recently updated first. An unknown parameter is refused, so
@@ -118,6 +121,9 @@ pub struct ReplyRequest {
 pub struct LinearRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_version: Option<u64>,
+    /// Project name, `slugId` or id for `POST /linear`; `""` clears any project on re-track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// The query of `GET /v1/events`.
@@ -167,6 +173,9 @@ pub struct Health {
     /// Whether Linear integration is configured on the server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linear: bool,
+    /// Configured Linear projects offered when tracking a message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linear_projects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -88,6 +88,22 @@ async fn handle_graphql(
     let mut st = state.lock().unwrap();
     st.auth_headers.push(auth);
 
+    if query.contains("ResolveProject") {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "data": {
+                    "projects": {
+                        "nodes": [
+                            { "id": "proj-inbox", "name": "Agent Inbox", "slugId": "agent-inbox" },
+                            { "id": "proj-gradual", "name": "Gradual", "slugId": "gradual" }
+                        ]
+                    }
+                }
+            })),
+        );
+    }
+
     if query.contains("ResolveContext") {
         let mut labels = vec![
             json!({ "id": "lbl-inbox", "name": "inbox", "isGroup": false, "team": null }),
@@ -101,33 +117,32 @@ async fn handle_graphql(
                 "team": { "id": created["teamId"] },
             }));
         }
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "data": {
-                    "teams": {
-                        "nodes": [{
-                            "id": "team-eng",
-                            "key": "ENG",
-                            "name": "Engineering",
-                            "states": {
-                                "nodes": [
-                                    { "id": "st-triage", "name": "Triage", "type": "triage", "position": 0.0 },
-                                    { "id": "st-done", "name": "Done", "type": "completed", "position": 1.0 },
-                                    { "id": "st-canceled", "name": "Canceled", "type": "canceled", "position": 2.0 }
-                                ]
-                            }
-                        }]
-                    },
-                    "projects": {
+        let mut data = json!({
+            "teams": {
+                "nodes": [{
+                    "id": "team-eng",
+                    "key": "ENG",
+                    "name": "Engineering",
+                    "states": {
                         "nodes": [
-                            { "id": "proj-inbox", "name": "Agent Inbox", "slugId": "agent-inbox" }
+                            { "id": "st-triage", "name": "Triage", "type": "triage", "position": 0.0 },
+                            { "id": "st-done", "name": "Done", "type": "completed", "position": 1.0 },
+                            { "id": "st-canceled", "name": "Canceled", "type": "canceled", "position": 2.0 }
                         ]
-                    },
-                    "issueLabels": { "nodes": labels }
-                }
-            })),
-        );
+                    }
+                }]
+            },
+            "issueLabels": { "nodes": labels }
+        });
+        if query.contains("projects(") {
+            data["projects"] = json!({
+                "nodes": [
+                    { "id": "proj-inbox", "name": "Agent Inbox", "slugId": "agent-inbox" },
+                    { "id": "proj-gradual", "name": "Gradual", "slugId": "gradual" }
+                ]
+            });
+        }
+        return (StatusCode::OK, Json(json!({ "data": data })));
     }
 
     if query.contains("TeamStates") {
@@ -441,7 +456,7 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
             channel: "linear".into(),
             feed: Some("webhooks".into()),
             team: "ENG".into(),
-            project: Some("Agent Inbox".into()),
+            projects: vec!["Agent Inbox".into(), "Gradual".into()],
             labels: vec!["inbox".into()],
             token_file: Some(token_file),
             token_env: None,
@@ -473,6 +488,7 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
     let client = Client::new(Endpoint::Local(socket));
     let health = client.health().await.unwrap();
     assert!(health.linear);
+    assert_eq!(health.linear_projects, ["Agent Inbox", "Gradual"]);
 
     let sender_url = format!("http://{delivery_addr}/hook");
     let message = client
@@ -506,6 +522,7 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
             &message.id,
             &LinearRequest {
                 if_version: Some(message.version),
+                project: Some("Agent Inbox".into()),
             },
         )
         .await
@@ -631,9 +648,15 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
         );
     }
 
-    // Re-track reuses the existing ticket ENG-1 and moves it back to Triage.
+    // Re-track reuses the existing ticket ENG-1, moves it back to Triage, and can update or clear project.
     let retracked = client
-        .track_linear(&message.id, &LinearRequest::default())
+        .track_linear(
+            &message.id,
+            &LinearRequest {
+                if_version: None,
+                project: Some("Gradual".into()),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(retracked.linear.as_ref().unwrap().identifier, "ENG-1");
@@ -643,7 +666,31 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
         assert_eq!(st.created_issues.len(), 1, "reuses existing issue");
         assert_eq!(
             st.updated_issues.last().unwrap(),
-            &("iss-1".into(), json!({ "stateId": "st-triage" }))
+            &(
+                "iss-1".into(),
+                json!({ "stateId": "st-triage", "projectId": "proj-gradual" })
+            )
+        );
+    }
+    let cleared = client
+        .track_linear(
+            &message.id,
+            &LinearRequest {
+                if_version: None,
+                project: Some(String::new()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cleared.linear.as_ref().unwrap().linked);
+    {
+        let st = linear_mock.state.lock().unwrap();
+        assert_eq!(
+            st.updated_issues.last().unwrap(),
+            &(
+                "iss-1".into(),
+                json!({ "stateId": "st-triage", "projectId": null })
+            )
         );
     }
 
@@ -703,7 +750,7 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
         assert_eq!(final_reply.answers.len(), 1);
     }
 
-    // Diff review + unlink + cancel behavior.
+    // Diff review + notify_on_linear + unlink + cancel behavior.
     let repo_dir = dir.path().join("repo");
     std::fs::create_dir(&repo_dir).unwrap();
     for args in [
@@ -748,6 +795,7 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
             sender: Some(Address::new(AddressKind::Http, &sender_url)),
             subscribers: vec![Address::user()],
             status: Some(Status::Pending),
+            notify_on_linear: true,
             review: Some(ReviewRequest::Diff {
                 repo: Some(repo_dir.display().to_string()),
                 base: None,
@@ -762,14 +810,42 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
         })
         .await
         .unwrap();
+    assert!(diff_msg.notify_on_linear);
 
     let diff_tracked = client
         .track_linear(&diff_msg.id, &LinearRequest::default())
         .await
         .unwrap();
     assert_eq!(diff_tracked.linear.as_ref().unwrap().identifier, "ENG-2");
+    wait_deliveries(4).await;
+    {
+        let log = deliveries_log.lock().unwrap();
+        let tracked_notice: Reply = serde_json::from_value(log[3].clone()).unwrap();
+        assert_eq!(tracked_notice.in_reply_to, diff_msg.id);
+        assert_eq!(tracked_notice.resolution, None);
+        assert_eq!(
+            tracked_notice.linear,
+            Some(hc_inbox_proto::LinearIssue {
+                id: "iss-2".into(),
+                identifier: "ENG-2".into(),
+                url: "https://linear.app/example/issue/ENG-2".into(),
+                linked: true,
+            })
+        );
+        assert!(
+            tracked_notice
+                .text
+                .as_deref()
+                .unwrap()
+                .contains("Tracked in Linear as ENG-2")
+        );
+    }
     {
         let st = linear_mock.state.lock().unwrap();
+        assert!(
+            st.created_issues.last().unwrap().get("projectId").is_none(),
+            "empty project by default"
+        );
         let (_, doc) = st.documents.last().unwrap();
         assert_eq!(doc["title"], "uncommitted.patch");
         let content = doc["content"].as_str().unwrap();
@@ -783,6 +859,7 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
             &diff_msg.id,
             &LinearRequest {
                 if_version: Some(diff_tracked.version),
+                project: None,
             },
         )
         .await
@@ -812,11 +889,18 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
         Status::Pending
     );
 
-    // Re-track ENG-2, then cancel it from Linear: now canceling dismisses the message.
+    // Re-track ENG-2 (sends another tracking notice), then cancel it from Linear: now canceling dismisses the message.
     client
         .track_linear(&diff_msg.id, &LinearRequest::default())
         .await
         .unwrap();
+    wait_deliveries(5).await;
+    {
+        let log = deliveries_log.lock().unwrap();
+        let retrack_notice: Reply = serde_json::from_value(log[4].clone()).unwrap();
+        assert_eq!(retrack_notice.resolution, None);
+        assert!(retrack_notice.linear.as_ref().unwrap().linked);
+    }
     webhook_feed.send(
         6,
         "linear",
@@ -831,11 +915,12 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
     let dismissed = client.get(&diff_msg.id).await.unwrap();
     assert_eq!(dismissed.status, Status::Done);
     assert_eq!(dismissed.resolution, Some(Resolution::Dismissed));
-    wait_deliveries(4).await;
+    wait_deliveries(6).await;
     {
         let log = deliveries_log.lock().unwrap();
-        let cancel_reply: Reply = serde_json::from_value(log[3].clone()).unwrap();
+        let cancel_reply: Reply = serde_json::from_value(log[5].clone()).unwrap();
         assert_eq!(cancel_reply.resolution, Some(Resolution::Dismissed));
+        assert!(!cancel_reply.linear.as_ref().unwrap().linked);
     }
 
     let _ = stop.send(());

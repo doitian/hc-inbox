@@ -26,6 +26,7 @@ pub enum Op {
     AddLabel(String),
     RemoveLabel(String),
     SetReview(Option<ReviewRequest>),
+    SetNotifyOnLinear(bool),
 }
 
 impl Message {
@@ -94,6 +95,7 @@ impl Message {
                 }
                 self.review = review.clone();
             }
+            Op::SetNotifyOnLinear(notify) => self.notify_on_linear = *notify,
         }
         Ok(())
     }

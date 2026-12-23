@@ -32,6 +32,7 @@ pub enum Request {
     },
     LinearTrack {
         if_version: u64,
+        project: Option<String>,
     },
     LinearUnlink {
         if_version: u64,
@@ -152,8 +153,11 @@ pub struct BatchFailure {
 
 #[derive(Debug)]
 pub enum Update {
-    /// Whether Linear integration is configured on the server.
-    LinearAvailable(bool),
+    /// Linear availability and configured projects from `/v1/health`.
+    LinearConfig {
+        available: bool,
+        projects: Vec<String>,
+    },
     /// Every message the screen shows, after a (re)connect.
     Connected(Vec<Message>),
     Event(Box<Event>),
@@ -309,16 +313,21 @@ fn run_job(client: &Client, job: &Job) -> hc_inbox_proto::client::Result<Message
                 },
             )
         }
-        Request::LinearTrack { if_version } => client.track_linear(
+        Request::LinearTrack {
+            if_version,
+            project,
+        } => client.track_linear(
             &job.id,
             &LinearRequest {
                 if_version: Some(*if_version),
+                project: project.clone(),
             },
         ),
         Request::LinearUnlink { if_version } => client.unlink_linear(
             &job.id,
             &LinearRequest {
                 if_version: Some(*if_version),
+                project: None,
             },
         ),
         Request::Send { .. } | Request::Batch { .. } => unreachable!("serve_jobs handles these"),
@@ -427,17 +436,28 @@ pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
         }
     };
     let mut wait = RECONNECT_FIRST;
-    let mut known_linear = false;
+    let mut known_linear = (false, Vec::<String>::new());
     loop {
         let reason = match connect(&client) {
-            Ok((linear, messages, events)) => {
+            Ok(Connected {
+                linear,
+                messages,
+                events,
+            }) => {
                 wait = RECONNECT_FIRST;
                 if updates.send(Update::Connected(messages)).is_err() {
                     return;
                 }
                 if linear != known_linear {
-                    known_linear = linear;
-                    if updates.send(Update::LinearAvailable(linear)).is_err() {
+                    known_linear = linear.clone();
+                    let (available, projects) = linear;
+                    if updates
+                        .send(Update::LinearConfig {
+                            available,
+                            projects,
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -467,12 +487,15 @@ pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
     }
 }
 
+struct Connected {
+    linear: (bool, Vec<String>),
+    messages: Vec<Message>,
+    events: hc_inbox_proto::client::blocking::Events,
+}
+
 /// The events are asked for after the sequence number read before the lists, so a change made
 /// meanwhile arrives as an event even when the lists already have it.
-fn connect(
-    client: &Client,
-) -> hc_inbox_proto::client::Result<(bool, Vec<Message>, hc_inbox_proto::client::blocking::Events)>
-{
+fn connect(client: &Client) -> hc_inbox_proto::client::Result<Connected> {
     let health = client.health()?;
     let seq = health.last_seq;
     let mut messages = Vec::new();
@@ -489,7 +512,11 @@ fn connect(
         })?);
     }
     let events = client.events(Some(seq))?;
-    Ok((health.linear, messages, events))
+    Ok(Connected {
+        linear: (health.linear, health.linear_projects),
+        messages,
+        events,
+    })
 }
 
 pub(crate) fn follow_terminals(hc: &Path, updates: Sender<Update>) {

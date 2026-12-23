@@ -17,7 +17,7 @@ d                 dismiss: done, nothing to do
 p                 pending: the user decides
 q                 ask the user a question, then make it pending
 f ADDRESS [NOTE]  forward without closing, such as f hc:t12 Please look at this
-l                 linear: triage in Linear
+l [PROJECT]       linear: triage in Linear (no project by default)
 s                 skip it for now
 x                 quit";
 
@@ -27,7 +27,7 @@ enum Action {
     Pending,
     Question,
     Forward { to: Address, note: Option<String> },
-    Linear,
+    Linear { project: Option<String> },
     Skip,
     Quit,
 }
@@ -51,7 +51,11 @@ fn parse(line: &str) -> Result<Action, String> {
                 note: (!note.is_empty()).then(|| note.to_owned()),
             });
         }
-        "l" | "linear" => Action::Linear,
+        "l" | "linear" => {
+            return Ok(Action::Linear {
+                project: (!rest.is_empty()).then(|| rest.to_owned()),
+            });
+        }
         "s" | "skip" => Action::Skip,
         "x" | "quit" => Action::Quit,
         _ => return Err(format!("unknown action {line:?}")),
@@ -152,7 +156,7 @@ pub fn run(
             match parse(&line) {
                 Ok(Action::Quit) => return Ok(()),
                 Ok(Action::Skip) => break None,
-                Ok(Action::Linear) => break Some(Err(())),
+                Ok(Action::Linear { project }) => break Some(Err(project)),
                 Ok(action) => match ops(action, input, log)? {
                     Some(ops) => break Some(Ok(ops)),
                     None => return Ok(()),
@@ -175,11 +179,12 @@ pub fn run(
                     .patch(&message.id, &request)
                     .map(|changed| (changed, forwarded))
             }
-            Err(()) => client
+            Err(project) => client
                 .track_linear(
                     &message.id,
                     &LinearRequest {
                         if_version: Some(message.version),
+                        project,
                     },
                 )
                 .map(|changed| (changed, true)),
@@ -256,7 +261,9 @@ fn ops(action: Action, input: &mut impl BufRead, log: &mut impl Write) -> Result
                 Op::SetStatus(Status::Pending),
             ]
         }
-        Action::Linear | Action::Skip | Action::Quit => unreachable!("handled by the caller"),
+        Action::Linear { .. } | Action::Skip | Action::Quit => {
+            unreachable!("handled by the caller")
+        }
     }))
 }
 
@@ -269,8 +276,14 @@ mod tests {
     fn actions_parse_by_letter_or_word() {
         assert_eq!(parse("d"), Ok(Action::Dismiss));
         assert_eq!(parse(" pending "), Ok(Action::Pending));
-        assert_eq!(parse("l"), Ok(Action::Linear));
-        assert_eq!(parse("linear"), Ok(Action::Linear));
+        assert_eq!(parse("l"), Ok(Action::Linear { project: None }));
+        assert_eq!(parse("linear"), Ok(Action::Linear { project: None }));
+        assert_eq!(
+            parse("l Gradual"),
+            Ok(Action::Linear {
+                project: Some("Gradual".into()),
+            })
+        );
         assert_eq!(
             parse("f bot:review"),
             Ok(Action::Forward {

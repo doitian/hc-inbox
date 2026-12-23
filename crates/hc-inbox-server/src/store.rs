@@ -142,7 +142,7 @@ enum Send {
         note: Option<String>,
     },
     Reply {
-        reply: Reply,
+        reply: Box<Reply>,
         /// Whether the message's sender is sent it, as its subscribers are.
         to_sender: bool,
     },
@@ -341,6 +341,8 @@ impl Store {
             return Ok(current);
         }
 
+        let newly_linked =
+            record.issue.linked && !current.linear.as_ref().is_some_and(|l| l.linked);
         let mut next = current.clone();
         next.version += 1;
         next.updated = (self.now)().max(current.updated);
@@ -349,11 +351,33 @@ impl Store {
             at: next.updated,
             version: next.version,
             event: HistoryEvent::Linear {
-                issue: record.issue,
+                issue: record.issue.clone(),
             },
         };
         next.history.push(entry.clone());
-        self.commit(txn, Some(&current), &next, vec![entry], Vec::new())?;
+        let deliveries = if newly_linked
+            && next.notify_on_linear
+            && let Some(sender) = next.sender.as_ref().filter(|s| s.kind != AddressKind::User)
+        {
+            let reply = Reply {
+                in_reply_to: next.id.clone(),
+                from: Address::user(),
+                original_sender: next.sender.clone(),
+                resolution: None,
+                answers: Vec::new(),
+                text: Some(format!(
+                    "Tracked in Linear as {}: {}",
+                    record.issue.identifier, record.issue.url
+                )),
+                linear: Some(record.issue),
+                reply_to: reply_command(&next.id),
+            };
+            let body = serde_json::to_string(&reply)?;
+            vec![queued(&next, sender.clone(), true, body)]
+        } else {
+            Vec::new()
+        };
+        self.commit(txn, Some(&current), &next, vec![entry], deliveries)?;
         Ok(next)
     }
 
@@ -431,7 +455,7 @@ impl Store {
                 at: next.updated,
                 version: next.version,
                 event: HistoryEvent::Linear {
-                    issue: record.issue,
+                    issue: record.issue.clone(),
                 },
             },
             HistoryEntry {
@@ -452,9 +476,11 @@ impl Store {
             resolution: Some(Resolution::Answered),
             answers: next.answers.clone(),
             text: None,
+            linear: Some(record.issue),
             reply_to: reply_command(&next.id),
         };
-        let deliveries = reply_deliveries(&next, &reply, next.sender_awaits())?;
+        let deliveries =
+            reply_deliveries(&next, &reply, next.sender_awaits() || next.notify_on_linear)?;
         self.commit(txn, Some(&current), &next, changes, deliveries)?;
         Ok(Some(next))
     }
@@ -486,7 +512,7 @@ impl Store {
                 at: next.updated,
                 version: next.version,
                 event: HistoryEvent::Linear {
-                    issue: record.issue,
+                    issue: record.issue.clone(),
                 },
             },
             HistoryEntry {
@@ -507,9 +533,11 @@ impl Store {
             resolution: Some(Resolution::Dismissed),
             answers: Vec::new(),
             text: None,
+            linear: Some(record.issue),
             reply_to: reply_command(&next.id),
         };
-        let deliveries = reply_deliveries(&next, &reply, next.sender_awaits())?;
+        let deliveries =
+            reply_deliveries(&next, &reply, next.sender_awaits() || next.notify_on_linear)?;
         self.commit(txn, Some(&current), &next, changes, deliveries)?;
         Ok(Some(next))
     }
@@ -540,6 +568,7 @@ impl Store {
             answers: Vec::new(),
             review: None,
             linear: None,
+            notify_on_linear: request.notify_on_linear,
             resolution: None,
             history: Vec::new(),
             created: now,
@@ -651,15 +680,16 @@ impl Store {
                 Send::Reply {
                     to_sender: message.sender_awaits()
                         && !may_only_open_a_review(message, &request),
-                    reply: Reply {
+                    reply: Box::new(Reply {
                         in_reply_to: message.id.clone(),
                         from: Address::user(),
                         original_sender: message.sender.clone(),
                         resolution: finish,
                         answers,
                         text: None,
+                        linear: None,
                         reply_to: reply_command(&message.id),
-                    },
+                    }),
                 }
             } else {
                 Send::Nothing
@@ -690,6 +720,7 @@ impl Store {
                 resolution: None,
                 answers: request.answers,
                 text,
+                linear: None,
                 reply_to: reply_command(&message.id),
             };
             Ok(Some(Change {
@@ -697,7 +728,7 @@ impl Store {
                     reply: reply.clone(),
                 },
                 send: Send::Reply {
-                    reply,
+                    reply: Box::new(reply),
                     to_sender: true,
                 },
             }))
@@ -2680,5 +2711,74 @@ mod tests {
         set(31);
         assert_eq!(store.purge_if_due(retention).unwrap(), (Some(1), days(38)));
         assert!(store.get(&message.id).is_err());
+    }
+
+    #[test]
+    fn notify_on_linear_delivers_tracking_notice_only_to_sender() {
+        let (_dir, store) = store();
+        let sender = Address::new(AddressKind::Hc, "t12");
+        let bot = Address::new(AddressKind::Bot, "triage");
+
+        let (quiet, _) = store
+            .publish(PublishRequest {
+                title: "quiet".into(),
+                sender: Some(sender.clone()),
+                subscribers: vec![Address::user()],
+                status: Some(Status::Pending),
+                ..Default::default()
+            })
+            .unwrap();
+        let record = |id: &str, linked: bool| LinearRecord {
+            issue: LinearIssue {
+                id: id.into(),
+                identifier: "SOL-1".into(),
+                url: "https://linear.app/x/issue/SOL-1".into(),
+                linked,
+            },
+            team_id: "team-1".into(),
+            questions: BTreeMap::new(),
+            documents: Vec::new(),
+        };
+        store
+            .save_linear(&quiet.id, None, record("iss-1", true))
+            .unwrap();
+        assert!(store.deliveries().unwrap().is_empty());
+
+        let (loud, _) = store
+            .publish(PublishRequest {
+                title: "loud".into(),
+                sender: Some(sender.clone()),
+                subscribers: vec![Address::user(), bot.clone()],
+                status: Some(Status::Pending),
+                notify_on_linear: true,
+                ..Default::default()
+            })
+            .unwrap();
+        for d in store.deliveries().unwrap() {
+            store.record_attempt(d.seq, Outcome::Delivered).unwrap();
+        }
+        store
+            .save_linear(&loud.id, None, record("iss-2", true))
+            .unwrap();
+        let deliveries = store.deliveries().unwrap();
+        assert_eq!(deliveries.len(), 1, "only sender receives tracking notice");
+        assert_eq!(deliveries[0].to, sender);
+        assert!(deliveries[0].reply);
+        let reply: Reply = serde_json::from_str(&deliveries[0].body).unwrap();
+        assert_eq!(reply.resolution, None);
+        assert!(reply.linear.as_ref().unwrap().linked);
+        store
+            .record_attempt(deliveries[0].seq, Outcome::Delivered)
+            .unwrap();
+
+        // Unlinking sends no tracking notice; re-tracking sends it again.
+        store
+            .save_linear(&loud.id, None, record("iss-2", false))
+            .unwrap();
+        assert!(store.deliveries().unwrap().is_empty());
+        store
+            .save_linear(&loud.id, None, record("iss-2", true))
+            .unwrap();
+        assert_eq!(store.deliveries().unwrap().len(), 1);
     }
 }

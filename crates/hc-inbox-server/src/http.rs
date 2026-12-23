@@ -242,7 +242,11 @@ async fn track_linear(
             "Linear integration is not configured on the server",
         )
     })?;
-    Ok(Json(linear.track(&id, request.if_version).await?))
+    Ok(Json(
+        linear
+            .track(&id, request.if_version, request.project.as_deref())
+            .await?,
+    ))
 }
 
 async fn unlink_linear(
@@ -266,6 +270,11 @@ async fn health(State(state): State<AppState>) -> Result<Json<Health>, ApiError>
         last_seq: state.store.last_seq(),
         counts,
         linear: state.linear.is_some(),
+        linear_projects: state
+            .linear
+            .as_ref()
+            .map(|l| l.projects().to_vec())
+            .unwrap_or_default(),
     }))
 }
 

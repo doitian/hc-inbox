@@ -46,6 +46,7 @@ const ENVELOPE_KEYS: &[&str] = &[
     "resolution",
     "forwarded",
     "in_reply_to",
+    "linear",
     "reply_to",
 ];
 /// The first wait before trying again to record an attempt the database refused.

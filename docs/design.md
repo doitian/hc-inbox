@@ -73,10 +73,10 @@ already keeps its bots.
 | `PATCH /v1/messages/{id}`        | Update (below). Requires `if_version`; a stale version gets 409.       |
 | `POST /v1/messages/{id}/answers` | Answer questions, optionally finishing the message, or dismiss it      |
 | `POST /v1/messages/{id}/replies` | Add a reply to the thread, delivered to the sender and the subscribers |
-| `POST /v1/messages/{id}/linear`  | Triage in Linear (creates or reuses the issue in Triage, starts watching) |
+| `POST /v1/messages/{id}/linear`  | Triage in Linear (creates or reuses the issue in Triage with optional `project`, starts watching) |
 | `DELETE /v1/messages/{id}/linear?if_version=` | Unlink from Linear (stops watching and marks the issue Canceled) |
 | `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
-| `GET /v1/health`                 | Version, counts and whether Linear integration is configured           |
+| `GET /v1/health`                 | Version, counts, and Linear availability and configured projects       |
 
 Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 410, 415 (no JSON content type), 422
 (invalid values) or 502 (Linear API failure). A publish body with a key it doesn't know, or a list with an unknown query parameter, is malformed
@@ -120,6 +120,7 @@ endings as SSE allows. The stream reads from the `events` table, so a reconnect 
   "answers": [{ "question": "q1", "selected": ["Roll back"], "other": null, "note": "after 5pm" }],
   "review": { "kind": "diff", "repo": "/path/to/repo", "base": "main", "terminal": "t12" },  // optional, see below
   "linear": { "id": "…", "identifier": "ENG-123", "url": "https://linear.app/…", "linked": true }, // optional
+  "notify_on_linear": true,       // optional (default false): notify sender when tracked in Linear
   "resolution": null,             // done: answered | dismissed (older messages may have forwarded)
   "history": [ /* events: created, updated, forwarded, answered, replied, linear, delivered */ ],
   "created": "…", "updated": "…"
@@ -155,7 +156,7 @@ one call:
 
 The operations: `add_subscriber`, `remove_subscriber`, `add_question` (its `id` defaults to the next free `qN`),
 `remove_question`, `set_status`, `set_resolution` (`answered` or `dismissed`; needs status `done`), `set_title`,
-`set_body`, `add_label`, `remove_label`, `set_review` (`null` removes it) and `forward`. Setting any status other than
+`set_body`, `add_label`, `remove_label`, `set_review` (`null` removes it), `set_notify_on_linear` and `forward`. Setting any status other than
 `done` clears the resolution. Operations that change nothing record nothing unless they send a forward. A reply
 (`POST /replies`) is kept in the history as a `replied` entry.
 
@@ -478,14 +479,15 @@ model and effort with the user and creates it.
 ## hc-inbox-cli
 
 ```
-hc-inbox-cli publish --title T [--body - | --file F] [--url U] [--to bot:triage [--rules]] [--question "…" --choice A --choice B]
+hc-inbox-cli publish --title T [--body - | --file F] [--url U] [--to bot:triage [--rules]] [--notify-on-linear]
+                     [--question "…" --choice A --choice B]
                      [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]]
 hc-inbox-cli list [--status pending] [--json | --markdown]   hc-inbox-cli show <id> [--json | --markdown]
 hc-inbox-cli count --status pending
 hc-inbox-cli update <id> --status pending --add-subscriber bot:me --add-question …
 hc-inbox-cli forward <id> --to hc:t7 [--note …]
 hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done | --dismiss]
-hc-inbox-cli reply <id> --text …                    hc-inbox-cli linear <id> [--unlink]
+hc-inbox-cli reply <id> --text …                    hc-inbox-cli linear <id> [--project P | --no-project | --unlink]
 hc-inbox-cli watch [--status triage]  (NDJSON event stream)
 hc-inbox-cli triage [--subscriber bot:triage]        (interactive: next triage message, act on it)
 hc-inbox-cli --skill                                (prints the embedded SKILL.md: how an agent uses the inbox)
@@ -503,7 +505,7 @@ health counts, so list limits don't apply. To count pending messages on another 
 
 `triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
 action per line: `d` dismiss (done, `dismissed`), `p` pending, `q` a question for the user (a prompt, then choices
-separated by commas) and pending, `f ADDRESS [NOTE]` forward without closing, `l` triage in Linear, `s` skip, `x` quit. A successful
+separated by commas) and pending, `f ADDRESS [NOTE]` forward without closing, `l [PROJECT]` triage in Linear (no project by default), `s` skip, `x` quit. A successful
 forward or Linear hand-off skips that message for the rest of the session; it still waits in triage. Each action is one `PATCH` pinned
 to the version shown; on a conflict it says what changed and shows the message again. A message a bot took between
 the list and the read (no longer in `triage`, or no longer for `--subscriber`) is passed over. It looks at
@@ -514,7 +516,7 @@ the 1000 most recently updated messages in `triage` (the API's largest list), an
 ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
 left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
 the first open question, or on the first one when all are answered, of a message that is not done; `r` opens the message's review request in plannotator-tui; `f` forwards to another
-hc agent or bot; `c` opens the chat box; `l` triages in Linear (or unlinks a tracked Linear issue); `v` starts Vim-style
+hc agent or bot; `c` opens the chat box; `l` opens the Linear project picker (empty by default, offering configured `linear.projects` or a typed project before tracking; or asks to unlink a tracked Linear issue); `v` starts Vim-style
 visual selection across messages (`v` again or `Esc` cancels) to batch `d`, `x`, `l`, `f` and `Ctrl+Y`; `d` marks done; `x` dismisses, as the user's answer (`POST /answers` with
 `dismiss`), so whoever waits on the message is told (a server from before `dismiss` refuses that with 422
 `no answers`, and only then the TUI sends the `PATCH` that dismissed before, at the
@@ -547,7 +549,7 @@ the popup (clicking anywhere closes the help popup or a cancelled confirmation).
 question tab switches to it, clicking a
 choice highlights it (and toggles it under `multi`) without sending, clicking "Other…" or the note focuses that field,
 and the wheel scrolls the prompt or editor under the pointer or moves among choices (`Ctrl`+wheel scrolls the prompt
-from anywhere in the form). In the forward list, clicking or scrolling highlights an agent without sending; in the chat
+from anywhere in the form). In the forward list or Linear project picker, clicking or scrolling highlights an item without sending; in the chat
 `@` picker, scrolling moves the highlight and clicking adds the agent to the recipients.
 
 `Ctrl+Y` copies a one-line prompt to give an agent. It asks the agent to inspect the selected message and history
@@ -598,7 +600,7 @@ sends the answer, the note included when not blank, against the version the form
 when no other question is left open. On a free-text question left blank, `enter` leaves it unanswered and moves to
 the next open question, or finishes the message with the answers given so far when none is left; a skipped question
 is not offered again by the form. While the TUI runs it asks for the terminal's bracketed paste mode. Where the terminal or
-input backend delivers a paste as one event, a paste into a text box (a note, "Other…", the forward filter or the
+input backend delivers a paste as one event, a paste into a text box (a note, "Other…", the forward filter, the Linear project filter or the
 chat box) inserts the pasted text there, line breaks and tabs becoming spaces, rather than acting as its keys and
 sending it; pasting while choosing ignores the text. Without bracketed paste, a pasted newline still arrives as enter. The form waits for the server to save it, then moves to the next question
 without an answer, after the current one and wrapping around, and closes once none is left; a refused answer, or one
@@ -686,7 +688,7 @@ An inbox line typed into a terminal (`hc` and `bot`) is kept to 16 KiB, measured
 is limited (128 KiB on Linux) and an agent can read the rest with `hc-inbox-cli show`. A longer one is marked
 `"truncated": true`: first it loses its `payload`, and `body` and `text` keep their first 2000 characters; if it is
 still too long (a long title, question or answer), only `id`, `version`, `status`, `resolution`, `forwarded`,
-`in_reply_to` and `reply_to` are left. The message's id (`in_reply_to` for a reply) is always kept, even when the
+`in_reply_to`, `linear` and `reply_to` are left. The message's id (`in_reply_to` for a reply) is always kept, even when the
 payload holds JSON only kept raw. A truncated forward's note can be read from the `forward` operation at that
 version in `hc-inbox-cli show <id> --json`. An `http` delivery always carries the whole JSON.
 
@@ -722,26 +724,32 @@ An optional `[linear]` table in `server.toml` lets the user triage messages in L
 channel = "linear"                  # hc-inbox-webhook channel carrying Linear Issue webhooks
 # feed = "webhooks"                 # optional when several websocket feeds are configured
 team = "ENG"                        # team key, name or UUID
-project = "Agent Inbox"             # optional project name, slugId or UUID
+projects = ["Agent Inbox"]          # optional projects offered in the TUI picker (empty by default)
 labels = ["inbox"]                  # optional labels added alongside the message's own labels
 token_file = "~/.config/hc-inbox/linear-token"   # or token_env (default HC_INBOX_LINEAR_TOKEN)
 ```
 
 Events arriving on `channel` over the `hc-inbox-webhook` websocket feed are handled by the Linear watcher rather than
-published as inbox messages, and acknowledged once processed.
+published as inbox messages, and acknowledged once processed. `GET /v1/health` includes `linear` and `linear_projects`
+so the TUI can offer `projects` alongside `(No project)` without an extra Linear API roundtrip.
 
 When the user tracks a message in Linear (`POST /v1/messages/{id}/linear`, `l` in the TUI or `hc-inbox-cli linear`):
 
-- **New issue.** Resolves `team`, its `triage` workflow state, optional `project`, and `labels` plus `message.labels`
+- **New issue.** Resolves `team`, its `triage` workflow state, optional user-picked `project` (left empty by default), and `labels` plus `message.labels`
   (creating missing labels on the team), then creates the issue in Triage with the message's title and body. Attaches
   `message.url` with `attachmentCreate`. Attaches `file` review requests as Linear Documents on the issue, and `diff`
   review requests as a fenced `diff` Linear Document generated with `git diff` (or `git show` / `gh pr diff`). Posts a
   root comment on the issue for each question. Records `linear = {id, identifier, url, linked: true}` on the message.
   The message keeps its inbox status (so a `pending` message stays visible in the TUI with its Linear indicator) while
-  pending notifications ignore it.
+  pending notifications ignore it. By default tracking sends nothing to the message's sender until the issue finishes;
+  when `notify_on_linear` is `true` on the message (`--notify-on-linear`), tracking (or re-tracking after an unlink)
+  queues a `Reply` to `sender` (without waking other subscribers) carrying `linear = {id, identifier, url, linked: true}`,
+  `text = "Tracked in Linear as …"`, and no `resolution`, and completion or cancellation in Linear also notifies `sender`
+  even when the message had no questions or review.
 - **Unlink and re-track.** Unlinking (`DELETE /v1/messages/{id}/linear`) marks the Linear issue Canceled and sets
   `linked = false` before releasing the issue lock, so Linear's resulting `canceled` webhook does not dismiss the inbox
-  message. Tracking the message again reuses the existing Linear issue, moves it back to Triage, posts comments for any
+  message. Tracking the message again reuses the existing Linear issue, moves it back to Triage (updating or clearing
+  `projectId` when `project` is specified), posts comments for any
   questions added meanwhile, and sets `linked = true`.
 - **Completion and cancellation.** When a watched issue transitions to a `canceled` workflow state in Linear, the
   message is dismissed (`done`, `dismissed`), notifying its sender and subscribers. When it transitions to a `completed`
