@@ -218,7 +218,7 @@ channel = "linear"
 team = "ENG"
 projects = ["Agent Inbox"]                      # optional projects offered in the TUI picker
 labels = ["inbox"]                              # optional
-token_file = "~/.config/hc-inbox/linear-token"  # or token_env (default HC_INBOX_LINEAR_TOKEN)
+token_file = "~/.config/hc-inbox/linear-api-token"  # or token_env (default LINEAR_API_TOKEN)
 ```
 
 Tracking creates a Linear issue in Triage (with no project by default, or the project you pick) with the message's

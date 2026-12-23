@@ -28,4 +28,4 @@ new_sqlite_classes = ["Inbox"]
 #
 # [vars.CHANNELS.linear]
 # verify = "linear"
-# secret = "LINEAR_SECRET"
+# secret = "LINEAR_WEBHOOK_SIGNING_KEY"

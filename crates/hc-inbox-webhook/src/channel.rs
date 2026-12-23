@@ -306,7 +306,7 @@ mod tests {
                 "deploys": { "verify": "hmac", "secret": "DEPLOY_KEY" },
                 "alerts": { "verify": "hmac", "secret": "ALERT_KEY",
                             "signature_header": "X-Sig", "timestamp_header": "X-Time" },
-                "linear": { "verify": "linear", "secret": "LINEAR_SECRET" }
+                "linear": { "verify": "linear", "secret": "LINEAR_WEBHOOK_SIGNING_KEY" }
             }"#,
         )
         .unwrap()
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(
             channels.get("linear"),
             Some(&Channel::Linear {
-                secret: "LINEAR_SECRET".into(),
+                secret: "LINEAR_WEBHOOK_SIGNING_KEY".into(),
                 signature_header: DEFAULT_LINEAR_SIGNATURE_HEADER.into(),
             })
         );

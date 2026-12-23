@@ -29,7 +29,7 @@ const SUBSCRIBE_TOKEN: &str = "test-subscribe-token";
 const CI_TOKEN: &str = "test-ci-token";
 const FORGE_TOKEN: &str = "test-forge-token";
 const DEPLOY_KEY: &str = "test-deploy-key";
-const LINEAR_SECRET: &str = "test-linear-secret";
+const LINEAR_WEBHOOK_SIGNING_KEY: &str = "test-linear-secret";
 
 /// How long a subscriber waits before deciding nothing more is coming.
 const QUIET: Duration = Duration::from_millis(400);
@@ -331,7 +331,7 @@ async fn linear_channels_check_body_signature_and_webhook_timestamp() {
         "data": { "id": "issue-1" }
     })
     .to_string();
-    let sig = sign_linear(LINEAR_SECRET, body.as_bytes());
+    let sig = sign_linear(LINEAR_WEBHOOK_SIGNING_KEY, body.as_bytes());
     let (status, text) = post(
         &url,
         "linear",
@@ -347,7 +347,7 @@ async fn linear_channels_check_body_signature_and_webhook_timestamp() {
         "webhookTimestamp": now_ms - 400_000,
     })
     .to_string();
-    let stale_sig = sign_linear(LINEAR_SECRET, stale.as_bytes());
+    let stale_sig = sign_linear(LINEAR_WEBHOOK_SIGNING_KEY, stale.as_bytes());
     assert_eq!(
         post(
             &url,

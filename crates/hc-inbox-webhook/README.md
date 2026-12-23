@@ -41,7 +41,7 @@ secret = "DEPLOY_KEY"
 
 [vars.CHANNELS.linear]
 verify = "linear"
-secret = "LINEAR_SECRET"
+secret = "LINEAR_WEBHOOK_SIGNING_KEY"
 ```
 
 | Key                | Meaning                                                                      |

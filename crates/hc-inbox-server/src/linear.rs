@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use crate::config::{FeedConfig, Transport, env_var, read_secret};
 use crate::store::{LinearRecord, Store, StoreError};
 
-pub const LINEAR_TOKEN_ENV: &str = "HC_INBOX_LINEAR_TOKEN";
+pub const LINEAR_API_TOKEN_ENV: &str = "LINEAR_API_TOKEN";
 pub const LINEAR_API_URL: &str = "https://api.linear.app/graphql";
 
 /// `[linear]` in `server.toml`.
@@ -37,7 +37,7 @@ pub struct LinearConfig {
     pub labels: Vec<String>,
     /// File holding the Linear API key; takes precedence over `token_env`.
     pub token_file: Option<PathBuf>,
-    /// Environment variable holding the Linear API key (default `HC_INBOX_LINEAR_TOKEN`).
+    /// Environment variable holding the Linear API key (default `LINEAR_API_TOKEN`).
     pub token_env: Option<String>,
     /// Linear GraphQL API endpoint. Defaults to `https://api.linear.app/graphql`.
     pub api_url: Option<String>,
@@ -65,6 +65,7 @@ pub struct Linear {
     http: reqwest::Client,
     hc: PathBuf,
     store: Arc<Store>,
+    resolved_team_id: Mutex<Option<String>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
@@ -129,11 +130,11 @@ impl Linear {
             }
             default_labels.push(trimmed.to_string());
         }
-        let env_name = config.token_env.as_deref().unwrap_or(LINEAR_TOKEN_ENV);
+        let env_name = config.token_env.as_deref().unwrap_or(LINEAR_API_TOKEN_ENV);
         let token = read_secret("token_file", config.token_file.as_deref(), Some(env_name), env)?
             .with_context(|| {
                 format!(
-                    "linear needs token_file, or the variable named by token_env (default {LINEAR_TOKEN_ENV})"
+                    "linear needs token_file, or the variable named by token_env (default {LINEAR_API_TOKEN_ENV})"
                 )
             })?;
         let webhook_secret_token = token.trim().starts_with("lin_wh_");
@@ -156,6 +157,7 @@ impl Linear {
             http,
             hc,
             store,
+            resolved_team_id: Mutex::new(None),
             locks: Mutex::new(HashMap::new()),
         })
     }
@@ -536,14 +538,55 @@ impl Linear {
         Ok(())
     }
 
+    async fn resolve_team_id(&self) -> Result<String, LinearError> {
+        if let Some(cached) = self.resolved_team_id.lock().await.clone() {
+            return Ok(cached);
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            teams: Nodes<TeamRef>,
+        }
+        #[derive(Deserialize)]
+        struct TeamRef {
+            id: String,
+            key: String,
+            name: String,
+        }
+        let data: Data = self
+            .graphql(
+                "query ResolveTeam {
+                    teams(first: 100) {
+                        nodes { id key name }
+                    }
+                }",
+                json!({}),
+            )
+            .await?;
+        let target = &self.team;
+        let found = data
+            .teams
+            .nodes
+            .into_iter()
+            .find(|t| {
+                t.id == *target
+                    || t.key.eq_ignore_ascii_case(target)
+                    || t.name.eq_ignore_ascii_case(target)
+            })
+            .ok_or_else(|| LinearError::Upstream(format!("no Linear team matches {target:?}")))?;
+        *self.resolved_team_id.lock().await = Some(found.id.clone());
+        Ok(found.id)
+    }
+
     async fn resolve_create_context(
         &self,
         message_labels: &[String],
         wanted_project: Option<&str>,
     ) -> Result<CreateContext, LinearError> {
+        let team_id = self.resolve_team_id().await?;
+
         #[derive(Deserialize)]
         struct Data {
-            teams: Nodes<TeamNode>,
+            team: Option<TeamNode>,
             #[serde(default)]
             projects: Option<Nodes<ProjectNode>>,
             #[serde(rename = "issueLabels")]
@@ -553,7 +596,6 @@ impl Linear {
         struct TeamNode {
             id: String,
             key: String,
-            name: String,
             states: Nodes<WorkflowState>,
         }
         #[derive(Deserialize)]
@@ -570,46 +612,41 @@ impl Linear {
         }
 
         let query = if wanted_project.is_some() {
-            "query ResolveContext {
-                teams(first: 250) {
-                    nodes {
-                        id key name
-                        states(first: 100) { nodes { id name type position } }
-                    }
+            "query ResolveContext($teamId: String!) {
+                team(id: $teamId) {
+                    id key
+                    states(first: 100) { nodes { id name type position } }
                 }
-                projects(first: 250) {
+                projects(first: 100) {
                     nodes { id name slugId }
                 }
-                issueLabels(first: 250) {
+                issueLabels(first: 100) {
                     nodes { id name isGroup team { id } }
                 }
             }"
         } else {
-            "query ResolveContext {
-                teams(first: 250) {
-                    nodes {
-                        id key name
-                        states(first: 100) { nodes { id name type position } }
-                    }
+            "query ResolveContext($teamId: String!) {
+                team(id: $teamId) {
+                    id key
+                    states(first: 100) { nodes { id name type position } }
                 }
-                issueLabels(first: 250) {
+                issueLabels(first: 100) {
                     nodes { id name isGroup team { id } }
                 }
             }"
         };
-        let data: Data = self.graphql(query, json!({})).await?;
+        let data: Data = self.graphql(query, json!({ "teamId": team_id })).await?;
 
-        let target = &self.team;
-        let team = data
-            .teams
-            .nodes
-            .into_iter()
-            .find(|t| {
-                t.id == *target
-                    || t.key.eq_ignore_ascii_case(target)
-                    || t.name.eq_ignore_ascii_case(target)
-            })
-            .ok_or_else(|| LinearError::Upstream(format!("no Linear team matches {target:?}")))?;
+        let team = match data.team {
+            Some(team) => team,
+            None => {
+                *self.resolved_team_id.lock().await = None;
+                return Err(LinearError::Upstream(format!(
+                    "Linear team {:?} not found",
+                    self.team
+                )));
+            }
+        };
 
         let triage_state_id = state_of_type(&team.states.nodes, "triage").ok_or_else(|| {
             LinearError::Upstream(format!(
@@ -679,7 +716,7 @@ impl Linear {
         let data: Data = self
             .graphql(
                 "query ResolveProject {
-                    projects(first: 250) {
+                    projects(first: 100) {
                         nodes { id name slugId }
                     }
                 }",
@@ -916,7 +953,7 @@ impl Linear {
             .graphql(
                 "query IssueComments($id: String!) {
                     issue(id: $id) {
-                        comments(first: 250) {
+                        comments(first: 100) {
                             nodes {
                                 id body createdAt resolvedAt quotedText
                                 parent { id }
@@ -943,7 +980,7 @@ impl Linear {
             .graphql(
                 "query DocumentComments($docId: ID!) {
                     comments(
-                        first: 250,
+                        first: 100,
                         filter: { documentContent: { document: { id: { eq: $docId } } } }
                     ) {
                         nodes {

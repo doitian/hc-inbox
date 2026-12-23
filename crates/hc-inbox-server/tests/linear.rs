@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as WsFrame;
 
-const LINEAR_TOKEN: &str = "lin_api_test_secret";
+const LINEAR_API_TOKEN: &str = "lin_api_test_secret";
 
 #[derive(Default)]
 struct MockLinearState {
@@ -104,6 +104,21 @@ async fn handle_graphql(
         );
     }
 
+    if query.contains("ResolveTeam") {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "data": {
+                    "teams": {
+                        "nodes": [
+                            { "id": "team-eng", "key": "ENG", "name": "Engineering" }
+                        ]
+                    }
+                }
+            })),
+        );
+    }
+
     if query.contains("ResolveContext") {
         let mut labels = vec![
             json!({ "id": "lbl-inbox", "name": "inbox", "isGroup": false, "team": null }),
@@ -118,19 +133,16 @@ async fn handle_graphql(
             }));
         }
         let mut data = json!({
-            "teams": {
-                "nodes": [{
-                    "id": "team-eng",
-                    "key": "ENG",
-                    "name": "Engineering",
-                    "states": {
-                        "nodes": [
-                            { "id": "st-triage", "name": "Triage", "type": "triage", "position": 0.0 },
-                            { "id": "st-done", "name": "Done", "type": "completed", "position": 1.0 },
-                            { "id": "st-canceled", "name": "Canceled", "type": "canceled", "position": 2.0 }
-                        ]
-                    }
-                }]
+            "team": {
+                "id": "team-eng",
+                "key": "ENG",
+                "states": {
+                    "nodes": [
+                        { "id": "st-triage", "name": "Triage", "type": "triage", "position": 0.0 },
+                        { "id": "st-done", "name": "Done", "type": "completed", "position": 1.0 },
+                        { "id": "st-canceled", "name": "Canceled", "type": "canceled", "position": 2.0 }
+                    ]
+                }
             },
             "issueLabels": { "nodes": labels }
         });
@@ -399,8 +411,8 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
         let _ = axum::serve(delivery_listener, app).await;
     });
 
-    let token_file = dir.path().join("linear-token");
-    std::fs::write(&token_file, LINEAR_TOKEN).unwrap();
+    let token_file = dir.path().join("linear-api-token");
+    std::fs::write(&token_file, LINEAR_API_TOKEN).unwrap();
     let http_secret = dir.path().join("http-secret");
     std::fs::write(&http_secret, "secret").unwrap();
     let notify_marker = dir.path().join("notified.json");
@@ -534,7 +546,7 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
 
     {
         let st = linear_mock.state.lock().unwrap();
-        assert!(st.auth_headers.iter().all(|h| h == LINEAR_TOKEN));
+        assert!(st.auth_headers.iter().all(|h| h == LINEAR_API_TOKEN));
         assert_eq!(st.created_issues.len(), 1);
         let issue_in = &st.created_issues[0];
         assert_eq!(issue_in["teamId"], "team-eng");

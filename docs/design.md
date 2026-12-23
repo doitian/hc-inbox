@@ -354,7 +354,7 @@ timestamp_header = "X-Webhook-Timestamp"   # Unix seconds
 
 [vars.CHANNELS.linear]
 verify = "linear"          # Linear-Signature hex HMAC of raw body + webhookTimestamp (ms)
-secret = "LINEAR_SECRET"
+secret = "LINEAR_WEBHOOK_SIGNING_KEY"
 ```
 
 A hook answers 202 with the item's `id` once it is stored; 401 when verification fails, 404 for an
@@ -726,7 +726,7 @@ channel = "linear"                  # hc-inbox-webhook channel carrying Linear I
 team = "ENG"                        # team key, name or UUID
 projects = ["Agent Inbox"]          # optional projects offered in the TUI picker (empty by default)
 labels = ["inbox"]                  # optional labels added alongside the message's own labels
-token_file = "~/.config/hc-inbox/linear-token"   # or token_env (default HC_INBOX_LINEAR_TOKEN)
+token_file = "~/.config/hc-inbox/linear-api-token"   # or token_env (default LINEAR_API_TOKEN)
 ```
 
 Events arriving on `channel` over the `hc-inbox-webhook` websocket feed are handled by the Linear watcher rather than
