@@ -356,8 +356,10 @@ to trust its folder. Otherwise it types the message with `hc send`.
 
 A bot that starts again, after `stop`, a crash or its tab closing, resumes its session with only the new message, so
 it keeps what it learned. hc-bot names each new session with a UUID it keeps beside the bot's folder, in
-`<name>.session`, and passes it to Claude Code as `--session-id`, then `--resume`. For another agent, say how in
-`bot.toml`, with `{session}` for the id; an empty `resume` starts each run afresh:
+`<name>.session`, and passes it to Claude Code as `--session-id`, then `--resume`. It knows the flags of `claude`, `pi`
+and `omp` (with a saved id), and for `agy` resumes its latest conversation in the bot's folder with `--continue`, as
+agy has no flag to name a new conversation. For another agent, say how in `bot.toml`, with `{session}` for the id; an
+empty `resume` starts each run afresh:
 
 ```toml
 [session]
@@ -366,10 +368,11 @@ resume = ["--resume", "{session}"]
 missing = "No conversation found with session ID: {session}"   # optional: what it prints when the session is gone
 ```
 
-The flags go before the command's own `--`, if it has one. A `claude` command that already picks a session, such as
-`claude -c`, keeps doing so; remove the flag to let hc-bot manage it (`reset` refuses such a bot). `claude -p` takes
-each message as its prompt, so it starts afresh each time. A resumed bot gets the message typed once it is up, so an
-agent that `[session]` resumes must be interactive. One that ends while resuming hasn't seen the message: if it
+The flags go before the command's own `--`, if it has one. A built-in agent's command that already picks a session,
+such as `claude -c` or `pi --session`, keeps doing so; remove the flag to let hc-bot manage it (`reset` refuses such a
+bot). `claude -p`, `pi -p`, `omp -p` and `agy -p` take each message as their prompt, so such a bot starts afresh each
+time. A resumed bot gets the message typed once it is up, so an agent that `[session]` resumes must be interactive.
+One that ends while resuming hasn't seen the message: if it
 exited with an error and printed `missing` (with the id for `{session}`), it starts in a new session with the message;
 any other end, or a shell left in its place, keeps the session and fails the delivery.
 

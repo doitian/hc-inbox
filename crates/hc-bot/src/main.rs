@@ -27,8 +27,8 @@ const BLOCKED_CHECK_SECS: u64 = 10;
     about = "Create hc-inbox bots and send them messages, starting them in herdr-core (hc)",
     after_help = "Bots live in ~/.config/hc-inbox/bots/<name>/: SOUL.md, sent as the bot's first prompt, and bot.toml.\n\
                   A folder there that lacks either file is not a bot.\n\
-                  A bot started again resumes its session: Claude Code's by default, another agent's when bot.toml\n\
-                  says how in [session]. reset starts it in a new session, which also takes in changes to SOUL.md.\n\
+                  A bot started again resumes its session: for claude, pi, omp and agy by built-in flags, another agent's\
+                  when bot.toml says how in [session]. reset starts it in a new session, which also takes in changes to SOUL.md.\n\
                   A bot runs in an hc terminal labeled hc-bot=<name>, shown in Herdr's hc-bots space in a tab named after\n\
                   its folder. Set HC_INBOX_HC when hc is not on PATH, and HC_INBOX_HERDR_APP when herdr-app is neither\n\
                   on PATH nor next to hc."
@@ -165,7 +165,7 @@ fn run(args: Args) -> Result<()> {
         }
         Cmd::Reset { name } => {
             let (bot, _lock) = bot::open_locked(&name)?;
-            if let Some(flag) = bot.config()?.claude_session_flag() {
+            if let Some(flag) = bot.config()?.session_flag() {
                 bail!(
                     "{}'s command picks its own session with {flag}, so it would start in that session again: \
                      remove {flag} from {} for reset to start a new session",
@@ -336,11 +336,11 @@ fn show(hc: &Hc, name: &str, json: bool) -> Result<()> {
     println!("terminal {state}");
     if let Some(session) = &session {
         println!("session  {session}");
-    } else if let Some(flag) = config.claude_session_flag() {
+    } else if let Some(flag) = config.session_flag() {
         println!(
             "session  picked by the command's {flag}: remove it from bot.toml to let hc-bot resume the bot's session"
         );
-    } else if let Some(flag) = config.claude_print_flag() {
+    } else if let Some(flag) = config.print_flag() {
         println!(
             "session  new for each start, since the command's {flag} takes each message as a prompt; without it \
              hc-bot resumes the bot's session"

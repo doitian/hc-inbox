@@ -19,8 +19,8 @@ workspace, so each bot's files are yours to write.
   inserted at the end of the command's options and the first prompt as the last argument. Later messages are typed
   into the running agent, so the agent must be interactive.
 - When the bot starts again (after `hc-bot stop`, a crash or its tab closing), hc-bot resumes its session with the id
-  it keeps in `~/.config/hc-inbox/bots/<name>.session`. `hc-bot reset <name>` starts a new session; edits to `SOUL.md`
-  reach a running bot only that way.
+  it keeps in `~/.config/hc-inbox/bots/<name>.session` (`agy` continues its latest conversation in the bot's folder).
+  `hc-bot reset <name>` starts a new session; edits to `SOUL.md` reach a running bot only that way.
 - Messages reach a bot as lines `\[hc-inbox] <json>`. It reads a message whole with `hc-inbox-cli show <id> --json`,
   asks the user through inbox questions, and nobody may be watching its terminal.
 
@@ -68,16 +68,22 @@ Settle each of these, proposing a sensible default from what you know so the use
    the inbox), what it does with each, what it may and must never do, and what needs the user's decision. Ask
    follow-up questions until you could write its `SOUL.md`: tools or MCP servers it needs, where it posts, the voice
    of anything it writes for the user.
-3. **Agent**: `claude` (Claude Code) or `pi`. Recommend `claude` unless the user wants a model only pi reaches.
+3. **Agent**: `claude` (Claude Code), `pi`, `omp` or `agy`. Recommend `claude` unless the user wants a model only
+   another agent reaches.
 4. **Model**: pin one or leave the agent's default.
    - claude: an alias (`opus`, `sonnet`, `haiku`) or a full model name.
    - pi: `provider/id`; find ids with `pi --list-models <search>` and offer the matches as choices.
+   - omp: `provider/id`; find ids with `omp models` and offer the matches as choices.
+   - agy: a model name from `agy models`.
 5. **Effort**: pin one or leave the default.
    - claude `--effort`: `low`, `medium`, `high`, `xhigh`, `max`.
-   - pi `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+   - pi and omp `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+   - agy `--effort`: `none`, `low`, `medium`, `high`, `xhigh`, `max`.
 6. **Anything else the command needs**: claude's `--permission-mode` (recommend `auto`; a bot has nobody to answer
    permission prompts) and `--allowedTools`; pi's `--tools` allowlist and `--approve` (needed when the bot's folder
-   has project-local files such as `.pi/mcp.json`); `cwd` when it must run in a repository; `env`.
+   has project-local files such as `.pi/mcp.json`); omp's `--tools` and `--auto-approve`, or `--approval-mode yolo`
+   for a bot with nobody to answer prompts; agy's `--mode auto` and `--dangerously-skip-permissions` when its
+   workspace limits allow it; `cwd` when it must run in a repository; `env`.
 
 When all are settled, send one last round: a summary of the name, purpose, agent, model, effort and the full command,
 with the question `Create the bot?` and the choices `Create` and `Change something`. Create it only on `Create`.
@@ -89,6 +95,8 @@ with the question `Create the bot?` and the choices `Create` and `Change somethi
    ```sh
    hc-bot new <name> -- claude --model opus --effort high --permission-mode auto
    hc-bot new <name> -- pi --model anthropic/claude-opus-4-5 --thinking high
+   hc-bot new <name> -- omp --model openai-codex/gpt-6.2-sol --thinking high --auto-approve
+   hc-bot new <name> -- agy --model gemini-4-neon --effort high --mode auto
    ```
 
    Leave out `--model` and `--effort`/`--thinking` for a default. Add `--cwd <dir>` or `--env KEY=VALUE` when decided.
@@ -104,20 +112,28 @@ with the question `Create the bot?` and the choices `Create` and `Change somethi
 
 3. Write `~/.config/hc-inbox/bots/<name>/bot.toml` so the bot resumes its session after a restart:
 
-   - **claude**: hc-bot manages the session itself (`--session-id`, then `--resume`). Write no `[session]`, and keep
-     these out of `command`: `-c`/`--continue`, `-r`/`--resume`, `--session-id`, `--fork-session`, `--from-pr`,
-     `--teleport` (they stop hc-bot from managing the session) and `-p`/`--print` (a one-shot agent never resumes).
+   - **claude, pi, omp, agy**: hc-bot manages the session itself, so write no `[session]`. Keep flags that pick or
+     disable a session out of `command`, and keep one-shot flags out too (a one-shot agent never resumes):
+     - claude: `-c`/`--continue`, `-r`/`--resume`, `--session-id`, `--fork-session`, `--from-pr`, `--teleport`;
+       one-shot `-p`/`--print`.
+     - pi: `-c`/`--continue`, `-r`/`--resume`, `--session`, `--session-id`, `--fork`, `--no-session`; one-shot
+       `-p`/`--print`.
+     - omp: `-c`/`--continue`, `-r`/`--resume`, `--session`, `--session-id`, `--fork`, `--restore`, `--no-session`,
+       `--goal`, `--from-claude`, `--from-codex`, `--from-agy`; one-shot `-p`/`--print`.
+     - agy: `-c`/`--continue`, `-r`/`--conversation`/`--resume`; one-shot `-p`/`--print`/`--prompt`. agy has no flag
+       to name a new conversation, so hc-bot resumes its most recent conversation in the bot's folder: keep `cwd` the
+       bot's own folder, not one shared with another agy conversation.
 
      ```toml
      command = ["claude", "--model", "opus", "--effort", "high", "--permission-mode", "auto"]
+     command = ["pi", "--model", "anthropic/claude-opus-4-5", "--thinking", "high"]
+     command = ["omp", "--model", "openai-codex/gpt-6.2-sol", "--thinking", "high", "--auto-approve"]
+     command = ["agy", "--model", "gemini-4-neon", "--effort", "high", "--mode", "auto"]
      ```
 
-   - **pi**: hc-bot doesn't know pi's flags, so add `[session]`. Keep `-c`, `-r`, `--session`, `--session-id`,
-     `--fork`, `--no-session` and `-p` out of `command`.
+   - **any other agent**: hc-bot doesn't know its flags, so add `[session]` with `{session}` for the id:
 
      ```toml
-     command = ["pi", "--model", "anthropic/claude-opus-4-5", "--thinking", "high"]
-
      [session]
      start = ["--session-id", "{session}"]
      resume = ["--session", "{session}"]

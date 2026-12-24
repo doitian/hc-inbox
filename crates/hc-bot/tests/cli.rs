@@ -619,7 +619,7 @@ fn reset_refuses_a_claude_command_that_picks_its_session() {
 }
 
 #[test]
-fn show_explains_only_a_claude_session_flag() {
+fn show_explains_only_a_known_agents_session_flag() {
     let env = Env::new();
     env.ok(&["new", "codex", "--", "codex", "-c", "model=o3"]);
     assert!(!env.ok(&["show", "codex"]).contains("session  "));
@@ -644,6 +644,51 @@ fn reset_starts_a_stopped_bot_in_a_new_session() {
     let session = env.session("triage").unwrap();
     assert_eq!(out["session"], session.as_str());
     assert_ne!(session, "old");
+}
+
+#[test]
+fn built_in_agents_start_and_resume_their_sessions() {
+    for (agent, start_flag, resume_flag) in [
+        ("pi", "--session-id", "--session"),
+        ("omp", "--session-id", "--resume"),
+    ] {
+        let env = Env::new();
+        env.ok(&["new", agent, "--", agent]);
+        env.ok(&["start", agent]);
+        let session = env.session(agent).unwrap();
+        env.ok(&["start", agent]);
+        let runs = env.runs();
+        assert!(
+            runs[0]
+                .windows(3)
+                .any(|args| args == [agent.to_string(), start_flag.to_string(), session.clone()]),
+            "{agent}: {runs:?}"
+        );
+        assert!(
+            runs[1].ends_with(&strings(&[agent, resume_flag, &session])),
+            "{agent}: {runs:?}"
+        );
+    }
+}
+
+#[test]
+fn agy_continues_the_latest_conversation_and_reset_starts_afresh() {
+    let env = Env::new();
+    env.ok(&["new", "agy-bot", "--", "agy", "--model", "pro"]);
+    env.ok(&["start", "agy-bot"]);
+    env.ok(&["start", "agy-bot"]);
+    let runs = env.runs();
+    assert!(runs[0].iter().all(|arg| arg != "--continue"), "{runs:?}");
+    assert!(runs[1].ends_with(&strings(&["agy", "--model", "pro", "--continue"])));
+
+    env.set_session("agy-bot", "old");
+    env.fixture("ls.json", &live("t5"));
+    env.ok(&["reset", "agy-bot"]);
+    let runs = env.runs();
+    assert!(
+        runs.last().unwrap().iter().all(|arg| arg != "--continue"),
+        "{runs:?}"
+    );
 }
 
 #[test]

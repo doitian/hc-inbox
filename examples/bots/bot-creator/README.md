@@ -1,7 +1,7 @@
 # Bot creator
 
 An example hc-bot that creates other bots. It talks with you, over inbox questions or directly in its terminal, to
-settle the new bot's name, purpose, agent (`claude` or `pi`), model and effort (pinned or the agent's default). Once
+settle the new bot's name, purpose, agent (`claude`, `pi`, `omp` or `agy`), model and effort (pinned or the default). Once
 you confirm the summary, it runs `hc-bot new`, writes the new bot's `SOUL.md`, `bot.toml` and `README.md`, checks it
 with `hc-bot show`, and tells you what to set up by hand. It never starts the bots it creates, and changes or removes
 an existing bot only when you name it and confirm the change.
@@ -14,15 +14,9 @@ an existing bot only when you name it and confirm the change.
 
 ## Resuming
 
-The `bot.toml` it writes lets the new bot resume its session after a restart. For `claude`, hc-bot manages the session
-itself, so the command must not pick one (`-c`, `-r`, `--session-id`) or run one-shot (`-p`). For `pi`, it adds:
-
-```toml
-[session]
-start = ["--session-id", "{session}"]
-resume = ["--session", "{session}"]
-missing = "No session found matching '{session}'"
-```
+The `bot.toml` it writes lets the new bot resume its session after a restart. For `claude`, `pi`, `omp` and `agy`,
+hc-bot manages the session itself, so the command must not pick one (`-c`, `-r`, `--session-id`, `--session`,
+`--conversation`) or run one-shot (`-p`, `--print`). It adds `[session]` only for another agent.
 
 ## Install
 

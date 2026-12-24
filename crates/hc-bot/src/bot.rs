@@ -42,14 +42,94 @@ pub struct Session {
 
 const SESSION_ID: &str = "{session}";
 
-/// Claude Code's flags that pick a session, which it refuses alongside another `--session-id` or `--resume`.
-const CLAUDE_SESSION_FLAGS: &[&str] = &[
-    "--continue",
-    "--resume",
-    "--session-id",
-    "--fork-session",
-    "--from-pr",
-    "--teleport",
+struct Builtin {
+    program: &'static str,
+    start: &'static [&'static str],
+    resume: &'static [&'static str],
+    missing: Option<&'static str>,
+    session_flags: &'static [&'static str],
+    session_short: &'static [char],
+    print_flags: &'static [&'static str],
+    print_short: &'static [char],
+}
+
+impl Builtin {
+    fn session(&self) -> Session {
+        Session {
+            start: self.start.iter().map(|arg| (*arg).into()).collect(),
+            resume: self.resume.iter().map(|arg| (*arg).into()).collect(),
+            missing: self.missing.map(str::to_owned),
+        }
+    }
+}
+
+const BUILTINS: &[Builtin] = &[
+    Builtin {
+        program: "claude",
+        start: &["--session-id", SESSION_ID],
+        resume: &["--resume", SESSION_ID],
+        missing: Some("No conversation found with session ID: {session}"),
+        session_flags: &[
+            "--continue",
+            "--resume",
+            "--session-id",
+            "--fork-session",
+            "--from-pr",
+            "--teleport",
+        ],
+        session_short: &['c', 'r'],
+        print_flags: &["--print"],
+        print_short: &['p'],
+    },
+    Builtin {
+        program: "pi",
+        start: &["--session-id", SESSION_ID],
+        resume: &["--session", SESSION_ID],
+        missing: Some("No session found matching '{session}'"),
+        session_flags: &[
+            "--continue",
+            "--resume",
+            "--session",
+            "--session-id",
+            "--fork",
+            "--no-session",
+        ],
+        session_short: &['c', 'r'],
+        print_flags: &["--print"],
+        print_short: &['p'],
+    },
+    Builtin {
+        program: "omp",
+        start: &["--session-id", SESSION_ID],
+        resume: &["--resume", SESSION_ID],
+        missing: Some("Session \"{session}\" not found."),
+        session_flags: &[
+            "--continue",
+            "--resume",
+            "--session",
+            "--session-id",
+            "--fork",
+            "--restore",
+            "--no-session",
+            "--goal",
+            "--from-claude",
+            "--from-codex",
+            "--from-agy",
+        ],
+        session_short: &['c', 'r'],
+        print_flags: &["--print"],
+        print_short: &['p'],
+    },
+    Builtin {
+        program: "agy",
+        start: &[],
+        resume: &["--continue"],
+        missing: None,
+        session_flags: &["--continue", "--conversation", "--resume"],
+        session_short: &['c', 'r'],
+        print_flags: &["--print", "--prompt"],
+        print_short: &['p'],
+    },
 ];
 
 #[derive(Debug)]
@@ -119,29 +199,33 @@ impl Config {
         &args[..end]
     }
 
-    fn runs_claude(&self) -> bool {
-        self.command
+    fn builtin(&self) -> Option<&'static Builtin> {
+        let program = self
+            .command
             .first()
-            .and_then(|program| Path::new(program).file_name())
-            .is_some_and(|program| program == "claude")
+            .and_then(|program| Path::new(program).file_name())?;
+        BUILTINS.iter().find(|agent| program == agent.program)
     }
 
-    /// The flag that keeps hc-bot from managing a `claude` bot's session: one in its command that already picks the
+    /// The flag that keeps hc-bot from managing the bot's session: one in its command that already picks the
     /// session, such as `-c`, when bot.toml has no `[session]`. Such a bot starts as its command says, as it did before
     /// hc-bot resumed sessions.
-    pub fn claude_session_flag(&self) -> Option<&str> {
-        self.claude_flag(CLAUDE_SESSION_FLAGS, &['c', 'r'])
+    pub fn session_flag(&self) -> Option<&str> {
+        let agent = self.builtin()?;
+        self.flag(agent.session_flags, agent.session_short)
     }
 
-    /// `-p` or `--print` in a `claude` command without `[session]`: a one-shot agent takes each message as its prompt,
-    /// which a resumed bot, typed into once it is up, can't. Such a bot starts afresh each time, as it did before.
-    pub fn claude_print_flag(&self) -> Option<&str> {
-        self.claude_flag(&["--print"], &['p'])
+    /// `-p` or `--print` in a known agent's command without `[session]`: a one-shot agent takes each message as its
+    /// prompt, which a resumed bot, typed into once it is up, can't. Such a bot starts afresh each time, as it did
+    /// before hc-bot resumed sessions.
+    pub fn print_flag(&self) -> Option<&str> {
+        let agent = self.builtin()?;
+        self.flag(agent.print_flags, agent.print_short)
     }
 
     /// The first of the command's options that is one of `long`, or a cluster of short flags with one of `short`.
-    fn claude_flag(&self, long: &[&str], short: &[char]) -> Option<&str> {
-        if self.session.is_some() || !self.runs_claude() {
+    fn flag(&self, long: &[&str], short: &[char]) -> Option<&str> {
+        if self.session.is_some() {
             return None;
         }
         self.options().iter().map(String::as_str).find(|arg| {
@@ -163,20 +247,14 @@ impl Config {
         command
     }
 
-    /// How the agent names and resumes its session: `[session]`, else Claude Code's flags when the command runs
-    /// `claude`. None when the bot starts afresh each time.
+    /// How the agent names and resumes its session: `[session]`, else the built-in flags of a known agent. None when
+    /// the bot starts afresh each time.
     pub fn session(&self) -> Option<Session> {
         if let Some(session) = &self.session {
             return (!session.resume.is_empty()).then(|| session.clone());
         }
-        let managed = self.claude_session_flag().is_none() && self.claude_print_flag().is_none();
-        (self.runs_claude() && managed).then(|| Session {
-            start: vec!["--session-id".into(), SESSION_ID.into()],
-            resume: vec!["--resume".into(), SESSION_ID.into()],
-            missing: Some(format!(
-                "No conversation found with session ID: {SESSION_ID}"
-            )),
-        })
+        let agent = self.builtin()?;
+        (self.session_flag().is_none() && self.print_flag().is_none()).then(|| agent.session())
     }
 }
 
@@ -552,11 +630,74 @@ mod tests {
         );
         let other: Config = toml::from_str(r#"command = ["codex", "-c", "model=o3"]"#).unwrap();
         assert_eq!(other.session(), None);
-        assert_eq!(other.claude_session_flag(), None);
+        assert_eq!(other.session_flag(), None);
     }
 
     #[test]
-    fn a_claude_command_that_picks_its_session_keeps_it() {
+    fn known_agents_resume_their_sessions_by_default() {
+        let pi: Config =
+            toml::from_str(r#"command = ["/usr/local/bin/pi", "--model", "opus"]"#).unwrap();
+        let session = pi.session().unwrap();
+        assert_eq!(session.start_args("u1"), ["--session-id", "u1"]);
+        assert_eq!(session.resume_args("u1"), ["--session", "u1"]);
+        assert_eq!(
+            session.missing("u1").as_deref(),
+            Some("No session found matching 'u1'")
+        );
+
+        let omp: Config = toml::from_str(r#"command = ["omp", "--model", "opus"]"#).unwrap();
+        let session = omp.session().unwrap();
+        assert_eq!(session.start_args("u1"), ["--session-id", "u1"]);
+        assert_eq!(session.resume_args("u1"), ["--resume", "u1"]);
+        assert_eq!(
+            session.missing("u1").as_deref(),
+            Some("Session \"u1\" not found.")
+        );
+
+        let agy: Config = toml::from_str(r#"command = ["agy", "--model", "pro"]"#).unwrap();
+        let session = agy.session().unwrap();
+        assert!(session.start_args("u1").is_empty());
+        assert_eq!(session.resume_args("u1"), ["--continue"]);
+        assert_eq!(session.missing("u1"), None);
+    }
+
+    #[test]
+    fn known_agents_keep_a_session_their_command_picks() {
+        for (command, flag) in [
+            (&["pi", "-c"][..], "-c"),
+            (&["pi", "--session", "abc"], "--session"),
+            (&["omp", "-r", "abc"], "-r"),
+            (&["omp", "--restore", "abc"], "--restore"),
+            (&["agy", "--conversation", "abc"], "--conversation"),
+            (&["agy", "-r", "abc"], "-r"),
+        ] {
+            let config = Config {
+                command: command.iter().map(|arg| arg.to_string()).collect(),
+                cwd: None,
+                env: BTreeMap::new(),
+                session: None,
+            };
+            assert_eq!(config.session_flag(), Some(flag), "{command:?}");
+            assert_eq!(config.session(), None, "{command:?}");
+        }
+        for (command, agent) in [
+            (&["pi", "-p"][..], "pi"),
+            (&["omp", "-p"], "omp"),
+            (&["agy", "-p"], "agy"),
+        ] {
+            let config = Config {
+                command: command.iter().map(|arg| arg.to_string()).collect(),
+                cwd: None,
+                env: BTreeMap::new(),
+                session: None,
+            };
+            assert!(config.print_flag().is_some(), "{agent}: {command:?}");
+            assert_eq!(config.session(), None, "{agent}: {command:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_picks_its_session_keeps_it() {
         for picks in [
             &["claude", "-p", "-c"][..],
             &["claude", "--continue"],
@@ -572,13 +713,13 @@ mod tests {
                 env: BTreeMap::new(),
                 session: None,
             };
-            assert!(config.claude_session_flag().is_some(), "{picks:?}");
+            assert!(config.session_flag().is_some(), "{picks:?}");
             assert_eq!(config.session(), None, "{picks:?}");
         }
         let overridden: Config =
             toml::from_str("command = [\"claude\", \"-c\"]\n[session]\nstart = []\nresume = []\n")
                 .unwrap();
-        assert_eq!(overridden.claude_session_flag(), None);
+        assert_eq!(overridden.session_flag(), None);
         for print in [
             &["claude", "-p"][..],
             &["claude", "--print"],
@@ -590,12 +731,12 @@ mod tests {
                 env: BTreeMap::new(),
                 session: None,
             };
-            assert!(config.claude_print_flag().is_some(), "{print:?}");
-            assert_eq!(config.claude_session_flag(), None, "{print:?}");
+            assert!(config.print_flag().is_some(), "{print:?}");
+            assert_eq!(config.session_flag(), None, "{print:?}");
             assert_eq!(config.session(), None, "{print:?}");
         }
         let prompt: Config = toml::from_str(r#"command = ["claude", "--", "-c"]"#).unwrap();
-        assert_eq!(prompt.claude_session_flag(), None);
+        assert_eq!(prompt.session_flag(), None);
         assert!(prompt.session().is_some());
     }
 

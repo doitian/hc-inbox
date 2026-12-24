@@ -408,7 +408,8 @@ waits for its turn.
 
 **Sessions.** A bot that starts again, after `stop`, a crash or its tab closing, resumes the agent's session, so it
 keeps its context. hc-bot names the session rather than finding it: hc reports no session id, and resuming the latest
-session in the folder could take another agent's when `cwd` is shared. Each fresh start gets a new UUID, passed through
+session in the folder could take another agent's when `cwd` is shared (except `agy`, which can only continue the latest
+conversation in the folder). Each fresh start gets a new UUID, passed through
 `session.start` with the id in place of `{session}`, and saved once `hc run` succeeds in `<name>.session` beside
 the bot's folder, like the lock, so `new --from` doesn't copy it; `new` and `rm` delete it. A later start passes
 `session.resume` instead, with no prompt: the session already has SOUL.md. Both go among the command's options: before
@@ -424,15 +425,22 @@ starts in a new session with SOUL.md and the message. Any other end keeps the se
 the server tries again; the error points to `hc read` and to `reset`. Without `missing`, hc-bot never replaces a
 session on its own. What a resumed agent prints or how it ends after it got the message never sends it again.
 
-Without `[session]`, a command whose program is `claude` uses `--session-id {session}`, `--resume {session}` and
-that message, unless its options already pick a session (`-c`, `--continue`, `-r`, `--resume`, `--session-id`,
-`--fork-session`, `--from-pr`, `--teleport`, alone or among short flags such as `-pc`): Claude Code refuses a second
-choice, so such a bot starts as its command says, `show` says to remove the flag to let hc-bot resume it, and `reset`
-refuses before stopping the bot, since it would start in the same session. Nor does a `claude` command with `-p` or
-`--print`: in print mode each message must be the prompt, so such a bot starts afresh each time with SOUL.md and the
-message, as before. Other
-agents start afresh each time, as does any bot whose `session.resume` is empty. When `resume` is not empty, both lists
-must contain `{session}`.
+Without `[session]`, hc-bot knows the session flags of `claude`, `pi`, `omp` and `agy`. `claude` uses
+`--session-id {session}`, `--resume {session}` and that message; `pi` uses `--session-id {session}`, `--session
+{session}` and `No session found matching '{session}'`; `omp` uses `--session-id {session}`, `--resume {session}` and
+`Session "{session}" not found.`. `agy` has no flag to name a new conversation: hc-bot starts it with no session
+arguments and resumes it with `--continue`, which takes the latest conversation in the bot's folder; the saved id only
+marks that the bot has started, so `reset` starts a new conversation by omitting `--continue`. Sharing `cwd` with
+another `agy` conversation can resume the wrong one.
+
+A known agent's command whose options already pick a session (`-c`, `--continue`, `-r`, `--resume`, `--session-id`,
+`--session`, `--conversation`, `--fork`, `--no-session`, `--restore`, `--goal`, `--from-claude`, `--from-codex`,
+`--from-agy`, `--fork-session`, `--from-pr`, `--teleport`, alone or among short flags such as `-pc`) starts as its
+command says: `show` says to remove the flag to let hc-bot resume it, and `reset` refuses before stopping the bot,
+since it would start in the same session. A known agent's command with `-p`, `--print` or (for `agy`) `--prompt` starts
+afresh each time with SOUL.md and the message, as before, because in print mode each message must be the prompt. Other
+agents start afresh each time, as does any bot whose `session.resume` is empty. When a user-written `resume` is not
+empty, both lists must contain `{session}`; an explicit `[session]` overrides the built-ins.
 
 `reset` takes the bot's lock, stops it as `stop` does, deletes the saved id and starts it like `start`, in a new
 session. A changed SOUL.md reaches the bot only through `reset`.
