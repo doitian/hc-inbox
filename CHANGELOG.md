@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.7.0](https://github.com/doitian/hc-inbox/releases/tag/v0.7.0) - 2026-12-25
+
+### Added
+
+- Support built-in sessions for pi, omp and agy ([4696f3e](https://github.com/doitian/hc-inbox/commit/4696f3ecc29b8942e1d25e8fda419a1fbc9e3c03))
+- Support multi-select questions in interactive triage ([8698608](https://github.com/doitian/hc-inbox/commit/8698608e063b6569e0b3eefeecc59b14ddbe8c96))
+
 ## [0.6.1](https://github.com/doitian/hc-inbox/releases/tag/v0.6.1) - 2026-12-23
 
 ### Fixed
