@@ -4,13 +4,13 @@ members = ["crates/*"]
 exclude = ["crates/hc-inbox-webhook"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 license = "MPL-2.0"
 repository = "https://github.com/doitian/hc-inbox"
 
 [workspace.dependencies]
-hc-inbox-proto = { path = "crates/hc-inbox-proto", version = "0.6.1" }
+hc-inbox-proto = { path = "crates/hc-inbox-proto", version = "0.7.0" }
 anyhow = "1"
 async-stream = "0.3"
 axum = "0.8"
