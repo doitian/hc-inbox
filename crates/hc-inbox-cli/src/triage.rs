@@ -78,6 +78,20 @@ fn ask(input: &mut impl BufRead, log: &mut impl Write, prompt: &str) -> Result<O
     Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
+/// A yes or no, no when left empty, asked again until it is one; `None` at the end of the input.
+fn confirm(input: &mut impl BufRead, log: &mut impl Write, prompt: &str) -> Result<Option<bool>> {
+    loop {
+        let Some(line) = ask(input, log, prompt)? else {
+            return Ok(None);
+        };
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(Some(true)),
+            "" | "n" | "no" => return Ok(Some(false)),
+            _ => {}
+        }
+    }
+}
+
 /// The most messages one list returns: triage works through the most recently updated ones, oldest first.
 const WINDOW: usize = 1000;
 
@@ -243,12 +257,20 @@ fn ops(action: Action, input: &mut impl BufRead, log: &mut impl Write) -> Result
             else {
                 return Ok(None);
             };
-            let choices = choices
+            let choices: Vec<String> = choices
                 .split(',')
                 .map(str::trim)
                 .filter(|choice| !choice.is_empty())
                 .map(str::to_owned)
                 .collect();
+            let multi = if choices.len() > 1 {
+                let Some(multi) = confirm(input, log, "Allow several choices? [y/N] ")? else {
+                    return Ok(None);
+                };
+                multi
+            } else {
+                false
+            };
             vec![
                 Op::AddQuestion(Question {
                     id: String::new(),
@@ -256,7 +278,7 @@ fn ops(action: Action, input: &mut impl BufRead, log: &mut impl Write) -> Result
                     context: None,
                     choices,
                     recommended: None,
-                    multi: false,
+                    multi,
                 }),
                 Op::SetStatus(Status::Pending),
             ]
@@ -317,7 +339,7 @@ mod tests {
 
     #[test]
     fn a_question_takes_a_prompt_and_choices() {
-        let mut input = "\nRoll back?\nRoll back, Wait ,\n".as_bytes();
+        let mut input = "\nRoll back?\nRoll back, Wait ,\n\n".as_bytes();
         let ops = ops(Action::Question, &mut input, &mut Vec::new())
             .unwrap()
             .unwrap();
@@ -326,10 +348,28 @@ mod tests {
         };
         assert_eq!(question.prompt, "Roll back?");
         assert_eq!(question.choices, ["Roll back", "Wait"]);
+        assert!(!question.multi);
         assert_eq!(ops[1], Op::SetStatus(Status::Pending));
         assert_eq!(
             super::ops(Action::Question, &mut "Why?".as_bytes(), &mut Vec::new()).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_question_with_several_choices_can_take_more_than_one() {
+        let multi = |input: &str| {
+            let ops = ops(Action::Question, &mut input.as_bytes(), &mut Vec::new()).unwrap()?;
+            let Op::AddQuestion(question) = &ops[0] else {
+                panic!("{ops:?}");
+            };
+            Some(question.multi)
+        };
+        assert_eq!(multi("Which?\napi, web\ny\n"), Some(true));
+        assert_eq!(multi("Which?\napi, web\nmaybe\n YES \n"), Some(true));
+        assert_eq!(multi("Which?\napi, web\nno\n"), Some(false));
+        assert_eq!(multi("Which?\napi, web\n"), None);
+        assert_eq!(multi("Which?\napi\n"), Some(false), "not asked");
+        assert_eq!(multi("Which?\n\n"), Some(false), "not asked");
     }
 }

@@ -547,7 +547,7 @@ async fn triage_works_through_the_waiting_messages() {
     let output = server
         .run_with_input(
             &["triage"],
-            "s\nwhat\nq\nRoll back?\nRoll back, Wait\nf hc:t7 Check the logs\n",
+            "s\nwhat\nq\nRoll back?\nRoll back, Wait\ny\nf hc:t7 Check the logs\n",
         )
         .await;
     assert!(output.status.success());
@@ -562,6 +562,7 @@ async fn triage_works_through_the_waiting_messages() {
     let middle = server.client().get(&ids[1]).await.unwrap();
     assert_eq!(middle.status, Status::Pending);
     assert_eq!(middle.questions[0].choices, ["Roll back", "Wait"]);
+    assert!(middle.questions[0].multi);
     let newest = server.client().get(&ids[2]).await.unwrap();
     assert_eq!(newest.status, Status::Triage);
     assert_eq!(newest.resolution, None);

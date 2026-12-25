@@ -507,7 +507,7 @@ health counts, so list limits don't apply. To count pending messages on another 
 
 `triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
 action per line: `d` dismiss (done, `dismissed`), `p` pending, `q` a question for the user (a prompt, then choices
-separated by commas) and pending, `f ADDRESS [NOTE]` forward without closing, `l [PROJECT]` triage in Linear (no project by default), `s` skip, `x` quit. A successful
+separated by commas, then, with two or more, whether it takes several) and pending, `f ADDRESS [NOTE]` forward without closing, `l [PROJECT]` triage in Linear (no project by default), `s` skip, `x` quit. A successful
 forward or Linear hand-off skips that message for the rest of the session; it still waits in triage. Each action is one `PATCH` pinned
 to the version shown; on a conflict it says what changed and shows the message again. A message a bot took between
 the list and the read (no longer in `triage`, or no longer for `--subscriber`) is passed over. It looks at

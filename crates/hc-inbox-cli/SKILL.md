@@ -55,10 +55,18 @@ message without questions or a review.
 ## Ask the person a question
 
 Each `--question` takes the `--choice`, `--recommended`, `--multi` and `--context` flags
-that follow it. A question without choices takes free text.
+that follow it. A question without choices takes free text. The person picks one choice
+unless you pass `--multi`, which lets them pick several.
 
 ```sh
 id=$(hc-inbox-cli publish --to user --status pending --title "Roll back the deploy?" --body "Error rate is 4% since 14:02." --question "Roll back?" --choice "Roll back" --choice "Wait" --recommended "Roll back" --question "Anything else to check?")
+```
+
+When more than one choice can apply, ask one question with `--multi` instead of a yes/no
+question for each:
+
+```sh
+id=$(hc-inbox-cli publish --to user --status pending --title "Restart services?" --question "Which services should I restart?" --choice "api" --choice "web" --choice "worker" --multi)
 ```
 
 Questions get the ids `q1`, `q2`, … in order. The answer comes back to you: when the
@@ -71,7 +79,7 @@ sender, `hc:$HC_TERMINAL_ID`) as one line, `\[hc-inbox] ` followed by JSON:
 
 So after asking, end your turn, or go on with work that doesn't depend on the answer, and
 continue when the line arrives. `in_reply_to` is the id `publish` printed. `answers` has
-every answer: `question`, `selected` (the chosen choices), `other` (free text) and `note`.
+every answer: `question`, `selected` (the chosen choices, more than one only with `--multi`), `other` (free text) and `note`.
 `resolution` says how the person finished the message: `answered`, perhaps with some
 questions left unanswered, or `dismissed`, when they closed it without deciding; a
 dismissal has no `answers`, even if they answered a question first. A reply with
