@@ -326,14 +326,18 @@ pub fn render(frame: &mut Frame, app: &App) {
 fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMap>) {
     let visible = app.visible();
     let filter = if app.show_all { "All" } else { "Pending" };
+    let total = match app.counts {
+        Some(counts) if app.show_all => (counts.total() as usize).max(visible.len()),
+        Some(counts) => (counts.pending as usize).max(visible.len()),
+        None => visible.len(),
+    };
     let selected_range = app.selected_range();
     let title = match &selected_range {
         Some(range) => format!(
-            " \u{f01c} {filter} ({} · {} selected) ",
-            visible.len(),
+            " \u{f01c} {filter} ({total} · {} selected) ",
             range.end() - range.start() + 1
         ),
-        None => format!(" \u{f01c} {filter} ({}) ", visible.len()),
+        None => format!(" \u{f01c} {filter} ({total}) "),
     };
     let cursor_pos = app.selected_position();
     let items: Vec<ListItem> = visible

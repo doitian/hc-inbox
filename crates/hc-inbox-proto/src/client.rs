@@ -15,8 +15,8 @@ use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
 
 use crate::api::{
-    AnswerRequest, ErrorBody, Event, Health, LinearRequest, ListQuery, ListResponse, PatchRequest,
-    PublishRequest, ReplyRequest,
+    AnswerRequest, ErrorBody, Event, EventsQuery, Health, HealthQuery, LinearRequest, ListQuery,
+    ListResponse, PatchRequest, PublishRequest, ReplyRequest,
 };
 use crate::endpoint::{Endpoint, EndpointError};
 use crate::model::Message;
@@ -88,6 +88,16 @@ impl Client {
         self.call(Method::GET, "/v1/health", None::<&()>).await
     }
 
+    pub async fn health_wait(&self, query: &HealthQuery) -> Result<Health> {
+        let query = serde_urlencoded::to_string(query).expect("a flat query always encodes");
+        let path = if query.is_empty() {
+            "/v1/health".to_string()
+        } else {
+            format!("/v1/health?{query}")
+        };
+        self.call(Method::GET, &path, None::<&()>).await
+    }
+
     pub async fn publish(&self, request: &PublishRequest) -> Result<Message> {
         self.call(Method::POST, "/v1/messages", Some(request)).await
     }
@@ -143,9 +153,19 @@ impl Client {
     /// Follows the event stream. `after: Some(0)` replays every event first; `None` sends only
     /// new ones. To resume after a disconnect, pass the last `seq` received.
     pub async fn events(&self, after: Option<u64>) -> Result<EventStream> {
-        let path = match after {
-            Some(seq) => format!("/v1/events?after={seq}"),
-            None => "/v1/events".to_string(),
+        self.events_with(&EventsQuery {
+            after,
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn events_with(&self, query: &EventsQuery) -> Result<EventStream> {
+        let query = serde_urlencoded::to_string(query).expect("a flat query always encodes");
+        let path = if query.is_empty() {
+            "/v1/events".to_string()
+        } else {
+            format!("/v1/events?{query}")
         };
         let request = self.request(Method::GET, &path, None)?;
         Ok(EventStream {
@@ -293,16 +313,24 @@ pub mod blocking {
     //! The same client, blocking. Don't call it from inside a tokio runtime.
 
     use std::sync::Arc;
+    use std::time::Instant;
 
     use tokio::runtime::Runtime;
 
     use super::{Error, Result};
     use crate::api::{
-        AnswerRequest, Event, Health, LinearRequest, ListQuery, PatchRequest, PublishRequest,
-        ReplyRequest,
+        AnswerRequest, Event, EventsQuery, Health, HealthQuery, LinearRequest, ListQuery,
+        PatchRequest, PublishRequest, ReplyRequest,
     };
     use crate::endpoint::Endpoint;
     use crate::model::Message;
+
+    #[derive(Debug)]
+    pub enum NextEvent {
+        Event(Result<Event>),
+        End,
+        TimedOut,
+    }
 
     #[derive(Debug, Clone)]
     pub struct Client {
@@ -338,6 +366,10 @@ pub mod blocking {
             self.runtime.block_on(self.inner.health())
         }
 
+        pub fn health_wait(&self, query: &HealthQuery) -> Result<Health> {
+            self.runtime.block_on(self.inner.health_wait(query))
+        }
+
         pub fn publish(&self, request: &PublishRequest) -> Result<Message> {
             self.runtime.block_on(self.inner.publish(request))
         }
@@ -371,11 +403,41 @@ pub mod blocking {
         }
 
         pub fn events(&self, after: Option<u64>) -> Result<Events> {
-            let inner = self.runtime.block_on(self.inner.events(after))?;
+            self.events_with(&EventsQuery {
+                after,
+                ..Default::default()
+            })
+        }
+
+        pub fn events_with(&self, query: &EventsQuery) -> Result<Events> {
+            let inner = self.runtime.block_on(self.inner.events_with(query))?;
             Ok(Events {
                 inner,
                 runtime: self.runtime.clone(),
             })
+        }
+
+        pub fn events_with_deadline(
+            &self,
+            query: &EventsQuery,
+            deadline: Option<Instant>,
+        ) -> Result<Option<Events>> {
+            let inner = match deadline {
+                Some(at) => {
+                    let remaining = at.saturating_duration_since(Instant::now());
+                    match self.runtime.block_on(async {
+                        tokio::time::timeout(remaining, self.inner.events_with(query)).await
+                    }) {
+                        Ok(result) => result?,
+                        Err(_) => return Ok(None),
+                    }
+                }
+                None => self.runtime.block_on(self.inner.events_with(query))?,
+            };
+            Ok(Some(Events {
+                inner,
+                runtime: self.runtime.clone(),
+            }))
         }
     }
 
@@ -383,6 +445,27 @@ pub mod blocking {
     pub struct Events {
         inner: super::EventStream,
         runtime: Arc<Runtime>,
+    }
+
+    impl Events {
+        pub fn next_until(&mut self, deadline: Option<Instant>) -> NextEvent {
+            match deadline {
+                Some(at) => {
+                    let remaining = at.saturating_duration_since(Instant::now());
+                    match self.runtime.block_on(async {
+                        tokio::time::timeout(remaining, self.inner.next()).await
+                    }) {
+                        Ok(Some(event)) => NextEvent::Event(event),
+                        Ok(None) => NextEvent::End,
+                        Err(_) => NextEvent::TimedOut,
+                    }
+                }
+                None => match self.runtime.block_on(self.inner.next()) {
+                    Some(event) => NextEvent::Event(event),
+                    None => NextEvent::End,
+                },
+            }
+        }
     }
 
     impl Iterator for Events {

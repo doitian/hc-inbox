@@ -2,11 +2,12 @@
 //! return an [`Effect`] for the loop to carry out.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use hc_inbox_proto::{
-    Address, AddressKind, Answer, AnswerRequest, Message, Op, PatchRequest, PublishRequest,
-    Question, ReplyRequest, ReviewRequest, Status,
+    Address, AddressKind, Answer, AnswerRequest, Counts, EventBody, HistoryEvent, Message, Op,
+    PatchRequest, PublishRequest, Question, ReplyRequest, ReviewRequest, Status,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -573,10 +574,14 @@ pub(crate) struct Confirmation {
     pub action: Closing,
 }
 
+const TERMINAL_TTL: Duration = Duration::from_secs(30);
+const TERMINAL_UNMATCHED_TTL: Duration = Duration::from_secs(5);
+
 #[derive(Debug)]
 pub struct App {
     /// The most recently updated first.
     messages: Vec<Message>,
+    pub(crate) counts: Option<Counts>,
     pub show_all: bool,
     pub linear_configured: bool,
     pub linear_projects: Vec<String>,
@@ -609,6 +614,9 @@ pub struct App {
     terminals: Vec<Agent>,
     terminal_titles: HashMap<String, CachedTitle>,
     loading_titles: bool,
+    loading_terminals: bool,
+    terminals_loaded_at: Option<Instant>,
+    terminals_checked_for: Option<String>,
 }
 
 #[derive(Debug)]
@@ -621,6 +629,7 @@ impl App {
     pub fn new(show_all: bool) -> Self {
         Self {
             messages: Vec::new(),
+            counts: None,
             show_all,
             linear_configured: false,
             linear_projects: Vec::new(),
@@ -645,6 +654,9 @@ impl App {
             terminals: Vec::new(),
             terminal_titles: HashMap::new(),
             loading_titles: false,
+            loading_terminals: false,
+            terminals_loaded_at: None,
+            terminals_checked_for: None,
         }
     }
 
@@ -699,6 +711,40 @@ impl App {
         }
         self.loading_titles = !requests.is_empty();
         requests
+    }
+
+    pub(crate) fn take_terminal_refresh(&mut self, now: Instant) -> bool {
+        if self.loading_terminals {
+            return false;
+        }
+        let Some(message) = self.selected() else {
+            return false;
+        };
+        let mut has_hc = false;
+        let mut has_unmatched = false;
+        for endpoint in message.sender.iter().chain(&message.subscribers) {
+            if endpoint.kind == AddressKind::Hc {
+                has_hc = true;
+                if self.terminal(endpoint).is_none() {
+                    has_unmatched = true;
+                }
+            }
+        }
+        if !has_hc {
+            return false;
+        }
+        let ttl = if has_unmatched && self.terminals_checked_for.as_deref() != Some(&message.id) {
+            TERMINAL_UNMATCHED_TTL
+        } else {
+            TERMINAL_TTL
+        };
+        let due = self
+            .terminals_loaded_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= ttl);
+        if due {
+            self.loading_terminals = true;
+        }
+        due
     }
 
     pub fn visible(&self) -> Vec<&Message> {
@@ -821,9 +867,15 @@ impl App {
         match self.messages.iter().position(|old| old.id == message.id) {
             Some(index) if self.messages[index].version > message.version => return,
             Some(index) => {
-                self.messages.remove(index);
+                let removed = self.messages.remove(index);
+                if let Some(counts) = &mut self.counts {
+                    counts.remove_message(&removed);
+                }
             }
             None => {}
+        }
+        if let Some(counts) = &mut self.counts {
+            counts.add_message(&message);
         }
         let at = self
             .messages
@@ -848,13 +900,64 @@ impl App {
     }
 
     pub fn update(&mut self, update: Update) -> Option<Effect> {
+        self.update_with_redraw(update).0
+    }
+
+    pub(crate) fn update_with_redraw(&mut self, update: Update) -> (Option<Effect>, bool) {
+        if let Update::Event(event) = &update
+            && matches!(
+                &event.body,
+                EventBody::Message {
+                    change,
+                    ..
+                } if matches!(change.event, HistoryEvent::Delivered { .. })
+            )
+        {
+            return (None, false);
+        }
+
+        if let Update::Terminals(terminals) = update {
+            self.loading_terminals = false;
+            self.terminals_loaded_at = Some(Instant::now());
+            self.terminals_checked_for = self.selected().map(|m| m.id.clone());
+            self.terminal_titles.retain(|address, title| {
+                title.fresh = false;
+                terminals
+                    .iter()
+                    .any(|terminal| &terminal.address == address)
+            });
+            if self.terminals == terminals {
+                return (None, false);
+            }
+            self.detail_mouse = None;
+            self.terminals = terminals;
+            return (None, true);
+        }
+
+        if let Update::TerminalTitles(titles) = update {
+            self.loading_titles = false;
+            let mut changed = false;
+            for (address, value) in titles {
+                let prev = self.terminal_titles.get(&address).map(|t| &t.value);
+                if prev != Some(&value) {
+                    changed = true;
+                }
+                self.terminal_titles
+                    .insert(address, CachedTitle { value, fresh: true });
+            }
+            if changed {
+                self.detail_mouse = None;
+            }
+            return (None, changed);
+        }
+
         // A footer update can arrive between pressing and releasing over the detail pane.
         if !matches!(update, Update::Clipboard(_) | Update::Disconnected(_)) {
             self.detail_mouse = None;
         }
         let effect = self.apply(update);
         self.drop_payload_view_unless_selected();
-        effect
+        (effect, true)
     }
 
     fn apply(&mut self, update: Update) -> Option<Effect> {
@@ -873,9 +976,13 @@ impl App {
                     linear.cursor = linear.cursor.min(last);
                 }
             }
+            Update::Counts(counts) => {
+                self.counts = Some(counts);
+            }
             Update::Connected(messages) => {
                 self.pin_selection();
                 self.messages.clear();
+                self.counts = None;
                 for message in messages {
                     self.upsert(message);
                 }
@@ -885,8 +992,26 @@ impl App {
                 }
             }
             Update::Event(event) => {
+                let event = *event;
                 self.pin_selection();
-                self.upsert(event.message);
+                match event.body {
+                    EventBody::Message { message, .. } => {
+                        self.upsert(*message);
+                        if event.counts.total() > 0 {
+                            self.counts = Some(event.counts);
+                        }
+                    }
+                    EventBody::Purged { ids, .. } => {
+                        let gone: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                        self.messages
+                            .retain(|message| !gone.contains(message.id.as_str()));
+                        self.counts = Some(event.counts);
+                        if matches!(&self.mode, Mode::Answer(form) if gone.contains(form.id.as_str()))
+                        {
+                            self.mode = Mode::Normal;
+                        }
+                    }
+                }
                 if self.visible().is_empty() {
                     self.visual_anchor = None;
                 }
@@ -980,21 +1105,8 @@ impl App {
                 }
             }
             Update::Review(event) => return self.review_event(event),
-            Update::Terminals(terminals) => {
-                self.terminal_titles.retain(|address, title| {
-                    title.fresh = false;
-                    terminals
-                        .iter()
-                        .any(|terminal| &terminal.address == address)
-                });
-                self.terminals = terminals;
-            }
-            Update::TerminalTitles(titles) => {
-                self.loading_titles = false;
-                for (address, value) in titles {
-                    self.terminal_titles
-                        .insert(address, CachedTitle { value, fresh: true });
-                }
+            Update::Terminals(_) | Update::TerminalTitles(_) => {
+                unreachable!("handled in update_with_redraw")
             }
             Update::Agents(agents) => {
                 let held = self.held.take().map(|mut outgoing| {

@@ -68,31 +68,48 @@ already keeps its bots.
 | Method and path                  | Effect                                                                 |
 | -------------------------------- | ---------------------------------------------------------------------- |
 | `POST /v1/messages`              | Publish. Returns the message. An `idempotency_key` makes retries safe. |
-| `GET /v1/messages?status=&subscriber=&source=&limit=` | List                                             |
+| `GET /v1/messages?status=&subscriber=&source=&limit=&omit_payload=` | List                              |
 | `GET /v1/messages/{id}`          | One message with its history                                           |
 | `PATCH /v1/messages/{id}`        | Update (below). Requires `if_version`; a stale version gets 409.       |
 | `POST /v1/messages/{id}/answers` | Answer questions, optionally finishing the message, or dismiss it      |
 | `POST /v1/messages/{id}/replies` | Add a reply to the thread, delivered to the sender and the subscribers |
 | `POST /v1/messages/{id}/linear`  | Triage in Linear (creates or reuses the issue in Triage with optional `project`, starts watching) |
 | `DELETE /v1/messages/{id}/linear?if_version=` | Unlink from Linear (stops watching and marks the issue Canceled) |
-| `GET /v1/events?after=<seq>`     | Server-Sent Events: every change, resumable by sequence number         |
-| `GET /v1/health`                 | Version, counts, and Linear availability and configured projects       |
+| `GET /v1/events?after=<seq>&status=&subscriber=&source=&message=&events=&omit_payload=` | Server-Sent Events: changes and purges, resumable by sequence number |
+| `GET /v1/health[?after=&status=&waiting=&if_count=&timeout=]` | Version, counts (with optional long-poll), and Linear availability and configured projects |
 
-Errors are `{"error": "…"}` with 400 (malformed body), 401 (TCP token), 404, 409, 410, 415 (no JSON content type), 422
-(invalid values) or 502 (Linear API failure). A publish body with a key it doesn't know, or a list with an unknown query parameter, is malformed
-(400) rather than having the key dropped, so an obsolete or misspelled `subscribers` can't send the message through the
+Errors are `{"error": "…"}` with 400 (malformed body or query), 401 (TCP token), 404, 409, 410, 415 (no JSON content type), 422
+(invalid values) or 502 (Linear API failure). A publish body with a key it doesn't know, or a list, event stream or health request with an unknown query parameter, is malformed
+(400) rather than having the key dropped, so an obsolete or misspelled filter or `subscribers` field never silently widens a query or sends a message through the
 forward rules instead. A 409 also carries `current`, the message as it is now, so a client can show what changed and
 retry. A publish that creates a message answers 201; a retry with a known `idempotency_key` answers 200 with the message
 the first one created, or 410 once that message has been [purged](#retention). Lists (most recently updated first, `limit` 100 by default) and events carry messages without
-their history.
+their history; `omit_payload=true` on `/v1/messages` or `/v1/events` also clears `payload` on each message.
 
-Each event is `{"seq": n, "change": <history entry>, "message": …}`; the SSE `id` is `seq` and the SSE `event` is the
-change's name (`created`, `updated`, …). `after=0` replays everything, a missing `after` (and no `Last-Event-ID`)
-sends only new events; `Last-Event-ID` takes precedence over `after`, since a reconnecting client resends both. On
+`GET /v1/health` returns `counts = {new, triage, pending, waiting, done}`, kept in memory by the store: `waiting` is
+the number of `pending` messages not actively tracked in Linear (`!linear.linked`). With `after=<seq>`, the request
+waits until `last_seq > after`; with `if_count=<n>` paired with `status=<s>` or `waiting=true`, it waits until that
+count differs from `n`. Either long-poll waits up to `timeout` seconds (default 300, max 600) or until server shutdown,
+then answers 200 with the current `Health`.
+
+Each stream event carries `seq`, live `counts`, and a tagged body (`kind` is `"message"` or `"purged"`):
+
+- Message change (`event: <change.event>`, such as `created` or `updated`):
+  `{"seq": n, "counts": {…}, "kind": "message", "previous_status": "…", "change": <history entry>, "message": …}`
+  (`previous_status` is included when the change moved the message from another status).
+- Retention purge (`event: purged`):
+  `{"seq": n, "counts": {…}, "kind": "purged", "at": "…", "ids": ["msg_…"]}`.
+
+`after=0` replays everything, a missing `after` (and no `Last-Event-ID`)
+sends only new events; `Last-Event-ID` takes precedence over `after`, since a reconnecting client resends both.
+`events` filters by comma-separated event names (`created`, `updated`, `forwarded`, `answered`, `replied`, `linear`,
+`delivered`, `purged`); `status`, `subscriber`, `source` and `message` filter on the message after the change (a
+`purged` event matches when `status`, `subscriber` and `source` are unset and `message` is unset or in `ids`). On
 shutdown the streams end, and connections still open after a few seconds (a client that stopped reading) are closed.
 `payload` is kept as the exact JSON text it arrived as, so large numbers keep every digit. Events send it with the
 whitespace between tokens removed, so each event is a single SSE `data` line; clients accept CR, LF and CRLF line
-endings as SSE allows. The stream reads from the `events` table, so a reconnect with the last `seq` misses nothing.
+endings as SSE allows. The stream reads from the `events` table, so a reconnect with the last `seq` misses nothing;
+ stored events written before `kind` and `counts` were added deserialize as `message` events with default counts.
 
 ## Message model
 
@@ -485,12 +502,12 @@ hc-inbox-cli publish --title T [--body - | --file F] [--url U] [--to bot:triage 
                      [--question "…" --choice A --choice B]
                      [--review-file F | --review-diff [--base B | --commit C | --pr N | --staged | --unstaged]]
 hc-inbox-cli list [--status pending] [--json | --markdown]   hc-inbox-cli show <id> [--json | --markdown]
-hc-inbox-cli count --status pending
+hc-inbox-cli count (--status pending | --waiting) [--wait N [--timeout 5m]]
 hc-inbox-cli update <id> --status pending --add-subscriber bot:me --add-question …
 hc-inbox-cli forward <id> --to hc:t7 [--note …]
 hc-inbox-cli answer <id> --question q1 --choice "Roll back" [--note …] [--done | --dismiss]
 hc-inbox-cli reply <id> --text …                    hc-inbox-cli linear <id> [--project P | --no-project | --unlink]
-hc-inbox-cli watch [--status triage]  (NDJSON event stream)
+hc-inbox-cli watch [--status triage] [--event NAME] [--timeout DUR]  (NDJSON event stream)
 hc-inbox-cli triage [--subscriber bot:triage]        (interactive: next triage message, act on it)
 hc-inbox-cli --skill                                (prints the embedded SKILL.md: how an agent uses the inbox)
 ```
@@ -501,9 +518,15 @@ sections after them, and their raw HTML written as text (every `<` in them, when
 parses); it can't be combined with `--json`. The `update` flags map one-to-one to PATCH operations and send `if_version`
 automatically, retrying once on a conflict after showing what changed.
 
-`count --status STATUS` prints just the decimal total and a newline (also with `--json`). It uses the server's
-health counts, so list limits don't apply. To count pending messages on another machine with `hc exec`, run
-`hc exec --on d7l -- hc-inbox-cli count --status pending`.
+`count` requires `--status STATUS` or `--waiting` (pending messages not actively tracked in Linear) and prints just the
+decimal total and a newline (also with `--json`). It uses the server's in-memory health counts, so list limits don't
+apply. `--wait N` long-polls on the server until the count differs from `N` or `--timeout` elapses (default `5m`, max
+`10m`), then prints the current count. To wait for inbox changes on another machine with `hc exec`, run
+`hc exec --on d7l --timeout 315 -- hc-inbox-cli count --waiting --wait 0 --timeout 5m`.
+
+`watch` streams matching events from `/v1/events`, delegating `--status`, `--subscriber`, `--source`, `--message` and
+repeatable/comma-separated `--event` filters to the server. `--timeout DUR` bounds how long `watch` waits: without
+`--count` it exits cleanly when the window ends; with `--count N` it fails if fewer than `N` events arrived in time.
 
 `triage` shows the oldest message in `triage` (prompts go to stderr, so `--json` output stays parseable) and reads one
 action per line: `d` dismiss (done, `dismissed`), `p` pending, `q` a question for the user (a prompt, then choices
@@ -570,8 +593,9 @@ invalidates confirmation. Notices without questions need no confirmation. While 
 status line distinguishes a saved answer from a reply sent to the thread.
 
 The detail shows each `from` and `to` address with its original name on its own line. An indented line below an `hc`
-address adds the live terminal's name (or its title if unnamed), agent and location when available, refreshed in the
-background. Nerd Font icons distinguish agents, plain terminals, bots, users and webhooks in the detail, forward list
+address adds the live terminal's name (or its title if unnamed), agent and location when available, refreshed on demand
+in the background when viewing a message with an `hc` participant. The TUI subscribes to `/v1/events` without
+`delivered` events, evicts `purged` messages live, and shows the server's exact counts in the list header. Nerd Font icons distinguish agents, plain terminals, bots, users and webhooks in the detail, forward list
 and chat box. A terminal reporting agent status gets the agent icon; an unmatched terminal keeps the terminal icon.
 An unqualified terminal is looked up locally. When there is no match or hc is unavailable, the
 address and any name on the message still show.
@@ -860,18 +884,17 @@ it reads the wall clock again, so a machine that slept past a purge's time purge
 `purge_interval` under a minute purges once a minute. A database that has never been purged is purged when the
 server starts.
 
-A purge is one write transaction. It removes each purged message, its `by_status` entry and its events. It keeps the
+A purge is one write transaction. It removes each purged message, its `by_status` entry and its events (along with
+`purged` events from earlier purges older than `before`). It keeps the
 idempotency keys that name it, so a retry of its publish answers 410 rather than publishing it again; the feed item
 ids, so a feed that replays a purged item still has it dropped; and the deliveries still queued for it, which carry their own
-body and record their attempts without it. Before it removes events it records the last event's sequence number in
-`meta`, and the server counts on from it, so a sequence number is never used twice even when the last event belonged
-to a purged message; the event stream and the notifier read that number with the events, from one snapshot, and
-go on from it past the removed ones. A pending message the notifier tracks may be finished and purged before it reads
-the change that finished it. Only a purge removes events, so when the notifier finds a gap in the sequence numbers
-it reads, it forgets every tracked message that is gone; one that goes between a read and a notification is found
-gone when the listed messages are read, and forgotten too. No event
-announces a purge: a client that holds a purged message sees it gone when it next lists
-or shows it. The database file doesn't shrink; redb reuses the freed pages.
+body and record their attempts without it. When at least one message is removed, the purge appends a `purged` event at
+`last + 1` carrying the purged ids and updated counts, and records that sequence number in
+`meta`, so a sequence number is never used twice even after that `purged` event itself ages out; the event stream and
+the notifier read from `events` and `meta` in one snapshot so live and reconnecting followers evict purged messages
+without polling. When the notifier sees a `purged` event it forgets those ids directly, and if a gap in sequence
+numbers occurs after an old `purged` event is pruned it checks tracked ids against the database and forgets any that
+are gone. The database file doesn't shrink; redb reuses the freed pages.
 
 ## Service
 

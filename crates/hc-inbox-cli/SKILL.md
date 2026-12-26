@@ -129,9 +129,15 @@ revised file as a new message; for `--review-diff`, update the working tree/bran
 reply in the thread). An approval is a reply with `resolution` `answered`, after a reply
 with the annotations in `text` when there are any; a dismissal is a reply with
 `resolution` `dismissed`. Outside herdr-core (no `$HC_TERMINAL_ID` and no `--from`
-address for the server to deliver to), watch the message with `hc-inbox-cli watch`
-(without `--status done`, which misses requests for changes) or poll `hc-inbox-cli show
-$id`: the annotations are `replied` entries in its history.
+address for the server to deliver to), watch for the next reply or decision with:
+
+```sh
+hc-inbox-cli watch --message $id --event replied,answered --after 0 --count 1 --timeout 5m
+```
+
+(avoid `--status done` alone, which misses requests for changes that leave the message
+pending), or inspect `hc-inbox-cli show $id`: the annotations are `replied` entries in its
+history.
 
 ## Triage a message (as a bot)
 
@@ -209,18 +215,25 @@ doesn't.
 
 ## Follow the inbox
 
-`count` prints the exact total for a status on this machine, as one integer. List limits don't apply:
+`count` prints the exact total for a status (`--status pending`) or for messages waiting
+for the person (`--waiting`, i.e. `pending` and not actively tracked in Linear), as one
+integer. `--wait N` blocks on the server until that count differs from `N` or `--timeout`
+(default `5m`, max `10m`) elapses:
 
 ```sh
-hc-inbox-cli count --status pending
+hc-inbox-cli count --waiting
+hc-inbox-cli count --waiting --wait 0 --timeout 5m
 ```
 
-`watch` prints each change as one JSON line (`seq`, `change`, `message`) until stopped:
+`watch` prints each matching event as one JSON line (`seq`, `counts`, `kind` `"message"`
+with `change` + `message` or `"purged"` with `ids`) until stopped:
 
 ```sh
 hc-inbox-cli watch --status triage
 ```
 
 It starts with the next change; `--after 0` replays every change first, and `--after SEQ`
-resumes after a `seq` you saw. Filter with `--status`, `--subscriber`, `--source` and
-`--message`, and stop after N events with `--count N`.
+resumes after a `seq` you saw. Filter on the server with `--status`, `--subscriber`,
+`--source`, `--message` and `--event` (`created`, `updated`, `forwarded`, `answered`,
+`replied`, `linear`, `delivered`, `purged`), stop after N events with `--count N`, and
+bound the wait with `--timeout DUR`.

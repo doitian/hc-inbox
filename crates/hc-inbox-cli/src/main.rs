@@ -7,14 +7,16 @@ mod watch;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{ArgGroup, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, LinearRequest, ListQuery, Message, Op, Payload,
-    PublishRequest, ReplyRequest, Resolution, Status,
+    Address, AddressKind, AnswerRequest, EventName, HealthQuery, LinearRequest, ListQuery, Message,
+    Op, Payload, PublishRequest, ReplyRequest, Resolution, Status,
 };
+use jiff::{Span, SpanRelativeTo};
 
 use crate::args::{AnswerFlags, Context, QuestionDetails, ReviewFlags};
 
@@ -55,11 +57,8 @@ enum Command {
     Publish(PublishArgs),
     /// List messages, the most recently updated first
     List(ListArgs),
-    /// Print the exact number of messages with the given status, without a list limit
-    Count {
-        #[arg(long)]
-        status: Status,
-    },
+    /// Print the exact number of messages in a status or waiting for the person, optionally long-polling
+    Count(CountArgs),
     /// Show a message with its history
     Show {
         id: String,
@@ -285,6 +284,27 @@ struct LinearArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("target")
+        .required(true)
+        .args(["status", "waiting"])
+))]
+struct CountArgs {
+    /// Count messages in this status
+    #[arg(long)]
+    status: Option<Status>,
+    /// Count pending messages not actively tracked in Linear
+    #[arg(long)]
+    waiting: bool,
+    /// Wait on the server until the count differs from N (or --timeout elapses)
+    #[arg(long, value_name = "N")]
+    wait: Option<u64>,
+    /// Maximum wait for --wait, such as 30s or 5m (default: 5m, max: 10m)
+    #[arg(long, requires = "wait", value_name = "DUR", value_parser = parse_health_timeout)]
+    timeout: Option<u64>,
+}
+
+#[derive(Debug, Args)]
 struct WatchArgs {
     /// Only changes that leave the message in this status
     #[arg(long)]
@@ -298,12 +318,46 @@ struct WatchArgs {
     /// Only this message
     #[arg(long, value_name = "ID")]
     message: Option<String>,
+    /// Only these event kinds (comma-separated or repeatable: created, updated, forwarded,
+    /// answered, replied, linear, delivered, purged)
+    #[arg(long = "event", value_name = "NAME", value_delimiter = ',')]
+    events: Vec<EventName>,
     /// Start after this event sequence number; 0 replays every event (default: only new ones)
     #[arg(long, value_name = "SEQ")]
     after: Option<u64>,
     /// Exit after printing this many events
     #[arg(long, value_name = "N")]
     count: Option<usize>,
+    /// Stop waiting after this duration, such as 30s or 5m (fails if --count was not reached)
+    #[arg(long, value_name = "DUR", value_parser = parse_duration)]
+    timeout: Option<Duration>,
+}
+
+fn parse_duration(text: &str) -> Result<Duration, String> {
+    let signed = text
+        .parse::<Span>()
+        .and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours()))
+        .map_err(|err| format!("{text:?} is not a duration: {err}"))?;
+    if signed.is_negative() {
+        return Err(format!("{text:?} is negative"));
+    }
+    Duration::try_from(signed).map_err(|err| format!("{text:?} is out of range: {err}"))
+}
+
+fn parse_health_timeout(text: &str) -> Result<u64, String> {
+    let duration = parse_duration(text)?;
+    let secs = if duration.as_secs() == 0 && duration.subsec_nanos() > 0 {
+        1
+    } else {
+        duration.as_secs()
+    };
+    if secs > HealthQuery::MAX_TIMEOUT {
+        return Err(format!(
+            "timeout exceeds {}s (10m)",
+            HealthQuery::MAX_TIMEOUT
+        ));
+    }
+    Ok(secs)
 }
 
 fn parse_version(text: &str) -> Result<u64, String> {
@@ -448,6 +502,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
                 subscriber: args.subscriber.map(|subscriber| subscriber.to_string()),
                 source: args.source,
                 limit: args.limit,
+                omit_payload: false,
             })?;
             if json {
                 print_json(out, &messages)
@@ -457,13 +512,23 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
                 Ok(render::list(out, &messages)?)
             }
         }
-        Command::Count { status } => {
-            let counts = client.health()?.counts;
-            let count = match status {
-                Status::New => counts.new,
-                Status::Triage => counts.triage,
-                Status::Pending => counts.pending,
-                Status::Done => counts.done,
+        Command::Count(args) => {
+            let health = match args.wait {
+                Some(if_count) => client.health_wait(&HealthQuery {
+                    after: None,
+                    status: args.status,
+                    waiting: args.waiting,
+                    if_count: Some(if_count),
+                    timeout: Some(args.timeout.unwrap_or(HealthQuery::DEFAULT_TIMEOUT)),
+                })?,
+                None => client.health()?,
+            };
+            let count = if args.waiting {
+                health.counts.waiting
+            } else {
+                health
+                    .counts
+                    .get(args.status.expect("clap requires status or waiting"))
             };
             Ok(writeln!(out, "{count}")?)
         }
@@ -558,8 +623,9 @@ fn run(cli: Cli, matches: &ArgMatches, out: &mut impl Write) -> Result<()> {
                 subscriber: args.subscriber,
                 source: args.source,
                 message: args.message,
+                events: args.events,
             };
-            watch::run(&client, &filter, args.after, args.count, out)
+            watch::run(&client, &filter, args.after, args.count, args.timeout, out)
         }
         Command::Triage(args) => triage::run(
             &client,

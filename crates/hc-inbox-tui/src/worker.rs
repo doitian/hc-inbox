@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use hc_inbox_proto::client::blocking::Client;
 use hc_inbox_proto::{
-    Address, AddressKind, AnswerRequest, Endpoint, Event, HistoryEvent, LinearRequest, ListQuery,
-    Message, Op, PatchRequest, PublishRequest, ReplyRequest, Resolution, Status,
+    Address, AddressKind, AnswerRequest, Counts, Endpoint, Event, EventsQuery, HistoryEvent,
+    LinearRequest, ListQuery, Message, Op, PatchRequest, PublishRequest, ReplyRequest, Resolution,
+    Status,
 };
 use serde::Deserialize;
 
@@ -19,6 +20,7 @@ pub(crate) const LOCAL: &str = "local";
 const DONE_SHOWN: usize = 200;
 const RECONNECT_FIRST: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
+const SUBSCRIBED_EVENTS: &str = "created,updated,forwarded,answered,replied,linear,purged";
 
 /// A change to one message, sent with the version it was made against.
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +160,8 @@ pub enum Update {
         available: bool,
         projects: Vec<String>,
     },
+    /// Authoritative server counts when list limits truncate what `Connected` loaded.
+    Counts(Counts),
     /// Every message the screen shows, after a (re)connect.
     Connected(Vec<Message>),
     Event(Box<Event>),
@@ -193,10 +197,18 @@ pub enum Update {
 
 /// Runs each job in order until `jobs` closes.
 pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Update>) {
+    serve_jobs_with(endpoint, jobs, move |update| updates.send(update).is_ok());
+}
+
+pub(crate) fn serve_jobs_with(
+    endpoint: Endpoint,
+    jobs: Receiver<Job>,
+    send_update: impl Fn(Update) -> bool,
+) {
     let client = match Client::new(endpoint) {
         Ok(client) => client,
         Err(err) => {
-            let _ = updates.send(Update::Disconnected(err.to_string()));
+            let _ = send_update(Update::Disconnected(err.to_string()));
             return;
         }
     };
@@ -209,7 +221,7 @@ pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Updat
         } = job.request
         {
             let result = send(&client, &message, &to, published).map(Box::new);
-            if updates.send(Update::Sent { token, result }).is_err() {
+            if !send_update(Update::Sent { token, result }) {
                 return;
             }
             continue;
@@ -238,7 +250,7 @@ pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Updat
                 saved,
                 failed,
             };
-            if updates.send(batch).is_err() {
+            if !send_update(batch) {
                 return;
             }
             continue;
@@ -256,7 +268,7 @@ pub fn serve_jobs(endpoint: Endpoint, jobs: Receiver<Job>, updates: Sender<Updat
                 ticket: job.ticket,
             },
         };
-        if updates.send(update).is_err() {
+        if !send_update(update) {
             return;
         }
     }
@@ -506,44 +518,57 @@ fn conflict(current: Message) -> hc_inbox_proto::client::Error {
 /// Loads the messages and follows the event stream, reconnecting with backoff until the
 /// receiver of `updates` is gone.
 pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
-    let client = match Client::new(endpoint) {
-        Ok(client) => client,
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
         Err(err) => {
             let _ = updates.send(Update::Disconnected(err.to_string()));
             return;
         }
     };
+    runtime.block_on(follow_async(endpoint, move |update| {
+        updates.send(update).is_ok()
+    }));
+}
+
+pub(crate) async fn follow_async(endpoint: Endpoint, send: impl Fn(Update) -> bool) {
+    let client = hc_inbox_proto::Client::new(endpoint);
     let mut wait = RECONNECT_FIRST;
     let mut known_linear = (false, Vec::<String>::new());
     loop {
-        let reason = match connect(&client) {
+        let reason = match connect(&client).await {
             Ok(Connected {
+                counts,
                 linear,
                 messages,
-                events,
+                mut events,
             }) => {
                 wait = RECONNECT_FIRST;
-                if updates.send(Update::Connected(messages)).is_err() {
+                let truncated = counts.total() as usize > messages.len();
+                if !send(Update::Connected(messages)) {
+                    return;
+                }
+                if truncated && !send(Update::Counts(counts)) {
                     return;
                 }
                 if linear != known_linear {
                     known_linear = linear.clone();
                     let (available, projects) = linear;
-                    if updates
-                        .send(Update::LinearConfig {
-                            available,
-                            projects,
-                        })
-                        .is_err()
-                    {
+                    if !send(Update::LinearConfig {
+                        available,
+                        projects,
+                    }) {
                         return;
                     }
                 }
                 let mut reason = "the server closed the event stream".to_string();
-                for event in events {
+                while let Some(event) = events.next().await {
                     match event {
                         Ok(event) => {
-                            if updates.send(Update::Event(Box::new(event))).is_err() {
+                            if !send(Update::Event(Box::new(event))) {
                                 return;
                             }
                         }
@@ -557,24 +582,25 @@ pub fn follow(endpoint: Endpoint, updates: Sender<Update>) {
             }
             Err(err) => err.to_string(),
         };
-        if updates.send(Update::Disconnected(reason)).is_err() {
+        if !send(Update::Disconnected(reason)) {
             return;
         }
-        std::thread::sleep(wait);
+        tokio::time::sleep(wait).await;
         wait = (wait * 2).min(RECONNECT_MAX);
     }
 }
 
 struct Connected {
+    counts: Counts,
     linear: (bool, Vec<String>),
     messages: Vec<Message>,
-    events: hc_inbox_proto::client::blocking::Events,
+    events: hc_inbox_proto::client::EventStream,
 }
 
 /// The events are asked for after the sequence number read before the lists, so a change made
 /// meanwhile arrives as an event even when the lists already have it.
-fn connect(client: &Client) -> hc_inbox_proto::client::Result<Connected> {
-    let health = client.health()?;
+async fn connect(client: &hc_inbox_proto::Client) -> hc_inbox_proto::client::Result<Connected> {
+    let health = client.health().await?;
     let seq = health.last_seq;
     let mut messages = Vec::new();
     for status in Status::ALL {
@@ -583,28 +609,33 @@ fn connect(client: &Client) -> hc_inbox_proto::client::Result<Connected> {
         } else {
             1000
         };
-        messages.extend(client.list(&ListQuery {
-            status: Some(status),
-            limit: Some(limit),
-            ..Default::default()
-        })?);
+        messages.extend(
+            client
+                .list(&ListQuery {
+                    status: Some(status),
+                    limit: Some(limit),
+                    ..Default::default()
+                })
+                .await?,
+        );
     }
-    let events = client.events(Some(seq))?;
+    let events = client
+        .events_with(&EventsQuery {
+            after: Some(seq),
+            events: Some(SUBSCRIBED_EVENTS.into()),
+            ..Default::default()
+        })
+        .await?;
     Ok(Connected {
+        counts: health.counts,
         linear: (health.linear, health.linear_projects),
         messages,
         events,
     })
 }
 
-pub(crate) fn follow_terminals(hc: &Path, updates: Sender<Update>) {
-    let refresh = Duration::from_secs(30);
-    while updates
-        .send(Update::Terminals(terminals(hc).unwrap_or_default()))
-        .is_ok()
-    {
-        std::thread::sleep(refresh);
-    }
+pub(crate) fn list_terminals(hc: &Path) -> Vec<Agent> {
+    terminals(hc).unwrap_or_default()
 }
 
 pub(crate) fn terminal_title(hc: &Path, address: &str) -> Option<String> {

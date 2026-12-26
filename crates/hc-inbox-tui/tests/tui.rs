@@ -120,7 +120,7 @@ async fn follow_loads_the_inbox_then_streams_changes() {
     let Update::Event(event) = next(&updates).await else {
         panic!("then changes stream in");
     };
-    assert_eq!(event.message.id, second.id);
+    assert_eq!(event.message().unwrap().id, second.id);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -9,23 +9,23 @@ pub mod worker;
 
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use futures_util::StreamExt as _;
 use hc_inbox_proto::Endpoint;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    EnableMouseCapture, Event, EventStream, KeyEventKind, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::{cursor, execute, terminal as term};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::app::{App, Effect};
 use crate::worker::{ClipboardTarget, Job, Update};
-
-const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -38,27 +38,37 @@ pub struct Options {
 }
 
 pub fn run(options: Options) -> Result<()> {
-    let (updates, received) = mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .context("start async runtime")?;
+    let (updates, mut received) = tokio::sync::mpsc::unbounded_channel();
     let (jobs, queued) = mpsc::channel();
     {
         let endpoint = options.endpoint.clone();
         let updates = updates.clone();
-        std::thread::spawn(move || worker::follow(endpoint, updates));
+        runtime.spawn(worker::follow_async(endpoint, move |update| {
+            updates.send(update).is_ok()
+        }));
     }
     {
         let endpoint = options.endpoint.clone();
         let updates = updates.clone();
-        std::thread::spawn(move || worker::serve_jobs(endpoint, queued, updates));
-    }
-    {
-        let hc = options.hc.clone();
-        let updates = updates.clone();
-        std::thread::spawn(move || worker::follow_terminals(&hc, updates));
+        std::thread::spawn(move || {
+            worker::serve_jobs_with(endpoint, queued, move |update| updates.send(update).is_ok())
+        });
     }
     let mut terminal = ratatui::init();
     let paste = BracketedPaste::enable();
     let mouse = MouseCapture::new(options.mouse);
-    let result = event_loop(&mut terminal, &options, &received, &updates, &jobs);
+    let result = runtime.block_on(event_loop(
+        &mut terminal,
+        &options,
+        &mut received,
+        &updates,
+        &jobs,
+    ));
     drop(mouse);
     drop(paste);
     ratatui::restore();
@@ -123,24 +133,27 @@ impl Drop for InboxKeys {
     }
 }
 
-fn event_loop(
+async fn event_loop(
     terminal: &mut DefaultTerminal,
     options: &Options,
-    received: &Receiver<Update>,
-    updates: &Sender<Update>,
+    received: &mut UnboundedReceiver<Update>,
+    updates: &UnboundedSender<Update>,
     jobs: &Sender<Job>,
 ) -> Result<()> {
     let mut app = App::new(options.show_all);
     let mut inbox_keys = None;
+    let mut term_events = Some(EventStream::new());
     let mut redraw = true;
     loop {
         while let Ok(update) = received.try_recv() {
-            redraw = true;
-            if let Some(effect) = app.update(update)
+            let (effect, changed) = app.update_with_redraw(update);
+            redraw |= changed;
+            if let Some(effect) = effect
                 && !carry_out(
                     effect,
                     terminal,
                     &mut inbox_keys,
+                    &mut term_events,
                     &mut app,
                     options,
                     received,
@@ -156,6 +169,13 @@ fn event_loop(
                 inbox_keys.get_or_insert_with(InboxKeys::enable);
             } else {
                 inbox_keys = None;
+            }
+            if app.take_terminal_refresh(Instant::now()) {
+                let hc = options.hc.clone();
+                let updates = updates.clone();
+                std::thread::spawn(move || {
+                    let _ = updates.send(Update::Terminals(worker::list_terminals(&hc)));
+                });
             }
             let requests = app.take_title_requests();
             if !requests.is_empty() {
@@ -178,17 +198,21 @@ fn event_loop(
             }
             redraw = false;
         }
-        if !event::poll(TICK).context("poll terminal events")? {
-            continue;
-        }
-        match event::read().context("read terminal event")? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                redraw = true;
-                if let Some(effect) = app.handle_key(key)
+
+        let stream = term_events.get_or_insert_with(EventStream::new);
+        tokio::select! {
+            maybe_update = received.recv() => {
+                let Some(update) = maybe_update else {
+                    return Ok(());
+                };
+                let (effect, changed) = app.update_with_redraw(update);
+                redraw |= changed;
+                if let Some(effect) = effect
                     && !carry_out(
                         effect,
                         terminal,
                         &mut inbox_keys,
+                        &mut term_events,
                         &mut app,
                         options,
                         received,
@@ -199,44 +223,72 @@ fn event_loop(
                     return Ok(());
                 }
             }
-            Event::Paste(text) => {
-                redraw = true;
-                app.handle_paste(&text);
-            }
-            Event::Mouse(mouse)
-                if matches!(
-                    mouse.kind,
-                    MouseEventKind::Down(MouseButton::Left)
-                        | MouseEventKind::ScrollUp
-                        | MouseEventKind::ScrollDown
-                ) || (app.detail_mouse.is_some()
-                    && matches!(
-                        mouse.kind,
-                        MouseEventKind::Drag(MouseButton::Left)
-                            | MouseEventKind::Up(MouseButton::Left)
-                    )) =>
-            {
-                redraw = true;
-                if let Some(effect) = app.handle_mouse(mouse)
-                    && !carry_out(
-                        effect,
-                        terminal,
-                        &mut inbox_keys,
-                        &mut app,
-                        options,
-                        received,
-                        updates,
-                        jobs,
-                    )?
-                {
-                    return Ok(());
+            maybe_event = stream.next() => {
+                let event = match maybe_event {
+                    Some(Ok(event)) => event,
+                    Some(Err(err)) => return Err(err).context("read terminal event"),
+                    None => return Ok(()),
+                };
+                match event {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        redraw = true;
+                        if let Some(effect) = app.handle_key(key)
+                            && !carry_out(
+                                effect,
+                                terminal,
+                                &mut inbox_keys,
+                                &mut term_events,
+                                &mut app,
+                                options,
+                                received,
+                                updates,
+                                jobs,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
+                    Event::Paste(text) => {
+                        redraw = true;
+                        app.handle_paste(&text);
+                    }
+                    Event::Mouse(mouse)
+                        if matches!(
+                            mouse.kind,
+                            MouseEventKind::Down(MouseButton::Left)
+                                | MouseEventKind::ScrollUp
+                                | MouseEventKind::ScrollDown
+                        ) || (app.detail_mouse.is_some()
+                            && matches!(
+                                mouse.kind,
+                                MouseEventKind::Drag(MouseButton::Left)
+                                    | MouseEventKind::Up(MouseButton::Left)
+                            )) =>
+                    {
+                        redraw = true;
+                        if let Some(effect) = app.handle_mouse(mouse)
+                            && !carry_out(
+                                effect,
+                                terminal,
+                                &mut inbox_keys,
+                                &mut term_events,
+                                &mut app,
+                                options,
+                                received,
+                                updates,
+                                jobs,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
+                    Event::Resize(..) => {
+                        app.detail_mouse = None;
+                        redraw = true;
+                    }
+                    _ => {}
                 }
             }
-            Event::Resize(..) => {
-                app.detail_mouse = None;
-                redraw = true;
-            }
-            _ => {}
         }
     }
 }
@@ -246,7 +298,7 @@ enum ClipboardText {
     Selection,
 }
 
-fn copy_to_clipboard(text: String, kind: ClipboardText, updates: &Sender<Update>) {
+fn copy_to_clipboard(text: String, kind: ClipboardText, updates: &UnboundedSender<Update>) {
     let updates = updates.clone();
     std::thread::spawn(move || {
         let (what, desktop, terminal) = match kind {
@@ -308,10 +360,11 @@ fn carry_out(
     effect: Effect,
     terminal: &mut DefaultTerminal,
     inbox_keys: &mut Option<InboxKeys>,
+    term_events: &mut Option<EventStream>,
     app: &mut App,
     options: &Options,
-    received: &Receiver<Update>,
-    updates: &Sender<Update>,
+    received: &mut UnboundedReceiver<Update>,
+    updates: &UnboundedSender<Update>,
     jobs: &Sender<Job>,
 ) -> Result<bool> {
     let mut queue = vec![effect];
@@ -330,10 +383,12 @@ fn carry_out(
                 let id = message.id.clone();
                 match review::prepare(&message, Some(&options.hc)) {
                     Ok(prepared) => {
+                        *term_events = None;
                         suspend_terminal(options.mouse, inbox_keys);
                         let event =
                             worker::run_review(&options.endpoint, &options.plannotator, prepared);
                         let resumed = resume_terminal(terminal, options.mouse);
+                        *term_events = Some(EventStream::new());
                         app.detail_mouse = None;
                         resumed?;
                         while let Ok(update) = received.try_recv() {

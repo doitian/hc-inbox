@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
@@ -12,8 +13,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
 use hc_inbox_proto::{
-    AnswerRequest, ErrorBody, Event, EventsQuery, Health, LinearRequest, ListQuery, ListResponse,
-    Message, PatchRequest, PublishRequest, ReplyRequest, json,
+    AnswerRequest, ErrorBody, Event, EventsQuery, Health, HealthQuery, LinearRequest, ListQuery,
+    ListResponse, Message, PatchRequest, PublishRequest, ReplyRequest, json,
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
@@ -263,12 +264,36 @@ async fn unlink_linear(
     Ok(Json(linear.unlink(&id, request.if_version).await?))
 }
 
-async fn health(State(state): State<AppState>) -> Result<Json<Health>, ApiError> {
-    let counts = blocking(&state, |store| store.counts()).await?;
+async fn health(
+    State(state): State<AppState>,
+    Query(query): Query<HealthQuery>,
+) -> Result<Json<Health>, ApiError> {
+    query
+        .validate()
+        .map_err(|reason| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, reason))?;
+
+    let mut committed = state.store.subscribe();
+    if query.is_long_poll() {
+        let wait = Duration::from_secs(query.timeout.unwrap_or(HealthQuery::DEFAULT_TIMEOUT));
+        let should_wait = {
+            let current = *committed.borrow();
+            query.should_wait(current.last_seq, &current.counts)
+        };
+        if should_wait && !wait.is_zero() && !*state.shutdown.borrow() {
+            let mut shutdown = state.shutdown.clone();
+            tokio::select! {
+                _ = committed.wait_for(|s| !query.should_wait(s.last_seq, &s.counts)) => {}
+                _ = tokio::time::sleep(wait) => {}
+                _ = shutdown.wait_for(|stop| *stop) => {}
+            }
+        }
+    }
+
+    let snapshot = *committed.borrow();
     Ok(Json(Health {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        last_seq: state.store.last_seq(),
-        counts,
+        last_seq: snapshot.last_seq,
+        counts: snapshot.counts,
         linear: state.linear.is_some(),
         linear_projects: state
             .linear
@@ -286,7 +311,10 @@ async fn events(
     State(state): State<AppState>,
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
-) -> Sse<impl Stream<Item = Result<sse::Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<sse::Event, Infallible>>>, ApiError> {
+    let filter = query
+        .into_filter()
+        .map_err(|reason| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, reason))?;
     let mut committed = state.store.subscribe();
     let last_event_id = headers
         .get("last-event-id")
@@ -294,7 +322,7 @@ async fn events(
         .and_then(|value| value.trim().parse::<u64>().ok());
     let mut last = last_event_id
         .or(query.after)
-        .unwrap_or_else(|| *committed.borrow());
+        .unwrap_or_else(|| committed.borrow().last_seq);
     let mut shutdown = state.shutdown.clone();
     let store = state.store.clone();
 
@@ -322,12 +350,25 @@ async fn events(
                     break 'stream;
                 }
                 last = event.seq;
+                if !filter.matches(&event) {
+                    continue;
+                }
+                let event = if filter.omit_payload {
+                    event.without_payload()
+                } else {
+                    event
+                };
                 yield Ok(to_sse(&event));
             }
             if caught_up {
                 last = last.max(newest);
                 let target = last;
-                let next = async { committed.wait_for(|seq| *seq > target).await.is_ok() };
+                let next = async {
+                    committed
+                        .wait_for(|state| state.last_seq > target)
+                        .await
+                        .is_ok()
+                };
                 let stop = async { shutdown.wait_for(|stop| *stop).await.map(|_| ()) };
                 tokio::select! {
                     more = next => if !more { break },
@@ -336,7 +377,7 @@ async fn events(
             }
         }
     };
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 /// Sends the event as one `data` line: a payload keeps the whitespace it was published with,
@@ -345,6 +386,6 @@ fn to_sse(event: &Event) -> sse::Event {
     let data = json::compact(&serde_json::to_string(event).expect("an event always serializes"));
     sse::Event::default()
         .id(event.seq.to_string())
-        .event(event.change.event.name())
+        .event(event.event_name())
         .data(data)
 }

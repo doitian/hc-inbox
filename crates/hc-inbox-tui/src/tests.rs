@@ -3342,3 +3342,99 @@ fn batch_done_confirms_when_any_selected_message_has_questions() {
     let done_job = job(press(&mut app, "y"));
     assert!(matches!(done_job.request, Request::Batch { items } if items.len() == 2));
 }
+
+#[test]
+fn purged_events_evict_messages_and_counts_show_uncapped_totals() {
+    let mut app = app_with(vec![
+        rollback(),
+        message("m2", "2026-01-02T03:01:00Z", json!({ "status": "done" })),
+    ]);
+    app.update(Update::Counts(hc_inbox_proto::Counts {
+        pending: 1,
+        waiting: 1,
+        done: 500,
+        ..Default::default()
+    }));
+    press(&mut app, "a");
+    assert!(screen(&app).contains("All (501)"), "{}", screen(&app));
+    press(&mut app, "a");
+
+    // Open Answer form on m1; purging m1 closes the form and updates counts.
+    press(&mut app, "\n");
+    assert!(matches!(app.mode, Mode::Answer(_)));
+    let purged: hc_inbox_proto::Event = serde_json::from_value(json!({
+        "seq": 9,
+        "counts": { "new": 0, "triage": 0, "pending": 0, "waiting": 0, "done": 0 },
+        "kind": "purged",
+        "at": "2026-02-01T00:00:00Z",
+        "ids": ["m1", "m2"]
+    }))
+    .unwrap();
+    app.update(Update::Event(Box::new(purged)));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.visible().is_empty());
+    assert!(screen(&app).contains("Pending (0)"), "{}", screen(&app));
+}
+
+#[test]
+fn delivered_events_do_not_redraw_or_interrupt_detail_drag_and_terminals_refresh_on_demand() {
+    let mut app = app_with(vec![message(
+        "m1",
+        "2026-01-02T03:04:00Z",
+        json!({ "body": "Selectable line of text" }),
+    )]);
+    let now = std::time::Instant::now();
+    assert!(
+        !app.take_terminal_refresh(now),
+        "messages without hc participants do not run hc ls"
+    );
+
+    // Start a mouse drag on the detail pane.
+    let _ = screen(&app);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 45,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 55,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.detail_mouse.is_some());
+
+    let delivered: hc_inbox_proto::Event = serde_json::from_value(json!({
+        "seq": 2,
+        "counts": { "new": 0, "triage": 0, "pending": 1, "waiting": 1, "done": 0 },
+        "kind": "message",
+        "change": {
+            "at": "2026-01-02T03:04:05Z",
+            "version": 1,
+            "event": "delivered",
+            "to": { "kind": "bot", "address": "triage" },
+            "ok": true
+        },
+        "message": message("m1", "2026-01-02T03:04:00Z", json!({ "body": "Selectable line of text" }))
+    }))
+    .unwrap();
+    let (_, redraw) = app.update_with_redraw(Update::Event(Box::new(delivered)));
+    assert!(!redraw);
+    assert!(app.detail_mouse.is_some(), "drag survives delivered noise");
+
+    // Selecting a message with an hc participant triggers an on-demand refresh with TTL.
+    let mut app = app_with(vec![message(
+        "m_hc",
+        "2026-01-02T03:05:00Z",
+        json!({ "sender": { "kind": "hc", "address": "t42" } }),
+    )]);
+    assert!(app.take_terminal_refresh(now));
+    assert!(!app.take_terminal_refresh(now), "in-flight guard");
+    let (_, changed) = app.update_with_redraw(Update::Terminals(vec![]));
+    assert!(!changed);
+    assert!(
+        !app.take_terminal_refresh(std::time::Instant::now()),
+        "cached within TTL"
+    );
+}

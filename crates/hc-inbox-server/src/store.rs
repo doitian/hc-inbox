@@ -6,11 +6,13 @@ use std::ops::Bound;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::Context as _;
 use hc_inbox_proto::{
-    Address, AddressKind, Answer, AnswerRequest, Counts, Event, HistoryEntry, HistoryEvent,
-    LinearIssue, ListQuery, Message, Op, PublishRequest, Reply, ReplyRequest, Resolution, Status,
+    Address, AddressKind, Answer, AnswerRequest, Counts, Event, EventBody, HistoryEntry,
+    HistoryEvent, LinearIssue, ListQuery, Message, Op, PublishRequest, Reply, ReplyRequest,
+    Resolution, Status,
 };
 use jiff::Timestamp;
 use redb::backends::FileBackend;
@@ -148,12 +150,20 @@ enum Send {
     },
 }
 
+/// Committed sequence cursor and live counts, broadcast atomically to health and event watchers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreState {
+    pub last_seq: u64,
+    pub counts: Counts,
+}
+
 /// The message database. Every change is one write transaction that stores the message, its
 /// status index entry and the event recording it, so the event log never disagrees with the
 /// messages.
 pub struct Store {
     db: Database,
-    last_seq: watch::Sender<u64>,
+    write_state: Mutex<StoreState>,
+    state: watch::Sender<StoreState>,
     now: fn() -> Timestamp,
     rules: Vec<Rule>,
 }
@@ -181,10 +191,11 @@ impl Store {
         let db = FileBackend::new(file)
             .and_then(|backend| Builder::new().create_with_backend(backend))
             .with_context(|| format!("open {}", path.display()))?;
-        let last_seq = init(&db).with_context(|| format!("initialize {}", path.display()))?;
+        let initial = init(&db).with_context(|| format!("initialize {}", path.display()))?;
         Ok(Self {
             db,
-            last_seq: watch::Sender::new(last_seq),
+            write_state: Mutex::new(initial),
+            state: watch::Sender::new(initial),
             now: Timestamp::now,
             rules: Vec::new(),
         })
@@ -195,13 +206,17 @@ impl Store {
         self.rules = rules;
     }
 
-    /// Follows the sequence number of the last committed event.
-    pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self.last_seq.subscribe()
+    /// Follows the store's committed sequence number and live counts.
+    pub fn subscribe(&self) -> watch::Receiver<StoreState> {
+        self.state.subscribe()
+    }
+
+    pub fn state(&self) -> StoreState {
+        *self.state.borrow()
     }
 
     pub fn last_seq(&self) -> u64 {
-        *self.last_seq.borrow()
+        self.state.borrow().last_seq
     }
 
     /// Returns the message and whether it was created; a known idempotency key returns the
@@ -783,6 +798,7 @@ impl Store {
             txn.commit()?;
             return Ok(());
         };
+        let before = message.clone();
         let entry = HistoryEntry {
             at: (self.now)(),
             version: message.version,
@@ -796,7 +812,7 @@ impl Store {
             },
         };
         message.history.push(entry.clone());
-        self.commit(txn, None, &message, vec![entry], Vec::new())
+        self.commit(txn, Some(&before), &message, vec![entry], Vec::new())
     }
 
     /// The most recently updated first, without their history.
@@ -856,7 +872,11 @@ impl Store {
             {
                 continue;
             }
-            found.push(message.summary());
+            let mut summary = message.summary();
+            if query.omit_payload {
+                summary.payload = None;
+            }
+            found.push(summary);
         }
         Ok(found)
     }
@@ -901,16 +921,7 @@ impl Store {
     }
 
     pub fn counts(&self) -> Result<Counts> {
-        let txn = self.db.begin_read()?;
-        let index = txn.open_table(BY_STATUS)?;
-        let mut counts = Counts::default();
-        for entry in index.iter()? {
-            let (key, _) = entry?;
-            if let Ok(status) = key.value().0.parse::<Status>() {
-                counts.add(status);
-            }
-        }
-        Ok(counts)
+        Ok(self.state.borrow().counts)
     }
 
     /// Removes the done messages last updated before `before`, with their events, and records the time it ran. The
@@ -919,7 +930,8 @@ impl Store {
     /// deliveries, which carry their own body. Returns how many messages it removed.
     pub fn purge(&self, before: Timestamp) -> Result<usize> {
         let txn = self.db.begin_write()?;
-        let purged = {
+        let mut write_state = self.write_state.lock().expect("write state lock");
+        let (purged, next_state) = {
             let mut index = txn.open_table(BY_STATUS)?;
             let done = Status::Done.as_str();
             let mut keys: Vec<(i128, String)> = Vec::new();
@@ -942,23 +954,57 @@ impl Store {
                     linear_by_issue.remove(issue_id.as_str())?;
                 }
             }
-            let ids: HashSet<String> = keys.into_iter().map(|(_, id)| id).collect();
+            let ids_set: HashSet<String> = keys.into_iter().map(|(_, id)| id).collect();
+            let now_ts = (self.now)();
 
             let mut meta = txn.open_table(META)?;
-            if !ids.is_empty() {
-                let mut events = txn.open_table(EVENTS)?;
-                let last = last_event_seq(&events, &meta)?;
+            let mut events = txn.open_table(EVENTS)?;
+            let last = last_event_seq(&events, &meta)?;
+            if last > 0 {
                 meta.insert(META_LAST_EVENT, last)?;
-                events.retain(|_, value| {
-                    serde_json::from_slice::<EventMessage>(value)
-                        .map_or(true, |event| !ids.contains(&event.message.id))
-                })?;
             }
-            let now = (self.now)().as_second().max(0) as u64;
+            events.retain(|_, value| {
+                let Ok(probe) = serde_json::from_slice::<StoredEventProbe>(value) else {
+                    return true;
+                };
+                match probe.kind.as_deref() {
+                    Some("purged") => probe.at.is_none_or(|at| at >= before),
+                    _ => probe
+                        .message
+                        .is_none_or(|message| !ids_set.contains(&message.id)),
+                }
+            })?;
+
+            let next_state = if !ids_set.is_empty() {
+                let mut next_counts = write_state.counts;
+                next_counts.done = next_counts.done.saturating_sub(ids_set.len() as u64);
+                let mut ids: Vec<String> = ids_set.iter().cloned().collect();
+                ids.sort();
+                let seq = last + 1;
+                let event = Event {
+                    seq,
+                    counts: next_counts,
+                    body: EventBody::Purged { at: now_ts, ids },
+                };
+                events.insert(seq, serde_json::to_vec(&event)?.as_slice())?;
+                meta.insert(META_LAST_EVENT, seq)?;
+                Some(StoreState {
+                    last_seq: seq.max(write_state.last_seq),
+                    counts: next_counts,
+                })
+            } else {
+                None
+            };
+
+            let now = now_ts.as_second().max(0) as u64;
             meta.insert(META_LAST_PURGE, now)?;
-            ids.len()
+            (ids_set.len(), next_state)
         };
         txn.commit()?;
+        if let Some(updated) = next_state {
+            *write_state = updated;
+            self.state.send_replace(updated);
+        }
         Ok(purged)
     }
 
@@ -1041,6 +1087,14 @@ impl Store {
         changes: Vec<HistoryEntry>,
         deliveries: Vec<Delivery>,
     ) -> Result<()> {
+        let mut write_state = self.write_state.lock().expect("write state lock");
+        let mut next_counts = write_state.counts;
+        if let Some(old) = old {
+            next_counts.remove_message(old);
+        }
+        next_counts.add_message(message);
+        let previous_status = old.map(|m| m.status).filter(|&prev| prev != message.status);
+
         let seq = {
             txn.open_table(MESSAGES)?
                 .insert(message.id.as_str(), serde_json::to_vec(message)?.as_slice())?;
@@ -1063,28 +1117,31 @@ impl Store {
                 seq += 1;
                 let event = Event {
                     seq,
-                    change,
-                    message: summary.clone(),
+                    counts: next_counts,
+                    body: EventBody::Message {
+                        previous_status,
+                        change: Box::new(change),
+                        message: Box::new(summary.clone()),
+                    },
                 };
                 events.insert(seq, serde_json::to_vec(&event)?.as_slice())?;
             }
             seq
         };
         txn.commit()?;
-        self.last_seq.send_if_modified(|last| {
-            let advanced = seq > *last;
-            if advanced {
-                *last = seq;
-            }
-            advanced
-        });
+        let updated = StoreState {
+            last_seq: seq.max(write_state.last_seq),
+            counts: next_counts,
+        };
+        *write_state = updated;
+        self.state.send_replace(updated);
         Ok(())
     }
 }
 
-fn init(db: &Database) -> Result<u64> {
+fn init(db: &Database) -> Result<StoreState> {
     let txn = db.begin_write()?;
-    let last_seq = {
+    let state = {
         let mut meta = txn.open_table(META)?;
         let schema = meta.get(META_SCHEMA)?.map(|value| value.value());
         match schema {
@@ -1104,8 +1161,8 @@ fn init(db: &Database) -> Result<u64> {
                 )));
             }
         }
-        txn.open_table(MESSAGES)?;
-        txn.open_table(BY_STATUS)?;
+        let messages = txn.open_table(MESSAGES)?;
+        let by_status = txn.open_table(BY_STATUS)?;
         txn.open_table(IDEMPOTENCY)?;
         txn.open_table(FEEDS)?;
         txn.open_table(FEED_ITEMS)?;
@@ -1113,10 +1170,24 @@ fn init(db: &Database) -> Result<u64> {
         txn.open_table(LINEAR_TICKETS)?;
         txn.open_table(LINEAR_BY_ISSUE)?;
         let events = txn.open_table(EVENTS)?;
-        last_event_seq(&events, &meta)?
+        let last_seq = last_event_seq(&events, &meta)?;
+        let mut counts = Counts::default();
+        for entry in by_status.iter()? {
+            let (key, _) = entry?;
+            let (status_str, _, id) = key.value();
+            if let Ok(status) = status_str.parse::<Status>() {
+                counts.add(status);
+                if status == Status::Pending
+                    && read_message(&messages, id)?.is_some_and(|m| m.is_waiting())
+                {
+                    counts.waiting += 1;
+                }
+            }
+        }
+        StoreState { last_seq, counts }
     };
     txn.commit()?;
-    Ok(last_seq)
+    Ok(state)
 }
 
 fn last_key(table: &impl ReadableTable<u64, &'static [u8]>) -> Result<u64> {
@@ -1131,10 +1202,12 @@ fn last_event_seq(
     Ok(last_key(events)?.max(kept))
 }
 
-/// The id of an event's message, without reading the rest of it.
+/// Minimal fields read from a stored event row during purge pruning.
 #[derive(Deserialize)]
-struct EventMessage {
-    message: MessageId,
+struct StoredEventProbe {
+    kind: Option<String>,
+    message: Option<MessageId>,
+    at: Option<Timestamp>,
 }
 
 #[derive(Deserialize)]
@@ -1654,10 +1727,14 @@ mod tests {
         assert_eq!(reply.in_reply_to, message.id);
 
         let events = store.events_after(0, 10).unwrap();
-        let names: Vec<_> = events.iter().map(|e| e.change.event.name()).collect();
+        let names: Vec<_> = events.iter().map(Event::event_name).collect();
         assert_eq!(names, ["created", "answered", "replied"]);
         assert_eq!(store.events_after(2, 10).unwrap()[0].seq, 3);
-        assert!(events.iter().all(|event| event.message.history.is_empty()));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.message().is_none_or(|m| m.history.is_empty()))
+        );
     }
     fn targets(store: &Store) -> Vec<(String, bool)> {
         store
@@ -2540,10 +2617,22 @@ mod tests {
         assert_eq!(store.get(&open.id).unwrap().status, Status::Pending);
         assert_eq!(store.get(&recent.id).unwrap().status, Status::Done);
         let events = store.events_after(0, 100).unwrap();
-        assert!(events.iter().all(|event| event.message.id != old.id));
-        assert!(events.iter().any(|event| event.message.id == open.id));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.message().is_none_or(|m| m.id != old.id))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.message().is_some_and(|m| m.id == open.id))
+        );
+        assert!(events.iter().any(|event| matches!(
+            &event.body,
+            EventBody::Purged { ids, .. } if ids == &vec![old.id.clone()]
+        )));
         let counts = store.counts().unwrap();
-        assert_eq!((counts.pending, counts.done), (1, 1));
+        assert_eq!((counts.pending, counts.waiting, counts.done), (1, 1, 1));
         assert_eq!(store.last_purge().unwrap(), Some(days(40)));
 
         let retry = store.publish(PublishRequest {
@@ -2581,29 +2670,50 @@ mod tests {
 
     #[test]
     fn a_purge_never_lets_a_sequence_number_be_reused() {
-        let (dir, store) = store();
+        static NOW: AtomicI64 = AtomicI64::new(0);
+        fn clock() -> Timestamp {
+            Timestamp::from_second(NOW.load(AtomicOrdering::SeqCst)).unwrap()
+        }
+        let (dir, mut store) = store();
+        store.now = clock;
+        NOW.store(days(0).as_second(), AtomicOrdering::SeqCst);
         let message = publish(&store, "last change");
         finish(&store, &message.id, true);
         let last = store.last_seq();
-        assert_eq!(store.purge(Timestamp::MAX).unwrap(), 1);
+        NOW.store(days(10).as_second(), AtomicOrdering::SeqCst);
+        assert_eq!(store.purge(days(5)).unwrap(), 1);
+        let purge_seq = last + 1;
+        assert_eq!(store.last_seq(), purge_seq);
+        let (events, newest) = store.events_since(0, 100).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, purge_seq);
+        assert!(matches!(
+            &events[0].body,
+            EventBody::Purged { ids, .. } if ids == &vec![message.id.clone()]
+        ));
+        assert_eq!(newest, purge_seq);
+
+        // Once the purge tombstone itself ages out, its sequence number stays reserved in meta.
+        NOW.store(days(50).as_second(), AtomicOrdering::SeqCst);
+        assert_eq!(store.purge(days(30)).unwrap(), 0);
         let (events, newest) = store.events_since(0, 100).unwrap();
         assert!(events.is_empty());
-        assert_eq!(newest, last, "a reader goes on from the purged events");
+        assert_eq!(newest, purge_seq, "a reader goes on from the purged events");
         drop(store);
 
         let store = Store::open(&dir.path().join("inbox.redb")).unwrap();
-        assert_eq!(store.last_seq(), last);
+        assert_eq!(store.last_seq(), purge_seq);
         let mut seen = Vec::new();
         assert_eq!(
             store
                 .scan_status(Status::Done, |m| seen.push(m.id))
                 .unwrap(),
-            last
+            purge_seq
         );
         publish(&store, "next");
         let events = store.events_after(0, 100).unwrap();
-        assert_eq!(events[0].seq, last + 1);
-        assert_eq!(store.last_seq(), last + 1);
+        assert_eq!(events[0].seq, purge_seq + 1);
+        assert_eq!(store.last_seq(), purge_seq + 1);
     }
 
     #[test]

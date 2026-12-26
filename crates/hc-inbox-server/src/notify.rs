@@ -593,7 +593,16 @@ fn follow(store: &Store, seq: &mut u64, tracker: &mut Tracker) -> crate::store::
     for event in batch {
         gap |= event.seq != *seq + 1;
         *seq = event.seq;
-        tracker.apply(&event.message, event.change.at);
+        match &event.body {
+            hc_inbox_proto::EventBody::Message {
+                change, message, ..
+            } => tracker.apply(message, change.at),
+            hc_inbox_proto::EventBody::Purged { ids, .. } => {
+                for id in ids {
+                    tracker.forget(id);
+                }
+            }
+        }
     }
     if caught_up && newest > *seq {
         gap = true;
@@ -712,7 +721,7 @@ pub(crate) async fn run(
             }
         };
         tokio::select! {
-            changed = committed.wait_for(|last| *last > target) => if changed.is_err() { break },
+            changed = committed.wait_for(|state| state.last_seq > target) => if changed.is_err() { break },
             () = sleep => {}
             Some(done) = sends.join_next_with_id(), if !sends.is_empty() => {
                 let (id, done) = match done {
@@ -1182,7 +1191,12 @@ mod tests {
         assert!(after_edited.updated > after.created);
         for event in store.events_after(seq, EVENT_BATCH).unwrap() {
             seq = event.seq;
-            tracker.apply(&event.message, event.change.at);
+            if let hc_inbox_proto::EventBody::Message {
+                change, message, ..
+            } = &event.body
+            {
+                tracker.apply(message, change.at);
+            }
         }
         assert_eq!(seq, store.last_seq());
         assert_eq!(tracker.pending[&after.id].since, after.created);

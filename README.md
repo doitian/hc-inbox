@@ -299,14 +299,14 @@ field.
 id=$(hc-inbox-cli publish --to user --status pending --title "Roll back?" \
   --question "Roll back the deploy?" --choice "Roll back" --choice "Wait")
 hc-inbox-cli list --status pending
-hc-inbox-cli count --status pending        # exact total on this machine, as one integer
+hc-inbox-cli count --waiting               # pending messages not tracked in Linear (--wait N long-polls)
 hc-inbox-cli show $id
 hc-inbox-cli update $id --add-label ci --status triage
 hc-inbox-cli forward $id --to hc:t7 --note "Check the last deploy."
 hc-inbox-cli answer $id --question q1 --choice "Wait" --note "after 5pm" --done   # or: answer $id --dismiss
 hc-inbox-cli reply $id --text "Rolling back at 5pm."
 hc-inbox-cli linear $id [--project P]      # triage in Linear (--no-project clears; --unlink cancels and unlinks)
-hc-inbox-cli watch --status pending        # one JSON event per line
+hc-inbox-cli watch --status pending        # one JSON event per line (--event, --timeout)
 hc-inbox-cli triage                        # work through the triage messages yourself
 ```
 

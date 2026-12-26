@@ -472,12 +472,22 @@ impl Message {
         !self.questions.is_empty() || self.review.is_some()
     }
 
+    /// Whether this message waits for the person in the inbox (`pending` and not actively tracked in Linear).
+    pub fn is_waiting(&self) -> bool {
+        self.status == Status::Pending && !self.linear.as_ref().is_some_and(|l| l.linked)
+    }
+
     /// The message without its history, as lists and events carry it.
     pub fn summary(&self) -> Message {
         Message {
             history: Vec::new(),
             ..self.clone()
         }
+    }
+
+    pub fn without_payload(mut self) -> Self {
+        self.payload = None;
+        self
     }
 
     /// Records answers, replacing earlier answers to the same questions.

@@ -445,8 +445,8 @@ async fn event_stream_replays_follows_and_resumes() {
     let mut live = client.events(None).await.unwrap();
     let event = next_event(&mut all).await;
     assert_eq!(event.seq, 1);
-    assert_eq!(event.message.id, first.id);
-    assert_eq!(event.change.event.name(), "created");
+    assert_eq!(event.message().unwrap().id, first.id);
+    assert_eq!(event.event_name(), "created");
 
     client
         .patch(
@@ -461,16 +461,16 @@ async fn event_stream_replays_follows_and_resumes() {
     for stream in [&mut all, &mut live] {
         let event = next_event(stream).await;
         assert_eq!(event.seq, 2);
-        assert_eq!(event.change.event.name(), "updated");
-        assert_eq!(event.message.status, Status::Triage);
-        assert!(event.message.history.is_empty());
+        assert_eq!(event.event_name(), "updated");
+        assert_eq!(event.message().unwrap().status, Status::Triage);
+        assert!(event.message().unwrap().history.is_empty());
     }
 
     let second = client.publish(&titled("second")).await.unwrap();
     let mut resumed = client.events(Some(2)).await.unwrap();
     let event = next_event(&mut resumed).await;
     assert_eq!(event.seq, 3);
-    assert_eq!(event.message.id, second.id);
+    assert_eq!(event.message().unwrap().id, second.id);
 
     let response = raw_local_head(
         &server.socket,
@@ -600,8 +600,11 @@ async fn multiline_payloads_replay_over_the_event_stream() {
     let mut stream = server.unix().events(Some(0)).await.unwrap();
     for title in ["lf", "crlf", "cr"] {
         let event = next_event(&mut stream).await;
-        assert_eq!(event.message.title, title);
-        assert_eq!(event.message.payload.unwrap().get(), compact);
+        assert_eq!(event.message().unwrap().title, title);
+        assert_eq!(
+            event.message().unwrap().payload.as_ref().unwrap().get(),
+            compact
+        );
     }
 
     let socket = server.socket.clone();
@@ -613,8 +616,9 @@ async fn multiline_payloads_replay_over_the_event_stream() {
             .take(3)
             .map(|event| {
                 let event = event.unwrap();
-                assert_eq!(event.message.payload.as_ref().unwrap().get(), compact);
-                event.message.title
+                let msg = event.message().unwrap();
+                assert_eq!(msg.payload.as_ref().unwrap().get(), compact);
+                msg.title.clone()
             })
             .collect();
         assert_eq!(titles, ["lf", "crlf", "cr"]);
@@ -787,7 +791,10 @@ async fn blocking_client_works_over_both_listeners() {
         let unix = blocking::Client::new(Endpoint::Local(socket)).unwrap();
         let message = unix.publish(&titled("blocking")).unwrap();
         let mut events = unix.events(Some(0)).unwrap();
-        assert_eq!(events.next().unwrap().unwrap().message.id, message.id);
+        assert_eq!(
+            events.next().unwrap().unwrap().message().unwrap().id,
+            message.id
+        );
 
         let tcp = blocking::Client::new(Endpoint::Tcp {
             authority: tcp,
@@ -889,9 +896,20 @@ async fn the_server_purges_old_done_messages_at_start_and_counts_events_on() {
         .unwrap_err();
     assert_eq!(retry.status(), Some(410), "{retry}");
     let mut events = client.events(Some(0)).await.unwrap();
+    let purged = next_event(&mut events).await;
+    assert_eq!(purged.seq, last + 1);
+    assert_eq!(purged.event_name(), "purged");
+    assert!(matches!(
+        &purged.body,
+        hc_inbox_proto::EventBody::Purged { ids, .. } if ids == &vec![old.clone()]
+    ));
+
     let next = client.publish(&titled("next")).await.unwrap();
     let event = next_event(&mut events).await;
-    assert_eq!((event.seq, event.message.id), (last + 1, next.id));
+    assert_eq!(
+        (event.seq, event.message().unwrap().id.as_str()),
+        (last + 2, next.id.as_str())
+    );
 
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), task)
@@ -899,4 +917,188 @@ async fn the_server_purges_old_done_messages_at_start_and_counts_events_on() {
         .expect("the server stops")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_long_polls_on_waiting_and_after_and_rejects_bad_queries() {
+    let server = TestServer::start().await;
+    let client = server.unix();
+
+    let bad = raw_local(
+        &server.socket,
+        "GET /v1/health?unknown=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+
+    let err = client
+        .health_wait(&hc_inbox_proto::HealthQuery {
+            waiting: true,
+            status: Some(Status::Pending),
+            if_count: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(422));
+
+    let waiter = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .health_wait(&hc_inbox_proto::HealthQuery {
+                    waiting: true,
+                    if_count: Some(0),
+                    timeout: Some(5),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished());
+
+    let msg = client.publish(&titled("wake up")).await.unwrap();
+    let woken = timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("woken on pending publish")
+        .unwrap();
+    assert_eq!(woken.counts.waiting, 1);
+    assert_eq!(woken.counts.pending, 1);
+
+    // Timeout returns 200 with current counts when unchanged.
+    let started = Instant::now();
+    let timed_out = client
+        .health_wait(&hc_inbox_proto::HealthQuery {
+            waiting: true,
+            if_count: Some(1),
+            timeout: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert_eq!(timed_out.counts.waiting, 1);
+
+    // Waiting on `after` wakes when the message is dismissed.
+    let seq = timed_out.last_seq;
+    let after_waiter = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .health_wait(&hc_inbox_proto::HealthQuery {
+                    after: Some(seq),
+                    timeout: Some(5),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client
+        .answer(
+            &msg.id,
+            &AnswerRequest {
+                dismiss: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let after_health = timeout(Duration::from_secs(2), after_waiter)
+        .await
+        .expect("woken on seq advance")
+        .unwrap();
+    assert!(after_health.last_seq > seq);
+    assert_eq!(after_health.counts.waiting, 0);
+    assert_eq!(after_health.counts.done, 1);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn omit_payload_and_event_filters_narrow_lists_and_streams() {
+    let server = TestServer::start().await;
+    let client = server.unix();
+
+    let first = client
+        .publish(&PublishRequest {
+            payload: Some(hc_inbox_proto::Payload::from_json(r#"{"secret":42}"#).unwrap()),
+            ..titled("with payload")
+        })
+        .await
+        .unwrap();
+    let listed = client
+        .list(&ListQuery {
+            omit_payload: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].payload.is_none());
+    assert!(client.get(&first.id).await.unwrap().payload.is_some());
+
+    let mut filtered = client
+        .events_with(&hc_inbox_proto::EventsQuery {
+            after: Some(0),
+            message: Some(first.id.clone()),
+            events: Some("replied,answered".into()),
+            omit_payload: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    client
+        .patch(
+            &first.id,
+            &PatchRequest {
+                if_version: first.version,
+                ops: vec![Op::AddLabel("ignored-by-filter".into())],
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .reply(
+            &first.id,
+            &hc_inbox_proto::ReplyRequest {
+                text: Some("looks good".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let ev = next_event(&mut filtered).await;
+    assert_eq!(ev.event_name(), "replied");
+    assert!(ev.message().unwrap().payload.is_none());
+    assert_eq!(ev.counts.waiting, 1);
+
+    client
+        .answer(
+            &first.id,
+            &AnswerRequest {
+                done: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let answered = next_event(&mut filtered).await;
+    assert_eq!(answered.event_name(), "answered");
+    let hc_inbox_proto::EventBody::Message {
+        previous_status, ..
+    } = &answered.body
+    else {
+        panic!("expected message event");
+    };
+    assert_eq!(*previous_status, Some(Status::Pending));
+    assert_eq!(answered.counts.waiting, 0);
+    assert_eq!(answered.counts.done, 1);
+
+    server.stop().await;
 }

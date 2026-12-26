@@ -406,8 +406,8 @@ async fn watch_prints_matching_events_as_json_lines() {
         ])
         .await;
     let event: Event = serde_json::from_str(replayed.trim()).unwrap();
-    assert_eq!(event.change.event.name(), "updated");
-    assert_eq!(event.message.id, id);
+    assert_eq!(event.event_name(), "updated");
+    assert_eq!(event.message().unwrap().id, id);
     assert_eq!(replayed.lines().count(), 1);
 
     let after = server.client().health().await.unwrap().last_seq;
@@ -800,4 +800,106 @@ printf '%s\n' "$5" >> '@DIR@/hc.log'
         assert_eq!(typed[1]["from"]["address"], "triage");
         assert_eq!(typed[1]["text"], "Rolled back.");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn count_waiting_and_wait_long_poll() {
+    let server = TestServer::start().await;
+
+    // Missing or conflicting flags exit with usage code 2.
+    assert_eq!(
+        server.command(&["count"]).output().unwrap().status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        server
+            .command(&["count", "--status", "pending", "--waiting"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+
+    assert_eq!(server.ok(&["count", "--waiting"]).await.trim(), "0");
+
+    let child = server
+        .command(&["count", "--waiting", "--wait", "0", "--timeout", "5s"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let id = server
+        .ok(&[
+            "publish", "--to", "user", "--status", "pending", "--title", "Ping",
+        ])
+        .await
+        .trim()
+        .to_string();
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+
+    // Unchanged count returns current count after --timeout with exit 0.
+    let timed = server
+        .ok(&["count", "--waiting", "--wait", "1", "--timeout", "1s"])
+        .await;
+    assert_eq!(timed.trim(), "1");
+
+    server.ok(&["answer", &id, "--dismiss"]).await;
+    assert_eq!(server.ok(&["count", "--waiting"]).await.trim(), "0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_filters_by_event_and_times_out() {
+    let server = TestServer::start().await;
+    let id = server
+        .ok(&[
+            "publish", "--to", "user", "--status", "pending", "--title", "Review",
+        ])
+        .await
+        .trim()
+        .to_string();
+    server.ok(&["update", &id, "--add-label", "docs"]).await;
+
+    // Timed-out --count 1 exits non-zero when no matching event exists yet.
+    let timed_out = server
+        .command(&[
+            "watch",
+            "--message",
+            &id,
+            "--event",
+            "replied,answered",
+            "--after",
+            "0",
+            "--count",
+            "1",
+            "--timeout",
+            "200ms",
+        ])
+        .output()
+        .unwrap();
+    assert!(!timed_out.status.success());
+
+    server.ok(&["reply", &id, "--text", "LGTM with nit"]).await;
+    let matched = server
+        .ok(&[
+            "watch",
+            "--message",
+            &id,
+            "--event",
+            "replied,answered",
+            "--after",
+            "0",
+            "--count",
+            "1",
+            "--timeout",
+            "5s",
+        ])
+        .await;
+    let parsed: Event = serde_json::from_str(matched.trim()).unwrap();
+    assert_eq!(parsed.event_name(), "replied");
+    assert_eq!(parsed.message().unwrap().id, id);
 }
