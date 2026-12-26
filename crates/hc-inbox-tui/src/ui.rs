@@ -116,7 +116,10 @@ const HELP: &[(&str, &str)] = &[
         "click items, tabs and shortcuts; wheel moves or scrolls",
     ),
     ("drag", "select and copy text in the message pane"),
-    ("tab / shift+tab", "switch Pending / Tracking / All"),
+    (
+        "tab / shift+tab",
+        "switch Pending / Tracking / All (also a / A)",
+    ),
     ("p", "raw payload / message body"),
     ("enter", "answer questions (←/→ switch, tab for a note)"),
     ("r", "review in plannotator-tui"),

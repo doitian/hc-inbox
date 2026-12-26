@@ -135,9 +135,6 @@ fn tabs_separate_pending_tracking_and_all_and_switch_with_tab() {
     assert_eq!(app.tab, Tab::Pending);
     assert_eq!(ids(&app), ["new", "old"]);
 
-    press(&mut app, "a");
-    assert_eq!(app.tab, Tab::Pending, "shortcut a is removed");
-
     press(&mut app, "\t");
     assert_eq!(app.tab, Tab::Tracking);
     assert_eq!(ids(&app), ["tracked_pending", "tracked_triage"]);
@@ -156,6 +153,19 @@ fn tabs_separate_pending_tracking_and_all_and_switch_with_tab() {
     assert_eq!(app.tab, Tab::All);
     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
     assert_eq!(app.tab, Tab::Tracking);
+
+    press(&mut app, "aa");
+    assert_eq!(app.tab, Tab::Pending);
+    press(&mut app, "a");
+    assert_eq!(app.tab, Tab::Tracking);
+    press(&mut app, "A");
+    assert_eq!(app.tab, Tab::Pending);
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SHIFT));
+    assert_eq!(app.tab, Tab::All);
+    app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    assert_eq!(app.tab, Tab::Tracking);
+    app.handle_key(ctrl('a'));
+    assert_eq!(app.tab, Tab::Tracking, "modified letters stay inert");
 }
 
 #[test]

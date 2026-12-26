@@ -539,8 +539,8 @@ the 1000 most recently updated messages in `triage` (the API's largest list), an
 ## hc-inbox-tui
 
 ratatui, in the style of agent-berth's TUI. Three tabs on the left—`Pending` (pending messages not actively tracked in
-Linear), `Tracking` (open messages linked in Linear) and `All` (`--all` starts here), switched with `Tab` / `Shift+Tab`
-or by clicking the tab—and the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
+Linear), `Tracking` (open messages linked in Linear) and `All` (`--all` starts here), switched with `Tab` / `Shift+Tab`,
+`a` / `A` or by clicking the tab—and the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
 the first open question, or on the first one when all are answered, of a message that is not done; `r` opens the message's review request in plannotator-tui; `f` forwards to another
 hc agent or bot; `c` opens the chat box; `l` opens the Linear project picker (empty by default, offering configured `linear.projects` or a typed project before tracking; or asks to unlink a tracked Linear issue); `v` starts Vim-style
 visual selection across messages (`v` again or `Esc` cancels) to batch `d`, `x`, `l`, `f` and `Ctrl+Y`; `d` marks done; `x` dismisses, as the user's answer (`POST /answers` with

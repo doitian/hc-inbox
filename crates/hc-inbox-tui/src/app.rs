@@ -1404,15 +1404,18 @@ impl App {
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => KeyCode::PageDown,
             (KeyCode::Char('b'), KeyModifiers::CONTROL)
             | (KeyCode::Char(' '), KeyModifiers::SHIFT) => KeyCode::PageUp,
+            (KeyCode::Char('a'), KeyModifiers::SHIFT) => KeyCode::Char('A'),
             (KeyCode::Char('g'), KeyModifiers::SHIFT) => KeyCode::Char('G'),
             (KeyCode::Char('/'), KeyModifiers::SHIFT) => KeyCode::Char('?'),
-            (code @ KeyCode::Char('G' | '?'), KeyModifiers::SHIFT) => code,
+            (code @ KeyCode::Char('A' | 'G' | '?'), KeyModifiers::SHIFT) => code,
             (KeyCode::Char(_), modifiers) if !modifiers.is_empty() => return None,
             (code, _) => code,
         };
         match code {
             KeyCode::Char('q') => return Some(Effect::Quit),
             KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('a') => self.switch_tab(self.tab.next()),
+            KeyCode::Char('A') => self.switch_tab(self.tab.prev()),
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::PageDown | KeyCode::Char(' ') => self.detail_scroll.set(
