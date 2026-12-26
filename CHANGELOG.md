@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.8.0](https://github.com/doitian/hc-inbox/releases/tag/v0.8.0) - 2026-12-26
+
+### Changed
+
+- Rework hc-inbox-tui list into Pending, Tracking and All tabs ([50aca85](https://github.com/doitian/hc-inbox/commit/50aca85bcb69f4e522ab85a835ae8ede7b9ea0c8))
+
+### Fixed
+
+- Fix outdated Linear, review and truncation details in CLI skill ([42d462e](https://github.com/doitian/hc-inbox/commit/42d462e8122c04a62c4f140f30f613816a6a5e31))
+
+### ⚠️ Breaking Changes
+
+- Rework event streams, count long-polling and TUI live updates ([6a90993](https://github.com/doitian/hc-inbox/commit/6a909931a2d4a63459e46307e04e149f80b85693))
+
 ## [0.7.0](https://github.com/doitian/hc-inbox/releases/tag/v0.7.0) - 2026-12-25
 
 ### Added
