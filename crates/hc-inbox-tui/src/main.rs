@@ -19,7 +19,7 @@ Environment:
 #[derive(Debug, Parser)]
 #[command(name = "hc-inbox-tui", version, about, after_help = ENVIRONMENT)]
 struct Cli {
-    /// Start with triage and done messages shown too
+    /// Start on the All tab instead of Pending
     #[arg(long)]
     all: bool,
     /// Leave terminal mouse capture off so plain mouse drag selects text

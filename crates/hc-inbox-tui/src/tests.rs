@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{
 };
 use serde_json::json;
 
-use crate::app::{Answering, App, Connection, Effect, Focus, Mode, mention};
+use crate::app::{Answering, App, Connection, Effect, Focus, Mode, Tab, mention};
 use crate::review::{Decision, ReviewEvent, Verdict};
 use crate::worker::{Agent, Job, Request, SendFailed, Update};
 
@@ -110,16 +110,52 @@ fn screen_sized(app: &App, width: u16, height: u16) -> String {
 }
 
 #[test]
-fn only_pending_messages_show_until_toggled() {
+fn tabs_separate_pending_tracking_and_all_and_switch_with_tab() {
     let mut app = app_with(vec![
         message("old", "2026-01-02T03:01:00Z", json!({})),
-        message("done", "2026-01-02T03:03:00Z", json!({ "status": "done" })),
+        message("done", "2026-01-02T03:05:00Z", json!({ "status": "done" })),
+        message(
+            "tracked_pending",
+            "2026-01-02T03:04:00Z",
+            json!({
+                "linear": { "id": "i1", "identifier": "ENG-1", "url": "https://linear.app/i1", "linked": true }
+            }),
+        ),
+        message(
+            "tracked_triage",
+            "2026-01-02T03:03:00Z",
+            json!({
+                "status": "triage",
+                "linear": { "id": "i2", "identifier": "ENG-2", "url": "https://linear.app/i2", "linked": true }
+            }),
+        ),
         message("new", "2026-01-02T03:02:00Z", json!({})),
     ]);
     let ids = |app: &App| -> Vec<String> { app.visible().iter().map(|m| m.id.clone()).collect() };
+    assert_eq!(app.tab, Tab::Pending);
     assert_eq!(ids(&app), ["new", "old"]);
+
     press(&mut app, "a");
-    assert_eq!(ids(&app), ["done", "new", "old"]);
+    assert_eq!(app.tab, Tab::Pending, "shortcut a is removed");
+
+    press(&mut app, "\t");
+    assert_eq!(app.tab, Tab::Tracking);
+    assert_eq!(ids(&app), ["tracked_pending", "tracked_triage"]);
+
+    press(&mut app, "\t");
+    assert_eq!(app.tab, Tab::All);
+    assert_eq!(
+        ids(&app),
+        ["done", "tracked_pending", "tracked_triage", "new", "old"]
+    );
+
+    press(&mut app, "\t");
+    assert_eq!(app.tab, Tab::Pending);
+
+    app.handle_key(key(KeyCode::BackTab));
+    assert_eq!(app.tab, Tab::All);
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+    assert_eq!(app.tab, Tab::Tracking);
 }
 
 #[test]
@@ -165,7 +201,7 @@ fn copy_prompt_uses_the_selected_id_without_copying_message_contents() {
     )]);
     assert!(app.handle_key(ctrl('y')).is_none());
     assert!(screen(&app).contains("Select a message"));
-    press(&mut app, "ap");
+    press(&mut app, "\t\tp");
     let Some(Effect::CopyPrompt(prompt)) = app.handle_key(ctrl('y')) else {
         panic!("done messages also have an agent prompt");
     };
@@ -1433,9 +1469,9 @@ fn the_inbox_footer_shows_whole_shortcuts_and_the_next_toggle_action() {
     let mut app = app_with(vec![rollback()]);
     let shown = screen_sized(&app, 23, 15);
     assert_eq!(shown.lines().last().unwrap(), "enter answer  ? help");
-    press(&mut app, "ap");
+    press(&mut app, "\t\tp");
     let shown = screen_sized(&app, 120, 24);
-    assert!(shown.contains("p body  a pending"), "{shown}");
+    assert!(shown.contains("p body  tab switch"), "{shown}");
 }
 
 #[test]
@@ -1447,10 +1483,13 @@ fn footer_only_offers_actions_for_the_selection() {
     )]);
     let empty = screen(&app);
     let keys = empty.lines().last().unwrap();
-    assert!(keys.contains("a all") && keys.contains("c chat"), "{empty}");
+    assert!(
+        keys.contains("tab switch") && keys.contains("c chat"),
+        "{empty}"
+    );
     assert!(!keys.contains("f forward"), "{empty}");
 
-    press(&mut app, "a");
+    press(&mut app, "\t\t");
     let done = screen(&app);
     let keys = done.lines().last().unwrap();
     assert!(
@@ -1556,7 +1595,7 @@ fn a_done_message_does_not_open_the_answer_form() {
         note: None,
     }];
     let mut app = app_with(vec![done]);
-    press(&mut app, "a\n");
+    press(&mut app, "\t\t\n");
     assert_eq!(app.mode, Mode::Normal);
     assert_eq!(
         app.notice.as_ref().unwrap().text,
@@ -1686,7 +1725,7 @@ fn d_on_a_done_message_does_nothing() {
         "2026-01-02T03:04:00Z",
         json!({ "status": "done" }),
     )]);
-    press(&mut app, "a");
+    press(&mut app, "\t\t");
     assert!(press(&mut app, "d").is_none());
     assert!(app.notice.as_ref().unwrap().error);
 }
@@ -2011,7 +2050,12 @@ fn the_screen_shows_the_list_detail_and_questions() {
         ),
     ]);
     let shown = screen(&app);
-    assert!(shown.contains("Pending (2)"), "{shown}");
+    assert!(
+        shown.contains("Pending (2)")
+            && shown.contains("Tracking (0)")
+            && shown.contains("All (2)"),
+        "{shown}"
+    );
     assert!(shown.contains("?2 title m1"), "{shown}");
     assert!(shown.contains("▶ q1: Roll back?"), "{shown}");
     assert!(shown.contains("2. Wait  (recommended)"), "{shown}");
@@ -2211,7 +2255,7 @@ fn p_shows_the_raw_payload_in_place_of_the_body_until_the_selection_moves() {
         screen(&app).contains("││other"),
         "the next message shows its body"
     );
-    press(&mut app, "ak");
+    press(&mut app, "\t\tk");
     assert_eq!(app.selected().unwrap().id, "m1");
     assert!(
         screen(&app).contains("││the body"),
@@ -2950,9 +2994,14 @@ fn footer_shortcuts_notice_and_help_respond_to_mouse_clicks() {
     assert!(!app.shows_payload("m1"));
 
     assert_eq!(app.visible().len(), 1);
-    click_wide(&mut app, "a all", true);
+    click_wide(&mut app, "tab switch", true);
+    assert_eq!(app.tab, Tab::Tracking);
+    assert!(app.visible().is_empty());
+    click_wide(&mut app, "All (2)", false);
+    assert_eq!(app.tab, Tab::All);
     assert_eq!(app.visible().len(), 2);
-    click_wide(&mut app, "a pending", false);
+    click_wide(&mut app, "Pending (1)", false);
+    assert_eq!(app.tab, Tab::Pending);
     assert_eq!(app.visible().len(), 1);
 
     let copied = click_wide(&mut app, "ctrl-y copy prompt", true);
@@ -2974,7 +3023,7 @@ fn mouse_can_forward_a_done_message_with_a_note() {
     done.status = Status::Done;
     done.resolution = Some(Resolution::Dismissed);
     let mut app = app_with(vec![done]);
-    press(&mut app, "a");
+    press(&mut app, "\t\t");
     click_text(&mut app, "f forward");
     app.update(Update::Agents(Ok(chat_agents())));
     press(&mut app, "triage");
@@ -3123,7 +3172,7 @@ fn mouse_handles_sending_forms_done_questions_and_stale_confirmations() {
     let mut done = rollback();
     done.status = Status::Done;
     let mut app = app_with(vec![done]);
-    press(&mut app, "a");
+    press(&mut app, "\t\t");
     click_text(&mut app, "q1: Roll back?");
     assert_eq!(app.mode, Mode::Normal);
     assert!(app.notice.as_ref().unwrap().error);
@@ -3187,7 +3236,15 @@ fn linear_tracked_messages_show_indicator_and_require_unlink_before_handling() {
         "Tracked in Linear as ENG-42"
     );
     press(&mut app, "\x1b");
+    let pending_after_track = screen(&app);
+    assert!(
+        pending_after_track.contains("Pending (0)")
+            && pending_after_track.contains("Tracking (1)")
+            && pending_after_track.contains("Nothing pending"),
+        "{pending_after_track}"
+    );
 
+    press(&mut app, "\t");
     let rendered = screen(&app);
     assert!(rendered.contains("ENG-42"), "{rendered}");
     assert!(rendered.contains("Linear ENG-42 (tracked)"), "{rendered}");
@@ -3218,6 +3275,12 @@ fn linear_tracked_messages_show_indicator_and_require_unlink_before_handling() {
         ticket: None,
     });
     press(&mut app, "\x1b");
+    let tracking_after_unlink = screen(&app);
+    assert!(
+        tracking_after_unlink.contains("Nothing tracked in Linear"),
+        "{tracking_after_unlink}"
+    );
+    app.handle_key(key(KeyCode::BackTab));
     let after = screen(&app);
     assert!(after.contains("Linear ENG-42 (unlinked)"), "{after}");
     assert!(after.contains("l track again"), "{after}");
@@ -3252,7 +3315,10 @@ fn vim_visual_selection_toggles_with_v_and_batches_actions() {
     press(&mut app, "j");
     assert_eq!(app.selected_range(), Some(0..=1));
     let rendered = screen(&app);
-    assert!(rendered.contains("Pending (3 · 2 selected)"), "{rendered}");
+    assert!(
+        rendered.contains("Pending (3)") && rendered.contains("2 selected"),
+        "{rendered}"
+    );
     assert!(rendered.contains("● title m1"), "{rendered}");
     assert!(rendered.contains("● title m2"), "{rendered}");
     assert!(!rendered.contains("● title m3"), "{rendered}");
@@ -3355,9 +3421,10 @@ fn purged_events_evict_messages_and_counts_show_uncapped_totals() {
         done: 500,
         ..Default::default()
     }));
-    press(&mut app, "a");
-    assert!(screen(&app).contains("All (501)"), "{}", screen(&app));
-    press(&mut app, "a");
+    press(&mut app, "\t\t");
+    assert!(screen_sized(&app, 120, 30).contains("All (501)"));
+    assert!(screen(&app).contains("All(501)"), "{}", screen(&app));
+    press(&mut app, "\t");
 
     // Open Answer form on m1; purging m1 closes the form and updates counts.
     press(&mut app, "\n");

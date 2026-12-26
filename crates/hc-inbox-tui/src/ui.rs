@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{
-    App, Closing, ConfirmTarget, Confirmation, Connection, LinearChoice, Mode, Outgoing,
+    App, Closing, ConfirmTarget, Confirmation, Connection, LinearChoice, Mode, Outgoing, Tab,
     current_question, is_linear_linked, mention, title as chat_title,
 };
 use crate::mouse::{DetailMouse, HitMap, ModalKind, ScrollTarget, Shortcut, Target};
@@ -116,7 +116,7 @@ const HELP: &[(&str, &str)] = &[
         "click items, tabs and shortcuts; wheel moves or scrolls",
     ),
     ("drag", "select and copy text in the message pane"),
-    ("a", "all messages / pending only"),
+    ("tab / shift+tab", "switch Pending / Tracking / All"),
     ("p", "raw payload / message body"),
     ("enter", "answer questions (←/→ switch, tab for a note)"),
     ("r", "review in plannotator-tui"),
@@ -323,22 +323,68 @@ pub fn render(frame: &mut Frame, app: &App) {
     *app.mouse.borrow_mut() = hits;
 }
 
-fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMap>) {
+fn list_tabs(app: &App, area: Rect, hits: Option<&mut HitMap>) -> Line<'static> {
+    let border_width = usize::from(area.width.saturating_sub(2));
+    let counts = Tab::ALL.map(|tab| app.tab_count(tab));
+    let build = |names: [&str; 3], spaced: bool| -> Vec<(Tab, Span<'static>)> {
+        Tab::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let text = if spaced {
+                    format!(" {} ({}) ", names[i], counts[i])
+                } else {
+                    format!(" {}({}) ", names[i], counts[i])
+                };
+                let style = if tab == app.tab {
+                    selection()
+                } else if counts[i] > 0 {
+                    Style::new().fg(Color::Reset)
+                } else {
+                    Style::new().dark_gray()
+                };
+                (tab, Span::styled(text, style))
+            })
+            .collect()
+    };
+    let candidates = [
+        build(["Pending", "Tracking", "All"], true),
+        build(["Pending", "Tracking", "All"], false),
+        build(["Pending", "Track", "All"], false),
+    ];
+    let tabs = candidates
+        .into_iter()
+        .find(|tabs| tabs.iter().map(|(_, s)| s.width()).sum::<usize>() <= border_width)
+        .unwrap_or_else(|| {
+            vec![(
+                app.tab,
+                Span::styled(
+                    format!(" {} ({}) ", app.tab.label(), app.tab_count(app.tab)),
+                    selection(),
+                ),
+            )]
+        });
+    if let Some(hits) = hits
+        && area.width >= 2
+        && area.height >= 1
+    {
+        let mut x = area.x + 1;
+        let max_x = area.x + area.width - 1;
+        for (tab, span) in &tabs {
+            let w = (span.width() as u16).min(max_x.saturating_sub(x));
+            if w > 0 {
+                hits.click(Rect::new(x, area.y, w, 1), Target::SelectTab(*tab));
+                x = x.saturating_add(w);
+            }
+        }
+    }
+    Line::from_iter(tabs.into_iter().map(|(_, span)| span))
+}
+
+fn render_list(frame: &mut Frame, app: &App, area: Rect, mut hits: Option<&mut HitMap>) {
     let visible = app.visible();
-    let filter = if app.show_all { "All" } else { "Pending" };
-    let total = match app.counts {
-        Some(counts) if app.show_all => (counts.total() as usize).max(visible.len()),
-        Some(counts) => (counts.pending as usize).max(visible.len()),
-        None => visible.len(),
-    };
     let selected_range = app.selected_range();
-    let title = match &selected_range {
-        Some(range) => format!(
-            " \u{f01c} {filter} ({total} · {} selected) ",
-            range.end() - range.start() + 1
-        ),
-        None => format!(" \u{f01c} {filter} ({total}) "),
-    };
+    let tabs = list_tabs(app, area, hits.as_deref_mut());
     let cursor_pos = app.selected_position();
     let items: Vec<ListItem> = visible
         .iter()
@@ -355,7 +401,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMa
                     spans.push(Span::raw("  "));
                 }
             }
-            if app.show_all {
+            if app.tab == Tab::All {
                 spans.push(Span::styled(
                     format!("{:<8}", message.status.as_str()),
                     status_style(message.status),
@@ -390,8 +436,15 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMa
         .collect();
     let mut state = ListState::default().with_selected(app.selected_position());
     let empty = items.is_empty();
-    let mut block = panel(title);
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().dark_gray())
+        .title(tabs);
     let inner = block.inner(area);
+    if let Some(range) = &selected_range {
+        let count = range.end() - range.start() + 1;
+        block = block.title_bottom(Line::from(format!(" {count} selected ")).cyan().bold());
+    }
     if let Some(index) = state.selected()
         && visible.len() > usize::from(inner.height)
     {
@@ -419,11 +472,12 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect, hits: Option<&mut HitMa
     }
     if empty {
         let inner = area.inner(ratatui::layout::Margin::new(2, 1));
-        let text = match &app.connection {
-            Connection::Connecting => "Connecting…",
-            Connection::Lost(_) => "Not connected",
-            Connection::Live if app.show_all => "No messages",
-            Connection::Live => "Nothing pending",
+        let text = match (&app.connection, app.tab) {
+            (Connection::Connecting, _) => "Connecting…",
+            (Connection::Lost(_), _) => "Not connected",
+            (Connection::Live, Tab::Pending) => "Nothing pending",
+            (Connection::Live, Tab::Tracking) => "Nothing tracked in Linear",
+            (Connection::Live, Tab::All) => "No messages",
         };
         frame.render_widget(
             Paragraph::new(text).style(Style::new().fg(Color::DarkGray)),
@@ -828,11 +882,6 @@ fn render_footer(
                         Some(Shortcut::CopyPrompt),
                     ));
                 }
-                keys.push(hint_item(
-                    "a",
-                    if app.show_all { "pending" } else { "all" },
-                    Some(Shortcut::ToggleAll),
-                ));
                 keys.push(hint_item("q", "quit", Some(Shortcut::Quit)));
                 let hit_origin = hits.map(|h| (area.x, area.y, h));
                 frame.render_widget(shortcuts(&keys, area.width, hit_origin), area);
@@ -876,11 +925,7 @@ fn render_footer(
                     keys.push(hint_item("p", "payload", Some(Shortcut::TogglePayload)));
                 }
             }
-            keys.push(hint_item(
-                "a",
-                if app.show_all { "pending" } else { "all" },
-                Some(Shortcut::ToggleAll),
-            ));
+            keys.push(hint_item("tab", "switch", Some(Shortcut::NextTab)));
             if open.is_some()
                 && !linked
                 && (app.linear_configured || selected.is_some_and(|m| m.linear.is_some()))

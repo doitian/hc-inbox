@@ -408,7 +408,8 @@ agent, model and effort with you, then writes its `SOUL.md` and a `bot.toml` tha
 hc-inbox-tui [--all] [--no-mouse]
 ```
 
-The list on the left shows the pending messages (`a` adds triage and done); the right shows the selected one. It
+The list on the left has three tabs—`Pending` (waiting for you), `Tracking` (open issues tracked in Linear) and `All`
+(`--all` starts on `All`; `Tab` / `Shift+Tab` switches tabs)—and the right shows the selected message. It
 follows the server's event stream, so changes made elsewhere appear at once.
 Live terminal details appear indented below the sender or recipient. Use a Nerd Font to see the icons for agents,
 terminals, bots, users and webhooks. The footer shows shortcuts for the selection. When a message runs past the
@@ -427,7 +428,7 @@ pane, the top border shows the visible rows and the total. If your terminal send
 | `v`                        | Start Vim-style selection for batch actions (`v` or `Esc` cancels)       |
 | `Ctrl+Y`                   | Copy a prompt for an agent to check the selected message(s)              |
 | `p`                        | Switch between the message body and raw payload                         |
-| `a`                        | Switch between pending and all messages                                 |
+| `Tab` / `Shift+Tab`        | Switch between `Pending`, `Tracking` and `All`                          |
 | `d` / `x`                  | Mark done / dismiss; an agent waiting on an answer is told               |
 | `Space`, `Ctrl+F`, `PageDown` | Scroll the message down                                               |
 | `Shift+Space`, `Ctrl+B`, `PageUp`, `b` | Scroll the message up                                        |

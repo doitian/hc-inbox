@@ -538,8 +538,9 @@ the 1000 most recently updated messages in `triage` (the API's largest list), an
 
 ## hc-inbox-tui
 
-ratatui, in the style of agent-berth's TUI. A list of pending messages (and a toggle to show triage and done) on the
-left, the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
+ratatui, in the style of agent-berth's TUI. Three tabs on the left—`Pending` (pending messages not actively tracked in
+Linear), `Tracking` (open messages linked in Linear) and `All` (`--all` starts here), switched with `Tab` / `Shift+Tab`
+or by clicking the tab—and the selected message on the right. Keys: `j`/`k` and `ctrl-j`/`ctrl-k` move; `enter` opens the answer form on
 the first open question, or on the first one when all are answered, of a message that is not done; `r` opens the message's review request in plannotator-tui; `f` forwards to another
 hc agent or bot; `c` opens the chat box; `l` opens the Linear project picker (empty by default, offering configured `linear.projects` or a typed project before tracking; or asks to unlink a tracked Linear issue); `v` starts Vim-style
 visual selection across messages (`v` again or `Esc` cancels) to batch `d`, `x`, `l`, `f` and `Ctrl+Y`; `d` marks done; `x` dismisses, as the user's answer (`POST /answers` with
@@ -766,7 +767,8 @@ When the user tracks a message in Linear (`POST /v1/messages/{id}/linear`, `l` i
   `message.url` with `attachmentCreate`. Attaches `file` review requests as Linear Documents on the issue, and `diff`
   review requests as a fenced `diff` Linear Document generated with `git diff` (or `git show` / `gh pr diff`). Posts a
   root comment on the issue for each question. Records `linear = {id, identifier, url, linked: true}` on the message.
-  The message keeps its inbox status (so a `pending` message stays visible in the TUI with its Linear indicator) while
+  The message keeps its inbox status (moving from the TUI's `Pending` tab to `Tracking` while staying visible in `All`
+  with its Linear indicator) while
   pending notifications ignore it. By default tracking sends nothing until the issue finishes;
   when `notify_on_linear` is `true` on the message (`--notify-on-linear`), tracking (or re-tracking after an unlink)
   queues a `Reply` to `sender` and `subscribers` carrying `linear = {id, identifier, url, linked: true}`,

@@ -577,12 +577,56 @@ pub(crate) struct Confirmation {
 const TERMINAL_TTL: Duration = Duration::from_secs(30);
 const TERMINAL_UNMATCHED_TTL: Duration = Duration::from_secs(5);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Pending,
+    Tracking,
+    All,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 3] = [Tab::Pending, Tab::Tracking, Tab::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Pending => "Pending",
+            Tab::Tracking => "Tracking",
+            Tab::All => "All",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Tab::Pending => Tab::Tracking,
+            Tab::Tracking => Tab::All,
+            Tab::All => Tab::Pending,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Tab::Pending => Tab::All,
+            Tab::Tracking => Tab::Pending,
+            Tab::All => Tab::Tracking,
+        }
+    }
+
+    pub fn matches(self, message: &Message) -> bool {
+        match self {
+            Tab::Pending => message.is_waiting(),
+            Tab::Tracking => message.status != Status::Done && is_linear_linked(message),
+            Tab::All => true,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct App {
     /// The most recently updated first.
     messages: Vec<Message>,
     pub(crate) counts: Option<Counts>,
-    pub show_all: bool,
+    pub tab: Tab,
     pub linear_configured: bool,
     pub linear_projects: Vec<String>,
     selected: Option<String>,
@@ -630,7 +674,7 @@ impl App {
         Self {
             messages: Vec::new(),
             counts: None,
-            show_all,
+            tab: if show_all { Tab::All } else { Tab::Pending },
             linear_configured: false,
             linear_projects: Vec::new(),
             selected: None,
@@ -750,8 +794,32 @@ impl App {
     pub fn visible(&self) -> Vec<&Message> {
         self.messages
             .iter()
-            .filter(|message| self.show_all || message.status == Status::Pending)
+            .filter(|message| self.tab.matches(message))
             .collect()
+    }
+
+    pub fn tab_count(&self, tab: Tab) -> usize {
+        let loaded = self.messages.iter().filter(|m| tab.matches(m)).count();
+        match (&self.counts, tab) {
+            (Some(counts), Tab::Pending) => (counts.waiting as usize).max(loaded),
+            (Some(_), Tab::Tracking) | (None, _) => loaded,
+            (Some(counts), Tab::All) => (counts.total() as usize).max(self.messages.len()),
+        }
+    }
+
+    pub fn switch_tab(&mut self, next: Tab) {
+        if self.tab == next {
+            return;
+        }
+        self.pin_selection();
+        self.visual_anchor = None;
+        self.tab = next;
+        self.selected_index = 0;
+        if let Some(position) = self.selected_position() {
+            self.select(position);
+        } else {
+            self.detail_scroll.set(0);
+        }
     }
 
     pub fn selected_position(&self) -> Option<usize> {
@@ -863,9 +931,9 @@ impl App {
         self.select(current.saturating_add_signed(delta));
     }
 
-    fn upsert(&mut self, message: Message) {
+    fn upsert(&mut self, message: Message) -> bool {
         match self.messages.iter().position(|old| old.id == message.id) {
-            Some(index) if self.messages[index].version > message.version => return,
+            Some(index) if self.messages[index].version > message.version => return false,
             Some(index) => {
                 let removed = self.messages.remove(index);
                 if let Some(counts) = &mut self.counts {
@@ -883,6 +951,7 @@ impl App {
             .position(|old| old.updated <= message.updated)
             .unwrap_or(self.messages.len());
         self.messages.insert(at, message);
+        true
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -996,8 +1065,7 @@ impl App {
                 self.pin_selection();
                 match event.body {
                     EventBody::Message { message, .. } => {
-                        self.upsert(*message);
-                        if event.counts.total() > 0 {
+                        if self.upsert(*message) && event.counts.total() > 0 {
                             self.counts = Some(event.counts);
                         }
                     }
@@ -1323,6 +1391,15 @@ impl App {
             return None;
         }
         let code = match (key.code, key.modifiers) {
+            (KeyCode::BackTab, _) | (KeyCode::Tab, KeyModifiers::SHIFT) => {
+                self.switch_tab(self.tab.prev());
+                return None;
+            }
+            (KeyCode::Tab, KeyModifiers::NONE) => {
+                self.switch_tab(self.tab.next());
+                return None;
+            }
+            (KeyCode::Tab, _) => return None,
             (KeyCode::Char('y'), KeyModifiers::CONTROL) => return self.copy_prompt(),
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => KeyCode::PageDown,
             (KeyCode::Char('b'), KeyModifiers::CONTROL)
@@ -1336,10 +1413,6 @@ impl App {
         match code {
             KeyCode::Char('q') => return Some(Effect::Quit),
             KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Char('a') => {
-                self.pin_selection();
-                self.show_all = !self.show_all;
-            }
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::PageDown | KeyCode::Char(' ') => self.detail_scroll.set(

@@ -7,7 +7,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 
-use crate::app::{App, Closing, Effect, Focus, Mode};
+use crate::app::{App, Closing, Effect, Focus, Mode, Tab};
 
 const WHEEL_LINES: usize = 3;
 
@@ -108,7 +108,7 @@ pub(crate) enum Shortcut {
     Linear,
     ToggleSelect,
     TogglePayload,
-    ToggleAll,
+    NextTab,
     Quit,
     ConfirmYes,
     ConfirmCancel,
@@ -122,6 +122,7 @@ pub(crate) enum Shortcut {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {
     Shortcut(Shortcut),
+    SelectTab(Tab),
     ClearNotice,
     SelectMessage(usize),
     OpenQuestion(usize),
@@ -288,6 +289,10 @@ impl App {
     fn click_target(&mut self, target: Target) -> Option<Effect> {
         match target {
             Target::Shortcut(shortcut) => self.run_shortcut(shortcut),
+            Target::SelectTab(tab) => {
+                self.switch_tab(tab);
+                None
+            }
             Target::ClearNotice => {
                 self.notice = None;
                 None
@@ -382,9 +387,8 @@ impl App {
                 None
             }
             Shortcut::TogglePayload => self.toggle_payload(),
-            Shortcut::ToggleAll => {
-                self.pin_selection();
-                self.show_all = !self.show_all;
+            Shortcut::NextTab => {
+                self.switch_tab(self.tab.next());
                 None
             }
             Shortcut::Quit => Some(Effect::Quit),
