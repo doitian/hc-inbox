@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.9.0](https://github.com/doitian/hc-inbox/releases/tag/v0.9.0) - 2026-12-27
+
+### Added
+
+- Add a and shift+a to cycle TUI tabs ([6901a5a](https://github.com/doitian/hc-inbox/commit/6901a5af258a1593e5cbfd0e7adc81d8eb81b870))
+
+### Changed
+
+- Rework CLI skill around what agents do with the inbox ([b931c5c](https://github.com/doitian/hc-inbox/commit/b931c5c5702c29f67a81334f95c1c7b5f543ca07))
+
 ## [0.8.0](https://github.com/doitian/hc-inbox/releases/tag/v0.8.0) - 2026-12-26
 
 ### Changed
