@@ -8,3 +8,8 @@ extend-ignore-re = [
 
 [default.extend-words]
 ratatui = "ratatui"
+
+[type.md]
+extend-ignore-re = [
+  '\[[0-9a-f]{7}\]\(https://github\.com/doitian/hc-inbox/commit/[0-9a-f]{40}\)',
+]

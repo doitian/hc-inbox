@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.9.1](https://github.com/doitian/hc-inbox/releases/tag/v0.9.1) - 2026-12-27
+
+### Fixed
+
+- Fix outdated forwarding rule in the starter bot instructions ([dfa87ba](https://github.com/doitian/hc-inbox/commit/dfa87bacb6103a5b56a49679785003b2bbfbd6f3))
+
 ## [0.9.0](https://github.com/doitian/hc-inbox/releases/tag/v0.9.0) - 2026-12-27
 
 ### Added
