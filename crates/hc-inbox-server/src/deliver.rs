@@ -377,18 +377,32 @@ fn truncate(mut text: String) -> String {
     text
 }
 
-/// Delivers until `stopped` turns true. It reads the queue again after every commit, so new deliveries start at once;
-/// an attempt in progress when the server stops ends without a record and is retried after the next start.
+/// Delivers until `stopped` turns true. It reads the queue at startup and whenever new deliveries
+/// are queued, an in-flight attempt finishes, or a retry timer fires; an attempt in progress when
+/// the server stops ends without a record and is retried after the next start.
 pub(crate) async fn run_queue(
     deliverer: Arc<Deliverer>,
     store: Arc<Store>,
-    mut stopped: watch::Receiver<bool>,
+    stopped: watch::Receiver<bool>,
 ) {
-    let mut committed = store.subscribe();
+    run_queue_with(deliverer, store, stopped, || {}).await;
+}
+
+async fn run_queue_with(
+    deliverer: Arc<Deliverer>,
+    store: Arc<Store>,
+    mut stopped: watch::Receiver<bool>,
+    mut on_inspect: impl FnMut(),
+) {
+    let mut enqueued = store.subscribe_deliveries();
     let mut busy: HashSet<String> = HashSet::new();
     let mut attempts: JoinSet<String> = JoinSet::new();
     loop {
-        committed.borrow_and_update();
+        if *stopped.borrow() {
+            break;
+        }
+        enqueued.borrow_and_update();
+        on_inspect();
         let queue = {
             let store = store.clone();
             tokio::task::spawn_blocking(move || store.deliveries()).await
@@ -434,7 +448,7 @@ pub(crate) async fn run_queue(
                     busy.remove(&target);
                 }
             }
-            changed = committed.changed() => {
+            changed = enqueued.changed() => {
                 if changed.is_err() {
                     break;
                 }
@@ -760,5 +774,127 @@ mod tests {
         assert_eq!(error_message("plain"), Some(("plain".into(), None)));
         assert_eq!(error_message(""), None);
         assert_eq!(truncate("é".repeat(600)).chars().count(), MAX_ERROR + 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_queue_wakes_only_on_enqueues_attempt_completions_retries_and_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use hc_inbox_proto::{Address, AnswerRequest, Op, PublishRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_hc = dir.path().join("hc");
+        let fail_flag = dir.path().join("fail_once");
+        std::fs::write(&fail_flag, "1").unwrap();
+        std::fs::write(
+            &fake_hc,
+            format!(
+                "#!/bin/sh\nif [ -f '{0}' ]; then rm -f '{0}'; echo busy >&2; exit 1; fi\nexit 0\n",
+                fail_flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Arc::new(Store::open(&dir.path().join("inbox.redb")).unwrap());
+        let mut deliverer = Deliverer::new(&Config {
+            hc: Some(fake_hc),
+            hc_bot: Some("/usr/bin/false".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        deliverer.set_timing(DeliveryTiming {
+            backoff: Duration::from_millis(60),
+            max_backoff: Duration::from_millis(200),
+            attempts: 3,
+            timeout: Duration::from_secs(5),
+        });
+
+        let inspections = Arc::new(AtomicUsize::new(0));
+        let (stop, stopped) = watch::channel(false);
+        let worker = tokio::spawn({
+            let deliverer = Arc::new(deliverer);
+            let store = store.clone();
+            let inspections = inspections.clone();
+            async move {
+                run_queue_with(deliverer, store, stopped, move || {
+                    inspections.fetch_add(1, Ordering::SeqCst);
+                })
+                .await;
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while inspections.load(Ordering::SeqCst) < 1 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        for n in 0..3 {
+            let (msg, _) = store
+                .publish(PublishRequest {
+                    title: format!("notice {n}"),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .patch(&msg.id, 1, vec![Op::SetTitle(format!("edited {n}"))])
+                .unwrap();
+            store
+                .answer(
+                    &msg.id,
+                    AnswerRequest {
+                        dismiss: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        store.purge(Timestamp::MAX).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            inspections.load(Ordering::SeqCst),
+            1,
+            "unrelated commits must not wake the delivery worker"
+        );
+
+        let (msg, _) = store
+            .publish(PublishRequest {
+                title: "deliver me".into(),
+                subscribers: vec![Address::new(AddressKind::Hc, "t1")],
+                ..Default::default()
+            })
+            .unwrap();
+        while !store.deliveries().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        store
+            .publish(PublishRequest {
+                title: "another notice".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert_eq!(
+            store.get(&msg.id).unwrap().history.len(),
+            3,
+            "created + failed attempt + succeeded retry"
+        );
+        assert_eq!(
+            inspections.load(Ordering::SeqCst),
+            5,
+            "startup + enqueue + first attempt done + retry timer + second attempt done"
+        );
+
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

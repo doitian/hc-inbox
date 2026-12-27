@@ -3,14 +3,16 @@
 //! and deletes everything up to `n` when the server answers `{"ack":n}` after saving. Text
 //! `ping` is answered `pong`. Without `ack`, each text frame is an item.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
-use tokio::time::{Instant, Interval, MissedTickBehavior};
+use tokio::time::{Instant, Sleep};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -29,9 +31,10 @@ const MAX_FRAME: usize = WEBHOOK_BODY * 6 + (64 << 10);
 pub(super) struct Connection {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     ack: bool,
-    ping: Interval,
-    silence: std::time::Duration,
+    ping_interval: Duration,
+    silence: Duration,
     heard: Instant,
+    timer: Pin<Box<Sleep>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,14 +78,17 @@ impl Connection {
         )
         .await
         .map_err(describe)?;
-        let mut ping = tokio::time::interval_at(Instant::now() + timing.ping, timing.ping);
-        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let now = Instant::now();
+        let timer = Box::pin(tokio::time::sleep_until(
+            now + timing.ping.min(timing.silence),
+        ));
         Ok(Self {
             socket,
             ack,
-            ping,
+            ping_interval: timing.ping,
             silence: timing.silence,
-            heard: Instant::now(),
+            heard: now,
+            timer,
         })
     }
 
@@ -90,24 +96,33 @@ impl Connection {
         loop {
             let message = tokio::select! {
                 message = self.socket.next() => message,
-                _ = self.ping.tick() => {
+                _ = &mut self.timer => {
+                    let now = Instant::now();
+                    let silence_at = self.heard + self.silence;
+                    if now >= silence_at {
+                        bail!("no answer for {:?}", self.silence);
+                    }
                     let ping = if self.ack {
                         Message::text("ping")
                     } else {
                         Message::Ping(Default::default())
                     };
                     self.socket.send(ping).await?;
+                    let next_ping = Instant::now() + self.ping_interval;
+                    self.timer.as_mut().reset(next_ping.min(silence_at));
                     continue;
-                }
-                _ = tokio::time::sleep_until(self.heard + self.silence) => {
-                    bail!("no answer for {:?}", self.silence);
                 }
             };
             let Some(message) = message else {
                 return Ok(None);
             };
-            self.heard = Instant::now();
-            let text = match message? {
+            let message = message?;
+            let now = Instant::now();
+            self.heard = now;
+            self.timer
+                .as_mut()
+                .reset(now + self.ping_interval.min(self.silence));
+            let text = match message {
                 Message::Text(text) => text.as_str().to_string(),
                 Message::Binary(bytes) if !self.ack => String::from_utf8_lossy(&bytes).into_owned(),
                 Message::Close(_) => return Ok(None),

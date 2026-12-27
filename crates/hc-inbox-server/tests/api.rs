@@ -1102,3 +1102,117 @@ async fn omit_payload_and_event_filters_narrow_lists_and_streams() {
 
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_keep_alive_runs_on_tcp_only() {
+    let dir = tempfile::Builder::new().prefix("hci").tempdir().unwrap();
+    let cfg = config(&dir);
+    let mut server = Server::bind(&cfg).await.unwrap();
+    server.set_shutdown_grace(Duration::from_millis(300));
+    server.set_tcp_sse_keep_alive(Duration::from_millis(100));
+    let socket = server.socket_path().to_path_buf();
+    let tcp = server.tcp_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.run(async {
+        let _ = stopped.await;
+    }));
+
+    let mut local_stream = hc_inbox_proto::local::connect(&socket).await.unwrap();
+    local_stream
+        .write_all(b"GET /v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+
+    let mut tcp_stream = tokio::net::TcpStream::connect(tcp).await.unwrap();
+    tcp_stream
+        .write_all(
+            format!(
+                "GET /v1/events HTTP/1.1\r\nHost: {tcp}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    async fn read_headers(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "closed before headers");
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf);
+            if let Some(pos) = text.find("\r\n\r\n") {
+                return (text[..pos].to_owned(), text[pos + 4..].to_owned());
+            }
+        }
+    }
+
+    let (local_headers, local_rest) = read_headers(&mut local_stream).await;
+    assert!(local_headers.starts_with("HTTP/1.1 200"), "{local_headers}");
+    assert!(
+        local_rest.is_empty(),
+        "unexpected initial bytes on local stream: {local_rest:?}"
+    );
+
+    let (tcp_headers, mut tcp_body) = read_headers(&mut tcp_stream).await;
+    assert!(tcp_headers.starts_with("HTTP/1.1 200"), "{tcp_headers}");
+
+    // TCP should receive a keep-alive comment while idle.
+    let mut chunk = [0u8; 1024];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !tcp_body.contains(":\n\n") && !tcp_body.contains(": ") {
+        assert!(
+            Instant::now() < deadline,
+            "expected SSE keep-alive on TCP, got: {tcp_body:?}"
+        );
+        let n = timeout(Duration::from_secs(2), tcp_stream.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "TCP stream closed early");
+        tcp_body.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+
+    // Local stream must remain completely silent while idle (no keep-alive wakeups).
+    let idle_read = timeout(Duration::from_millis(350), local_stream.read(&mut chunk)).await;
+    assert!(
+        idle_read.is_err(),
+        "local SSE stream sent unexpected idle bytes: {:?}",
+        idle_read.map(|r| r.map(|n| String::from_utf8_lossy(&chunk[..n]).into_owned()))
+    );
+
+    // Live events still arrive promptly on both listeners.
+    let client = Client::new(Endpoint::Local(socket));
+    client.publish(&titled("live event")).await.unwrap();
+
+    let mut local_body = String::new();
+    while !local_body.contains("\"title\":\"live event\"") {
+        let n = timeout(Duration::from_secs(2), local_stream.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        local_body.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+    while !tcp_body.contains("\"title\":\"live event\"") {
+        let n = timeout(Duration::from_secs(2), tcp_stream.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        tcp_body.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+
+    drop(local_stream);
+    drop(tcp_stream);
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the server stops")
+        .unwrap()
+        .unwrap();
+}

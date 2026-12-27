@@ -104,7 +104,9 @@ Each stream event carries `seq`, live `counts`, and a tagged body (`kind` is `"m
 sends only new events; `Last-Event-ID` takes precedence over `after`, since a reconnecting client resends both.
 `events` filters by comma-separated event names (`created`, `updated`, `forwarded`, `answered`, `replied`, `linear`,
 `delivered`, `purged`); `status`, `subscriber`, `source` and `message` filter on the message after the change (a
-`purged` event matches when `status`, `subscriber` and `source` are unset and `message` is unset or in `ids`). On
+`purged` event matches when `status`, `subscriber` and `source` are unset and `message` is unset or in `ids`). Over
+TCP, `/v1/events` sends an SSE keep-alive comment every 60 seconds; local Unix-socket and named-pipe streams send none
+because the kernel signals peer disconnect directly. On
 shutdown the streams end, and connections still open after a few seconds (a client that stopped reading) are closed.
 `payload` is kept as the exact JSON text it arrived as, so large numbers keep every digit. Events send it with the
 whitespace between tokens removed, so each event is a single SSE `data` line; clients accept CR, LF and CRLF line
@@ -333,8 +335,8 @@ text frame, a raw line, a non-JSON webhook body) is kept as a JSON string. A web
 label. Lines and SSE events over 1 MiB are skipped; webhook frames may be up to six times the worker's 512 KiB body
 limit, which a fully escaped body needs. Nothing is acknowledged before it is saved: a webhook frame that can't be
 decoded is saved whole, and an item whose message the store refuses is saved again with the feed's source as its title
-and its text as its body. Connecting times out after 30 seconds. Websocket feeds are pinged every 30 seconds (text
-`ping` with `ack`, a ping frame without) and reconnected after 75 seconds of silence.
+and its text as its body. Connecting times out after 30 seconds. Websocket feeds are pinged after 30 seconds of silence
+(text `ping` with `ack`, a ping frame without) and reconnected after 75 seconds of silence.
 
 ## hc-inbox-webhook and its protocol
 
@@ -854,8 +856,9 @@ since, so a notification never shows a revision its method didn't match or a wai
 wait is measured on the wall clock, since it may have begun before the server started; the interval starts when a
 method is invoked and is measured on the monotonic clock, so neither a clock change nor the time spent preparing a
 notification shortens it. One notification is prepared or sent at a time. The task wakes at the next time a message
-becomes due or the interval ends, and stops reading the log or starting notifications once the
-server stops. The messages already pending when the server starts wait from their `updated` time, and since what was
+becomes due or the interval ends (re-checking the wall clock at least once a minute while a message waits for
+`notify_after`, so a machine sleep cannot delay it indefinitely), and stops reading the log or starting notifications
+once the server stops. The messages already pending when the server starts wait from their `updated` time, and since what was
 told before is not kept, those that have waited long enough are told of again. Each notification is
 tried once with a 30-second limit, and a failure is logged; a method doesn't start one while its last is still
 running, so a slow command never piles up. A command's stdin is written while its output is read, and
