@@ -43,6 +43,15 @@ fn parse_env(text: &str) -> Result<(String, String), String> {
     }
 }
 
+/// Cap async worker threads for a local single-user daemon; disk I/O runs on `spawn_blocking`.
+const MAX_WORKER_THREADS: usize = 2;
+
+fn worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|cpus| cpus.get().min(MAX_WORKER_THREADS))
+        .unwrap_or(MAX_WORKER_THREADS)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     for (name, value) in &args.env {
@@ -52,6 +61,7 @@ fn main() -> Result<()> {
     match args.command {
         Some(Command::Service { action }) => service::run(action, args.config.as_deref()),
         None => tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads())
             .enable_all()
             .build()?
             .block_on(serve(args.config, args.log_file)),
@@ -126,4 +136,15 @@ fn terminated() -> Result<impl Future<Output = ()>> {
             _ = stop => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_worker_threads_are_bounded() {
+        let workers = worker_threads();
+        assert!((1..=MAX_WORKER_THREADS).contains(&workers), "{workers}");
+    }
 }
