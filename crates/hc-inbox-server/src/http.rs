@@ -11,7 +11,6 @@ use axum::response::sse::{self, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::Stream;
 use hc_inbox_proto::{
     AnswerRequest, ErrorBody, Event, EventsQuery, Health, HealthQuery, LinearRequest, ListQuery,
     ListResponse, Message, PatchRequest, PublishRequest, ReplyRequest, json,
@@ -31,6 +30,8 @@ pub struct AppState {
     pub linear: Option<Arc<Linear>>,
     /// Turns true when the server shuts down, which ends the event streams.
     pub shutdown: watch::Receiver<bool>,
+    /// SSE keep-alive comment interval; `None` on local IPC listeners.
+    pub sse_keep_alive: Option<Duration>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -311,7 +312,7 @@ async fn events(
     State(state): State<AppState>,
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
-) -> Result<Sse<impl Stream<Item = Result<sse::Event, Infallible>>>, ApiError> {
+) -> Result<Response, ApiError> {
     let filter = query
         .into_filter()
         .map_err(|reason| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, reason))?;
@@ -330,6 +331,23 @@ async fn events(
         'stream: loop {
             if *shutdown.borrow() {
                 break;
+            }
+            if committed.borrow().last_seq <= last {
+                let target = last;
+                let next = async {
+                    committed
+                        .wait_for(|state| state.last_seq > target)
+                        .await
+                        .is_ok()
+                };
+                let stop = async { shutdown.wait_for(|stop| *stop).await.map(|_| ()) };
+                tokio::select! {
+                    more = next => if !more { break },
+                    _ = stop => break,
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
             }
             let reader = store.clone();
             let after = last;
@@ -358,26 +376,20 @@ async fn events(
                 } else {
                     event
                 };
-                yield Ok(to_sse(&event));
+                yield Ok::<_, Infallible>(to_sse(&event));
             }
             if caught_up {
                 last = last.max(newest);
-                let target = last;
-                let next = async {
-                    committed
-                        .wait_for(|state| state.last_seq > target)
-                        .await
-                        .is_ok()
-                };
-                let stop = async { shutdown.wait_for(|stop| *stop).await.map(|_| ()) };
-                tokio::select! {
-                    more = next => if !more { break },
-                    _ = stop => break,
-                }
             }
         }
     };
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    let sse = Sse::new(stream);
+    Ok(match state.sse_keep_alive {
+        Some(interval) => sse
+            .keep_alive(KeepAlive::new().interval(interval))
+            .into_response(),
+        None => sse.into_response(),
+    })
 }
 
 /// Sends the event as one `data` line: a payload keeps the whitespace it was published with,
@@ -388,4 +400,108 @@ fn to_sse(event: &Event) -> sse::Event {
         .id(event.seq.to_string())
         .event(event.event_name())
         .data(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::StreamExt as _;
+
+    use super::*;
+
+    fn state(store: Arc<Store>, shutdown: watch::Receiver<bool>) -> AppState {
+        AppState {
+            store,
+            linear: None,
+            shutdown,
+            sse_keep_alive: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn events_skips_database_read_when_no_new_events_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("inbox.redb")).unwrap());
+        store
+            .publish(PublishRequest {
+                title: "before".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.last_seq(), 1);
+        assert_eq!(store.events_reads(), 0);
+
+        let (stop, shutdown) = watch::channel(false);
+
+        let response = events(
+            State(state(store.clone(), shutdown.clone())),
+            Query(EventsQuery::default()),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let mut live = response.into_body().into_data_stream();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), live.next())
+                .await
+                .is_err(),
+            "no event or keep-alive while idle"
+        );
+        assert_eq!(store.events_reads(), 0);
+
+        let response = events(
+            State(state(store.clone(), shutdown.clone())),
+            Query(EventsQuery {
+                after: Some(1),
+                ..Default::default()
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let mut caught_up = response.into_body().into_data_stream();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), caught_up.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.events_reads(), 0);
+
+        store
+            .publish(PublishRequest {
+                title: "after".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let chunk = tokio::time::timeout(Duration::from_secs(2), live.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(text.contains("id: 2\n"), "{text}");
+        assert!(text.contains("\"title\":\"after\""), "{text}");
+        assert_eq!(store.events_reads(), 1);
+
+        let response = events(
+            State(state(store.clone(), shutdown)),
+            Query(EventsQuery {
+                after: Some(0),
+                ..Default::default()
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let mut replay = response.into_body().into_data_stream();
+        let chunk = tokio::time::timeout(Duration::from_secs(2), replay.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(text.contains("id: 1\n"), "{text}");
+        assert_eq!(store.events_reads(), 2);
+
+        stop.send_replace(true);
+    }
 }

@@ -41,6 +41,9 @@ const PUSHOVER_URL: usize = 512;
 const MAX_COMMAND_TEXT: usize = 8 * 1024;
 /// How long one notification may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest sleep before re-checking the wall clock for a pending `notify_after` wait, so a
+/// machine sleep cannot delay a due notification indefinitely.
+const MAX_WALL_CLOCK_WAIT: Duration = Duration::from_secs(60);
 
 const STDIN: &str = "stdin";
 const TITLE: &str = "title";
@@ -581,6 +584,20 @@ impl Tracker {
             }
         }
     }
+
+    /// Caps wall-clock `notify_after` waits to `max_wait` without waking before the shared
+    /// monotonic interval ends.
+    fn sleep_deadline(&self, wake: Instant, clock: Instant, max_wait: Duration) -> Instant {
+        let interval_end = self
+            .last
+            .map(|last| later(last, self.timing.interval))
+            .filter(|&end| end > clock);
+        let earliest = interval_end.map_or(wake, |end| wake.max(end));
+        let cap = clock
+            .checked_add(max_wait)
+            .map_or(earliest, |cap| interval_end.map_or(cap, |end| cap.max(end)));
+        earliest.min(cap)
+    }
 }
 
 /// Reads at most a batch of the events after `seq` into the tracker and returns whether it caught up. Only a purge
@@ -654,7 +671,26 @@ pub(crate) async fn run(
     notifiers: Vec<Arc<Notifier>>,
     start: Start,
     store: Arc<Store>,
+    stopped: watch::Receiver<bool>,
+) -> usize {
+    run_with(
+        notifiers,
+        start,
+        store,
+        stopped,
+        Timestamp::now,
+        MAX_WALL_CLOCK_WAIT,
+    )
+    .await
+}
+
+async fn run_with(
+    notifiers: Vec<Arc<Notifier>>,
+    start: Start,
+    store: Arc<Store>,
     mut stopped: watch::Receiver<bool>,
+    now_fn: fn() -> Timestamp,
+    max_wall_clock_wait: Duration,
 ) -> usize {
     let Start {
         mut seq,
@@ -664,8 +700,10 @@ pub(crate) async fn run(
     let mut sends = JoinSet::new();
     let mut sending: HashMap<tokio::task::Id, usize> = HashMap::new();
     let mut started = 0;
+    let mut force_follow = false;
     'run: loop {
-        loop {
+        while force_follow || committed.borrow().last_seq > seq {
+            force_follow = false;
             if *stopped.borrow() {
                 break 'run;
             }
@@ -686,8 +724,8 @@ pub(crate) async fn run(
                 _ = stopped.wait_for(|stop| *stop) => break 'run,
             };
             match caught_up {
-                Ok(true) => break,
-                Ok(false) => {}
+                Ok(true) => {}
+                Ok(false) => force_follow = true,
                 Err(err) => {
                     tracing::error!("notifications stopped: read events: {err}");
                     break 'run;
@@ -698,7 +736,7 @@ pub(crate) async fn run(
             break;
         }
 
-        let (now, clock) = (Timestamp::now(), Instant::now());
+        let (now, clock) = (now_fn(), Instant::now());
         let mut wake: Option<Instant> = None;
         if sending.is_empty() {
             match tracker.pick(now, clock) {
@@ -708,7 +746,9 @@ pub(crate) async fn run(
                     sending.insert(task.id(), index);
                     started += 1;
                 }
-                Some(Err(at)) => wake = Some(at),
+                Some(Err(at)) => {
+                    wake = Some(tracker.sleep_deadline(at, clock, max_wall_clock_wait));
+                }
                 None => {}
             }
         }
@@ -730,7 +770,12 @@ pub(crate) async fn run(
                 };
                 let index = sending.remove(&id);
                 match (done, index) {
-                    (Some(done), _) => tracker.finish(done),
+                    (Some(done), _) => {
+                        if done.attempted.is_none() {
+                            force_follow = true;
+                        }
+                        tracker.finish(done);
+                    }
                     (None, Some(index)) => tracker.finish(Done {
                         index,
                         attempted: Some(Instant::now()),
@@ -1460,5 +1505,127 @@ mod tests {
         assert_eq!(crate::Config::default().notify_timing(), Timing::default());
         assert!(toml::from_str::<crate::Config>("notify_after = \"-5m\"").is_err());
         assert!(toml::from_str::<crate::Config>("notify_after = \"soon\"").is_err());
+    }
+
+    #[test]
+    fn wall_clock_waits_are_capped_without_shortening_monotonic_intervals() {
+        let base = Instant::now();
+        let max_wait = Duration::from_secs(60);
+        let mut tracker = tracker();
+
+        assert_eq!(
+            tracker.sleep_deadline(base + Duration::from_secs(15 * 60), base, max_wait),
+            base + max_wait
+        );
+        assert_eq!(
+            tracker.sleep_deadline(base + Duration::from_secs(10), base, max_wait),
+            base + Duration::from_secs(10)
+        );
+
+        tracker.last = Some(base);
+        let interval_end = base + Duration::from_secs(5 * 60);
+        assert_eq!(
+            tracker.sleep_deadline(interval_end, base, max_wait),
+            interval_end,
+            "monotonic interval waits are not woken early"
+        );
+        assert_eq!(
+            tracker.sleep_deadline(base + Duration::from_secs(2 * 60), base, max_wait),
+            interval_end,
+            "wall-clock waits before interval end wait until the interval ends"
+        );
+        assert_eq!(
+            tracker.sleep_deadline(base + Duration::from_secs(15 * 60), base, max_wait),
+            interval_end,
+            "wall-clock waits past interval end wake once the interval ends"
+        );
+        assert_eq!(
+            tracker.sleep_deadline(
+                interval_end + Duration::from_secs(10 * 60),
+                interval_end,
+                max_wait
+            ),
+            interval_end + max_wait,
+            "once the interval has elapsed, long wall-clock waits are capped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_loop_skips_redundant_reads_and_recovers_after_clock_jump() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        static CLOCK_SECS: AtomicI64 = AtomicI64::new(0);
+        fn fake_now() -> Timestamp {
+            Timestamp::from_second(CLOCK_SECS.load(Ordering::SeqCst)).unwrap()
+        }
+
+        let (dir, store) = store();
+        let initial = publish(&store, "before sleep");
+        CLOCK_SECS.store(initial.updated.as_second(), Ordering::SeqCst);
+
+        let notifiers = vec![shell(dir.path(), "cat >> DIR/out; printf '\\n' >> DIR/out")];
+        let timing = Timing {
+            after: SignedDuration::from_mins(15),
+            interval: SignedDuration::ZERO,
+        };
+        let begin = start(&notifiers, timing, &store).unwrap();
+        assert_eq!(store.events_reads(), 0);
+
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(run_with(
+            notifiers,
+            begin,
+            store.clone(),
+            stopped,
+            fake_now,
+            Duration::from_millis(40),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!dir.path().join("out").exists());
+        assert_eq!(
+            store.events_reads(),
+            0,
+            "startup and wall-clock recheck timers must not read the events table"
+        );
+
+        // Simulate waking from a 20-minute sleep where monotonic time barely moved.
+        CLOCK_SECS.fetch_add(20 * 60, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dir.path().join("out").exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for recovery");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            store.events_reads(),
+            0,
+            "completing a send without new commits must not read the events table"
+        );
+
+        publish(&store, "after wake");
+        CLOCK_SECS.fetch_add(20 * 60, Ordering::SeqCst);
+        let lines = || {
+            std::fs::read_to_string(dir.path().join("out"))
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lines() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for second notification"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(store.events_reads(), 1);
+
+        stop.send_replace(true);
+        let started = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(started, 2);
     }
 }

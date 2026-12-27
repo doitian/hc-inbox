@@ -48,6 +48,8 @@ pub use store::Store;
 
 /// How long shutdown waits for open connections before closing them.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How often `/v1/events` sends an SSE keep-alive comment on the TCP listener.
+pub const TCP_SSE_KEEP_ALIVE: Duration = Duration::from_secs(60);
 
 #[cfg(unix)]
 type LocalListener = UnixListener;
@@ -63,6 +65,7 @@ pub struct Server {
     local: LocalListener,
     tcp: Option<(TcpListener, Arc<str>)>,
     shutdown_grace: Duration,
+    tcp_sse_keep_alive: Duration,
     feeds: Vec<feed::Feed>,
     net: Option<feed::Net>,
     feed_timing: FeedTiming,
@@ -141,6 +144,7 @@ impl Server {
             local,
             tcp,
             shutdown_grace: SHUTDOWN_GRACE,
+            tcp_sse_keep_alive: TCP_SSE_KEEP_ALIVE,
             feeds,
             net,
             feed_timing: FeedTiming::default(),
@@ -164,6 +168,10 @@ impl Server {
 
     pub fn set_shutdown_grace(&mut self, grace: Duration) {
         self.shutdown_grace = grace;
+    }
+
+    pub fn set_tcp_sse_keep_alive(&mut self, interval: Duration) {
+        self.tcp_sse_keep_alive = interval;
     }
 
     pub fn set_feed_timing(&mut self, timing: FeedTiming) {
@@ -209,10 +217,23 @@ impl Server {
             self.retention,
             stopped.clone(),
         ));
-        let app = http::router(http::AppState {
-            store: self.store,
-            linear: self.linear,
+        let local_app = http::router(http::AppState {
+            store: self.store.clone(),
+            linear: self.linear.clone(),
             shutdown: stopped.clone(),
+            sse_keep_alive: None,
+        });
+        let tcp_server = self.tcp.map(|(listener, token)| {
+            let app = http::require_token(
+                http::router(http::AppState {
+                    store: self.store,
+                    linear: self.linear,
+                    shutdown: stopped.clone(),
+                    sse_keep_alive: Some(self.tcp_sse_keep_alive),
+                }),
+                token,
+            );
+            (listener, app)
         });
         tokio::spawn(async move {
             shutdown.await;
@@ -221,17 +242,11 @@ impl Server {
 
         let grace = self.shutdown_grace;
         let tcp = async {
-            if let Some((listener, token)) = self.tcp {
-                serve(
-                    listener,
-                    http::require_token(app.clone(), token),
-                    stopped.clone(),
-                    grace,
-                )
-                .await;
+            if let Some((listener, app)) = tcp_server {
+                serve(listener, app, stopped.clone(), grace).await;
             }
         };
-        tokio::join!(serve(self.local, app.clone(), stopped.clone(), grace), tcp);
+        tokio::join!(serve(self.local, local_app, stopped.clone(), grace), tcp);
         while feeds.join_next().await.is_some() {}
         if let Err(err) = deliveries.await {
             tracing::error!("deliveries: {err}");

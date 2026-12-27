@@ -7,6 +7,8 @@ use std::ops::Bound;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Context as _;
 use hc_inbox_proto::{
@@ -164,6 +166,9 @@ pub struct Store {
     db: Database,
     write_state: Mutex<StoreState>,
     state: watch::Sender<StoreState>,
+    deliveries: watch::Sender<u64>,
+    #[cfg(test)]
+    events_reads: AtomicUsize,
     now: fn() -> Timestamp,
     rules: Vec<Rule>,
 }
@@ -196,6 +201,9 @@ impl Store {
             db,
             write_state: Mutex::new(initial),
             state: watch::Sender::new(initial),
+            deliveries: watch::Sender::new(0),
+            #[cfg(test)]
+            events_reads: AtomicUsize::new(0),
             now: Timestamp::now,
             rules: Vec::new(),
         })
@@ -209,6 +217,16 @@ impl Store {
     /// Follows the store's committed sequence number and live counts.
     pub fn subscribe(&self) -> watch::Receiver<StoreState> {
         self.state.subscribe()
+    }
+
+    /// Follows the counter bumped whenever new deliveries are queued.
+    pub fn subscribe_deliveries(&self) -> watch::Receiver<u64> {
+        self.deliveries.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn events_reads(&self) -> usize {
+        self.events_reads.load(Ordering::SeqCst)
     }
 
     pub fn state(&self) -> StoreState {
@@ -906,6 +924,8 @@ impl Store {
     /// A purge may have removed the events up to it, so a reader that got fewer than `limit` has seen everything up
     /// to that number and goes on from there.
     pub fn events_since(&self, after: u64, limit: usize) -> Result<(Vec<Event>, u64)> {
+        #[cfg(test)]
+        self.events_reads.fetch_add(1, Ordering::SeqCst);
         let txn = self.db.begin_read()?;
         let events = txn.open_table(EVENTS)?;
         let mut found = Vec::new();
@@ -1095,6 +1115,7 @@ impl Store {
         next_counts.add_message(message);
         let previous_status = old.map(|m| m.status).filter(|&prev| prev != message.status);
 
+        let enqueued = !deliveries.is_empty();
         let seq = {
             txn.open_table(MESSAGES)?
                 .insert(message.id.as_str(), serde_json::to_vec(message)?.as_slice())?;
@@ -1105,9 +1126,11 @@ impl Store {
             }
             index.insert(index_key(message), ())?;
 
-            let mut queue = txn.open_table(DELIVERIES)?;
-            for (key, delivery) in (last_key(&queue)? + 1..).zip(deliveries) {
-                queue.insert(key, serde_json::to_vec(&delivery)?.as_slice())?;
+            if enqueued {
+                let mut queue = txn.open_table(DELIVERIES)?;
+                for (key, delivery) in (last_key(&queue)? + 1..).zip(deliveries) {
+                    queue.insert(key, serde_json::to_vec(&delivery)?.as_slice())?;
+                }
             }
 
             let mut events = txn.open_table(EVENTS)?;
@@ -1135,6 +1158,9 @@ impl Store {
         };
         *write_state = updated;
         self.state.send_replace(updated);
+        if enqueued {
+            self.deliveries.send_modify(|count| *count += 1);
+        }
         Ok(())
     }
 }
@@ -2882,5 +2908,70 @@ mod tests {
         assert_eq!(reply.original_sender, None);
         assert_eq!(reply.resolution, None);
         assert!(reply.linear.as_ref().unwrap().linked);
+    }
+
+    #[test]
+    fn delivery_wakeup_fires_only_when_deliveries_are_queued() {
+        let (_dir, store) = store();
+        let mut enqueued = store.subscribe_deliveries();
+
+        let notice = publish(&store, "user only");
+        assert!(!enqueued.has_changed().unwrap());
+
+        store
+            .patch(&notice.id, 1, vec![Op::SetTitle("edited".into())])
+            .unwrap();
+        assert!(!enqueued.has_changed().unwrap());
+
+        store
+            .answer(
+                &notice.id,
+                AnswerRequest {
+                    dismiss: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!enqueued.has_changed().unwrap());
+
+        assert_eq!(store.purge(Timestamp::MAX).unwrap(), 1);
+        assert!(!enqueued.has_changed().unwrap());
+
+        let (sent, _) = store
+            .publish(PublishRequest {
+                title: "to terminal".into(),
+                subscribers: vec![Address::new(AddressKind::Hc, "t1")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(enqueued.has_changed().unwrap());
+        enqueued.borrow_and_update();
+
+        let seq = store.deliveries().unwrap()[0].seq;
+        store
+            .record_attempt(
+                seq,
+                Outcome::Failed {
+                    error: "busy".into(),
+                    retry_at: Some(Timestamp::now()),
+                },
+            )
+            .unwrap();
+        assert!(!enqueued.has_changed().unwrap());
+
+        store.record_attempt(seq, Outcome::Delivered).unwrap();
+        assert!(!enqueued.has_changed().unwrap());
+
+        store
+            .patch(
+                &sent.id,
+                sent.version,
+                vec![Op::Forward {
+                    to: vec![Address::new(AddressKind::Hc, "t2")],
+                    note: None,
+                }],
+            )
+            .unwrap();
+        assert!(enqueued.has_changed().unwrap());
     }
 }
