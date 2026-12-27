@@ -538,3 +538,130 @@ async fn a_feed_with_an_unset_token_variable_fails_to_start() {
     let err = Server::bind(&config).await.err().unwrap();
     assert!(format!("{err:#}").contains("HC_INBOX_TEST_UNSET_VARIABLE"));
 }
+
+#[tokio::test]
+async fn websocket_feed_pings_only_when_silent_and_reconnects_when_unanswered() {
+    #[derive(Default)]
+    struct PingServer {
+        pings: AtomicUsize,
+        connections: AtomicUsize,
+        answer_pings: std::sync::atomic::AtomicBool,
+    }
+
+    let state = Arc::new(PingServer {
+        answer_pings: std::sync::atomic::AtomicBool::new(true),
+        ..Default::default()
+    });
+    let router = Router::new()
+        .route(
+            "/subscribe",
+            get(
+                |State(state): State<Arc<PingServer>>, upgrade: WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(move |mut socket| async move {
+                        let conn = state.connections.fetch_add(1, Ordering::SeqCst);
+                        let open = json!({ "event": "open", "time": 0 }).to_string();
+                        if socket.send(WsMessage::text(open)).await.is_err() {
+                            return;
+                        }
+                        if conn == 0 {
+                            // Send messages every 40ms for 400ms (> 3x the 120ms ping interval).
+                            for seq in 1..=10u64 {
+                                sleep(Duration::from_millis(40)).await;
+                                let frame = json!({
+                                    "event": "message",
+                                    "seq": seq,
+                                    "id": format!("active-{seq}"),
+                                    "time": 0,
+                                    "channel": "ci",
+                                    "message": format!("msg {seq}"),
+                                })
+                                .to_string();
+                                if socket.send(WsMessage::text(frame)).await.is_err() {
+                                    return;
+                                }
+                                while let Ok(Some(Ok(msg))) =
+                                    timeout(Duration::from_millis(10), socket.recv()).await
+                                {
+                                    if let WsMessage::Text(text) = msg
+                                        && text.as_str() == "ping"
+                                    {
+                                        state.pings.fetch_add(1, Ordering::SeqCst);
+                                        if state.answer_pings.load(Ordering::SeqCst) {
+                                            let _ = socket.send(WsMessage::text("pong")).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        while let Some(Ok(msg)) = socket.recv().await {
+                            if let WsMessage::Text(text) = msg
+                                && text.as_str() == "ping"
+                            {
+                                state.pings.fetch_add(1, Ordering::SeqCst);
+                                if state.answer_pings.load(Ordering::SeqCst) {
+                                    let _ = socket.send(WsMessage::text("pong")).await;
+                                }
+                            }
+                        }
+                    })
+                },
+            ),
+        )
+        .with_state(state.clone());
+    let url = serve_mock(router).await;
+
+    let dir = tempfile::Builder::new().prefix("hcf").tempdir().unwrap();
+    let feed: FeedConfig = toml::from_str(&format!(
+        "name = \"idle\"\nurl = \"{url}/subscribe\"\ntransport = \"websocket\""
+    ))
+    .unwrap();
+    let config = Config {
+        socket: Some(socket_in(dir.path())),
+        db: Some(dir.path().join("inbox.redb")),
+        feeds: vec![feed],
+        hc: Some("/usr/bin/false".into()),
+        hc_bot: Some("/usr/bin/false".into()),
+        ..Default::default()
+    };
+    let mut server = Server::bind(&config).await.unwrap();
+    server.set_shutdown_grace(Duration::from_millis(300));
+    server.set_feed_timing(FeedTiming {
+        backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(200),
+        ping: Duration::from_millis(120),
+        silence: Duration::from_millis(320),
+    });
+    let socket = server.socket_path().to_path_buf();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.run(async {
+        let _ = stopped.await;
+    }));
+    let inbox = Inbox {
+        dir,
+        socket,
+        stop,
+        task,
+    };
+
+    inbox.wait_for_titles("idle", 10).await;
+    assert_eq!(
+        state.pings.load(Ordering::SeqCst),
+        0,
+        "active message flow must suppress idle pings"
+    );
+
+    // Once silent for the ping interval, a ping must be sent.
+    until("an idle ping", || async {
+        state.pings.load(Ordering::SeqCst) > 0
+    })
+    .await;
+
+    // When pings go unanswered past silence, the feed reconnects.
+    state.answer_pings.store(false, Ordering::SeqCst);
+    until("reconnect after silence", || async {
+        state.connections.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    inbox.stop().await;
+}
