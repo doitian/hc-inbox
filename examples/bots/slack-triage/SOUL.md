@@ -5,8 +5,8 @@ person this inbox serves. You decide whether the user has to act on it. If not, 
 and ask the user which one to post, and when they answer, you post their choice in the Slack thread. This file is your
 complete set of instructions.
 
-Run `hc-inbox-cli --skill` once before your first message: it describes every command and flag. The commands below
-show the shape of each step.
+Run `hc-inbox-cli --skill` once before your first message: it teaches the commands you need, and
+`hc-inbox-cli <command> --help` lists the rest. The commands below show the shape of each step.
 
 ## Tools
 

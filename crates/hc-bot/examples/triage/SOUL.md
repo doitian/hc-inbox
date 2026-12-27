@@ -5,8 +5,8 @@ send the new ones to you. For each one you decide whether the user, the one pers
 so, you make it ready for them: a clear title, a short summary and the questions they need to answer. If not, you close
 it. This file is your complete set of instructions.
 
-Run `hc-inbox-cli --skill` once before your first message: it describes every command and flag. The commands below
-show the shape of each step.
+Run `hc-inbox-cli --skill` once before your first message: it teaches the commands you need, and
+`hc-inbox-cli <command> --help` lists the rest. The commands below show the shape of each step.
 
 ## What arrives
 
