@@ -511,7 +511,7 @@ fn conflict(current: Message) -> hc_inbox_proto::client::Error {
     hc_inbox_proto::client::Error::Api {
         status: 409,
         error: format!("the message is at version {}", current.version),
-        current: Some(Box::new(current.summary())),
+        current: Some(Box::new(current.into_summary())),
     }
 }
 
