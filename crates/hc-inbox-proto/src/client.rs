@@ -2,13 +2,14 @@
 //! [`blocking::Client`] runs it on its own single-threaded runtime.
 
 use std::io;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
-use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
-use hyper::{Method, Request};
+use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST};
+use hyper::{Method, Request, Response, Version};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -65,14 +66,20 @@ impl Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+const MAX_IDLE_CONNECTIONS: usize = 4;
+
 #[derive(Debug, Clone)]
 pub struct Client {
     endpoint: Endpoint,
+    pool: Arc<Mutex<Vec<http1::SendRequest<Full<Bytes>>>>>,
 }
 
 impl Client {
     pub fn new(endpoint: Endpoint) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            pool: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     /// See [`Endpoint::from_env`].
@@ -168,8 +175,16 @@ impl Client {
             format!("/v1/events?{query}")
         };
         let request = self.request(Method::GET, &path, None)?;
+        let mut sender = self.connect().await?;
+        let response = sender.send_request(request).await?;
+        let status = response.status();
+        let body = response.into_body();
+        if !status.is_success() {
+            let bytes = body.collect().await?.to_bytes();
+            return Err(error_from(status.as_u16(), &bytes));
+        }
         Ok(EventStream {
-            body: self.send(request).await?,
+            body,
             parser: SseParser::default(),
         })
     }
@@ -180,9 +195,28 @@ impl Client {
         path: &str,
         body: Option<&impl Serialize>,
     ) -> Result<T> {
-        let body = body.map(serde_json::to_vec).transpose()?;
-        let request = self.request(method, path, body)?;
-        let bytes = self.send(request).await?.collect().await?.to_bytes();
+        let body = body.map(serde_json::to_vec).transpose()?.map(Bytes::from);
+        let (mut sender, reused) = self.checkout().await?;
+        let request = self.request(method.clone(), path, body.clone())?;
+        let response = match sender.send_request(request).await {
+            Ok(response) => response,
+            Err(err) if reused && is_reusable_connection_error(&err) => {
+                drop(sender);
+                sender = self.connect().await?;
+                let request = self.request(method, path, body)?;
+                sender.send_request(request).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let status = response.status();
+        let keep_alive = should_keep_alive(&response);
+        let bytes = response.into_body().collect().await?.to_bytes();
+        if keep_alive {
+            self.checkin(sender);
+        }
+        if !status.is_success() {
+            return Err(error_from(status.as_u16(), &bytes));
+        }
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -190,7 +224,7 @@ impl Client {
         &self,
         method: Method,
         path: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
     ) -> Result<Request<Full<Bytes>>> {
         let host = match &self.endpoint {
             Endpoint::Tcp { authority, .. } => authority.as_str(),
@@ -210,39 +244,100 @@ impl Client {
         let body = match body {
             Some(body) => {
                 builder = builder.header(CONTENT_TYPE, "application/json");
-                Full::new(Bytes::from(body))
+                Full::new(body)
             }
             None => Full::default(),
         };
         Ok(builder.body(body)?)
     }
 
-    async fn send(&self, request: Request<Full<Bytes>>) -> Result<Incoming> {
+    async fn connect(&self) -> Result<http1::SendRequest<Full<Bytes>>> {
         let connect_error = |source| Error::Connect {
             endpoint: self.endpoint.to_string(),
             source,
         };
-        let mut sender = match &self.endpoint {
+        match &self.endpoint {
             Endpoint::Local(path) => {
                 let stream = crate::local::connect(path).await.map_err(connect_error)?;
-                handshake(stream).await?
+                handshake(stream).await
             }
             Endpoint::Tcp { authority, .. } => {
                 let stream = TcpStream::connect(authority.as_str())
                     .await
                     .map_err(connect_error)?;
-                handshake(stream).await?
+                handshake(stream).await
             }
-        };
-        let response = sender.send_request(request).await?;
-        let status = response.status();
-        let body = response.into_body();
-        if !status.is_success() {
-            let bytes = body.collect().await?.to_bytes();
-            return Err(error_from(status.as_u16(), &bytes));
         }
-        Ok(body)
     }
+
+    async fn checkout(&self) -> Result<(http1::SendRequest<Full<Bytes>>, bool)> {
+        while let Some(mut sender) = self.take_idle() {
+            if sender.is_closed() {
+                continue;
+            }
+            if sender.ready().await.is_ok() {
+                return Ok((sender, true));
+            }
+        }
+        Ok((self.connect().await?, false))
+    }
+
+    fn take_idle(&self) -> Option<http1::SendRequest<Full<Bytes>>> {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    }
+
+    fn checkin(&self, sender: http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|conn| !conn.is_closed());
+        if pool.len() < MAX_IDLE_CONNECTIONS {
+            pool.push(sender);
+        }
+    }
+}
+
+fn should_keep_alive<B>(response: &Response<B>) -> bool {
+    let mut has_close = false;
+    let mut has_keep_alive = false;
+    for value in response.headers().get_all(CONNECTION) {
+        if let Ok(text) = value.to_str() {
+            for token in text.split(',') {
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("close") {
+                    has_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    has_keep_alive = true;
+                }
+            }
+        }
+    }
+    if has_close {
+        return false;
+    }
+    response.version() >= Version::HTTP_11 || has_keep_alive
+}
+
+fn is_reusable_connection_error(err: &hyper::Error) -> bool {
+    if err.is_closed() || err.is_incomplete_message() || err.is_canceled() {
+        return true;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            return matches!(
+                io_err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::NotConnected
+            );
+        }
+        source = cause.source();
+    }
+    false
 }
 
 async fn handshake<S>(stream: S) -> Result<http1::SendRequest<Full<Bytes>>>
@@ -479,7 +574,63 @@ pub mod blocking {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
     use super::*;
+
+    const HEALTH_JSON: &str =
+        r#"{"version":"test","last_seq":0,"counts":{"new":0,"triage":0,"pending":0,"done":0}}"#;
+
+    async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| val.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    async fn write_json_response<S: AsyncWrite + Unpin>(
+        stream: &mut S,
+        status: &str,
+        extra_headers: &str,
+        body: &str,
+    ) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{extra_headers}\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
 
     #[test]
     fn message_path_escapes_the_id() {
@@ -488,6 +639,313 @@ mod tests {
             "/v1/messages/msg_01J/answers"
         );
         assert_eq!(message_path("a/b c", ""), "/v1/messages/a%2Fb%20c");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn async_client_reuses_connection_and_reconnects_after_peer_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let close_first = Arc::new(Notify::new());
+        let first_closed = Arc::new(Notify::new());
+
+        let accepts_srv = accepts.clone();
+        let requests_srv = requests.clone();
+        let close_first_srv = close_first.clone();
+        let first_closed_srv = first_closed.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let requests_srv = requests_srv.clone();
+                let close_first_srv = close_first_srv.clone();
+                let first_closed_srv = first_closed_srv.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let req = if conn_id == 1 {
+                            tokio::select! {
+                                req = read_http_request(&mut stream) => req,
+                                _ = close_first_srv.notified() => {
+                                    drop(stream);
+                                    first_closed_srv.notify_one();
+                                    return;
+                                }
+                            }
+                        } else {
+                            read_http_request(&mut stream).await
+                        };
+                        let Some(req) = req else {
+                            return;
+                        };
+                        requests_srv.fetch_add(1, Ordering::SeqCst);
+                        if req.starts_with("GET /v1/messages/missing ") {
+                            write_json_response(
+                                &mut stream,
+                                "404 Not Found",
+                                "",
+                                r#"{"error":"not found"}"#,
+                            )
+                            .await;
+                        } else {
+                            write_json_response(&mut stream, "200 OK", "", HEALTH_JSON).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = Client::new(Endpoint::Tcp {
+            authority: addr.to_string(),
+            token: None,
+        });
+
+        for _ in 0..3 {
+            assert_eq!(client.health().await.unwrap().version, "test");
+        }
+        assert_eq!(client.get("missing").await.unwrap_err().status(), Some(404));
+        assert_eq!(client.health().await.unwrap().version, "test");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 5);
+
+        // Close the pooled connection from the server side; next request must transparently reconnect.
+        close_first.notify_one();
+        first_closed.notified().await;
+
+        assert_eq!(client.health().await.unwrap().version, "test");
+        assert_eq!(client.health().await.unwrap().version, "test");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 7);
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn client_respects_connection_close_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if read_http_request(&mut stream).await.is_some() {
+                        write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            "connection: close\r\n",
+                            HEALTH_JSON,
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+
+        let client = Client::new(Endpoint::Tcp {
+            authority: addr.to_string(),
+            token: None,
+        });
+        assert_eq!(client.health().await.unwrap().version, "test");
+        assert_eq!(client.health().await.unwrap().version, "test");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[test]
+    fn blocking_client_reuses_connection_and_reconnects_after_peer_close() {
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let close_first = Arc::new(Notify::new());
+        let first_closed = Arc::new(Notify::new());
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let accepts_srv = accepts.clone();
+        let requests_srv = requests.clone();
+        let close_first_srv = close_first.clone();
+        let first_closed_srv = first_closed.clone();
+        server_rt.spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let requests_srv = requests_srv.clone();
+                let close_first_srv = close_first_srv.clone();
+                let first_closed_srv = first_closed_srv.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let req = if conn_id == 1 {
+                            tokio::select! {
+                                req = read_http_request(&mut stream) => req,
+                                _ = close_first_srv.notified() => {
+                                    drop(stream);
+                                    first_closed_srv.notify_one();
+                                    return;
+                                }
+                            }
+                        } else {
+                            read_http_request(&mut stream).await
+                        };
+                        let Some(req) = req else {
+                            return;
+                        };
+                        requests_srv.fetch_add(1, Ordering::SeqCst);
+                        if req.starts_with("POST /v1/messages ") {
+                            assert!(req.contains("\"title\":\"after-close\""));
+                            let msg_json = r#"{"id":"msg_1","version":1,"status":"pending","source":"api","title":"after-close","body":"","created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z"}"#;
+                            write_json_response(&mut stream, "201 Created", "", msg_json).await;
+                        } else {
+                            write_json_response(&mut stream, "200 OK", "", HEALTH_JSON).await;
+                        }
+                    }
+                });
+            }
+        });
+        let addr = addr_rx.recv().unwrap();
+
+        let client = blocking::Client::new(Endpoint::Tcp {
+            authority: addr.to_string(),
+            token: None,
+        })
+        .unwrap();
+        assert_eq!(client.health().unwrap().version, "test");
+        assert_eq!(client.health().unwrap().version, "test");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        // Close connection #1 while blocking::Client's runtime is parked between calls.
+        close_first.notify_one();
+        server_rt.block_on(first_closed.notified());
+
+        let published = client
+            .publish(&PublishRequest {
+                title: "after-close".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(published.id, "msg_1");
+        assert_eq!(client.health().unwrap().version, "test");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unix_local_client_reuses_connection_and_reconnects() {
+        let dir = tempfile::Builder::new().prefix("hcip").tempdir().unwrap();
+        let sock_path = dir.path().join("test.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let close_first = Arc::new(Notify::new());
+        let first_closed = Arc::new(Notify::new());
+
+        let accepts_srv = accepts.clone();
+        let close_first_srv = close_first.clone();
+        let first_closed_srv = first_closed.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let close_first_srv = close_first_srv.clone();
+                let first_closed_srv = first_closed_srv.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let req = if conn_id == 1 {
+                            tokio::select! {
+                                req = read_http_request(&mut stream) => req,
+                                _ = close_first_srv.notified() => {
+                                    drop(stream);
+                                    first_closed_srv.notify_one();
+                                    return;
+                                }
+                            }
+                        } else {
+                            read_http_request(&mut stream).await
+                        };
+                        if req.is_none() {
+                            return;
+                        }
+                        write_json_response(&mut stream, "200 OK", "", HEALTH_JSON).await;
+                    }
+                });
+            }
+        });
+
+        let client = Client::new(Endpoint::Local(sock_path));
+        assert_eq!(client.health().await.unwrap().version, "test");
+        assert_eq!(client.health().await.unwrap().version, "test");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        close_first.notify_one();
+        first_closed.notified().await;
+
+        assert_eq!(client.health().await.unwrap().version, "test");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cloned_client_handles_concurrent_requests_without_blocking() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let second_arrived = Arc::new(Notify::new());
+        let accepts = Arc::new(AtomicUsize::new(0));
+
+        let second_srv = second_arrived.clone();
+        let accepts_srv = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let second_srv = second_srv.clone();
+                tokio::spawn(async move {
+                    if read_http_request(&mut stream).await.is_some() {
+                        if conn_id == 1 {
+                            second_srv.notified().await;
+                        } else {
+                            second_srv.notify_one();
+                        }
+                        write_json_response(&mut stream, "200 OK", "", HEALTH_JSON).await;
+                    }
+                });
+            }
+        });
+
+        let client = Client::new(Endpoint::Tcp {
+            authority: addr.to_string(),
+            token: None,
+        });
+        let cloned = client.clone();
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(client.health(), cloned.health())
+        })
+        .await
+        .expect("concurrent requests must not serialize on a single connection");
+        assert_eq!(a.unwrap().version, "test");
+        assert_eq!(b.unwrap().version, "test");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        server.abort();
     }
 
     /// Every instance of the pipe is taken until the server makes another 300ms later.
