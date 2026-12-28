@@ -36,15 +36,23 @@ that opens the database while the server holds it fails with "Database already o
 redb 4.3). So clients never read the file. Every client goes through the server's API, and the server pushes changes
 to them, which the TUI needs anyway.
 
-Tables: `messages` (id → message JSON), `by_status` (status, updated, id), `events` (seq → event), `idempotency`
-(publish key → message id), `feeds` (feed name → checkpoint), `feed_items` ((feed name, item id) → message id, for
-replay protection), `deliveries` (sequence number → a message or reply waiting to reach one address, for retries),
+Tables: `messages` (id → core message JSON, without `payload` and `history`), `message_payloads` (id → raw JSON
+payload text, written once on publish), `message_history` ((id, event seq) → history entry JSON, append-only per
+change and indexing each message's events), `by_status` ((status, updated, id), iterated in reverse for `O(limit)`
+lists and updated only when a message's status or update time changes), `events` (seq → event JSON without inline
+payloads, hydrated from `message_payloads` when requested), `purged_events` ((at, seq) → index of `purged` tombstone
+events for retention pruning), `idempotency` (publish key → message id), `feeds` (feed name → checkpoint),
+`feed_items` ((feed name, item id) → message id, for replay protection), `deliveries` (sequence number → delivery
+metadata waiting to reach one address, for retries), `delivery_bodies` (sequence number → exact JSON body to deliver),
+`deliveries_by_target` ((address, seq) → index to find each target's oldest queued delivery without reading bodies),
 `linear_tickets` (message id → tracked Linear ticket and comment/document ids), `linear_by_issue` (Linear issue id →
-message id), `meta` (schema
-version, the last event's sequence number once a [purge](#retention) removed events, and when the last purge ran). A change writes the
-message, its `by_status` entry and its event in one transaction; a feed item also writes its item id and the feed's
-checkpoint in that transaction. The server refuses to open a database with a schema version other than its own; until
-the first release an older one is not migrated, and the error says to move it aside.
+message id), `meta` (schema version, the last event's sequence number once a [purge](#retention) removed events, and
+when the last purge ran). A change writes the core message, its `by_status` entry (when its key changed), its
+`message_history` entries and its events in one transaction; a feed item also writes its item id and the feed's
+checkpoint in that transaction, and Linear completion updates the ticket, message, history, events and replies in one
+transaction. Opening an already-initialized database checks `meta` and loads counts in a read transaction. The server
+refuses to open a database with a schema version other than its own; until the first release an older one is not
+migrated, and the error says to move it aside.
 
 ## API
 
@@ -889,12 +897,15 @@ it reads the wall clock again, so a machine that slept past a purge's time purge
 `purge_interval` under a minute purges once a minute. A database that has never been purged is purged when the
 server starts.
 
-A purge is one write transaction. It removes each purged message, its `by_status` entry and its events (along with
-`purged` events from earlier purges older than `before`). It keeps the
+A purge is one write transaction. When neither `by_status` nor `purged_events` has entries older than `before`, it only
+records `last_purge` in `meta` without touching `events`. Otherwise it removes each purged message from `messages`,
+`message_payloads`, `message_history`, `by_status`, `linear_tickets` and `linear_by_issue`, deletes its exact event
+sequence numbers from `events` via `message_history`, and removes expired `purged` events via `purged_events` without
+scanning `events` or parsing payloads. It keeps the
 idempotency keys that name it, so a retry of its publish answers 410 rather than publishing it again; the feed item
 ids, so a feed that replays a purged item still has it dropped; and the deliveries still queued for it, which carry their own
 body and record their attempts without it. When at least one message is removed, the purge appends a `purged` event at
-`last + 1` carrying the purged ids and updated counts, and records that sequence number in
+`last + 1` carrying the purged ids and updated counts, indexes it in `purged_events`, and records that sequence number in
 `meta`, so a sequence number is never used twice even after that `purged` event itself ages out; the event stream and
 the notifier read from `events` and `meta` in one snapshot so live and reconnecting followers evict purged messages
 without polling. When the notifier sees a `purged` event it forgets those ids directly, and if a gap in sequence

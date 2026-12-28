@@ -425,32 +425,25 @@ async fn run_queue_with(
         }
         enqueued.borrow_and_update();
         on_inspect();
-        let queue = {
+        let now = Timestamp::now();
+        let due = {
             let store = store.clone();
-            tokio::task::spawn_blocking(move || store.deliveries()).await
+            let busy = busy.clone();
+            tokio::task::spawn_blocking(move || store.due_delivery_heads(now, &busy)).await
         };
-        let queue = match queue {
-            Ok(Ok(queue)) => queue,
+        let (ready, next_due) = match due {
+            Ok(Ok(result)) => result,
             Ok(Err(err)) => {
                 tracing::error!("read the delivery queue: {err}");
-                Vec::new()
+                (Vec::new(), None)
             }
             Err(err) => {
                 tracing::error!("delivery queue task failed: {err}");
-                Vec::new()
+                (Vec::new(), None)
             }
         };
-        let now = Timestamp::now();
-        let mut next_due: Option<Timestamp> = None;
-        for delivery in heads(queue) {
+        for delivery in ready {
             let target = delivery.to.to_string();
-            if busy.contains(&target) {
-                continue;
-            }
-            if delivery.due > now {
-                next_due = Some(next_due.map_or(delivery.due, |next| next.min(delivery.due)));
-                continue;
-            }
             busy.insert(target.clone());
             attempts.spawn(attempt(
                 deliverer.clone(),
@@ -487,15 +480,6 @@ async fn sleep(wait: Option<Duration>) {
         Some(wait) => tokio::time::sleep(wait).await,
         None => std::future::pending().await,
     }
-}
-
-/// The oldest delivery of each address.
-fn heads(queue: Vec<Delivery>) -> Vec<Delivery> {
-    let mut seen = HashSet::new();
-    queue
-        .into_iter()
-        .filter(|delivery| seen.insert(delivery.to.to_string()))
-        .collect()
 }
 
 async fn attempt(

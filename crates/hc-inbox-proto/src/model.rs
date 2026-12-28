@@ -480,9 +480,57 @@ impl Message {
     /// The message without its history, as lists and events carry it.
     pub fn summary(&self) -> Message {
         Message {
+            id: self.id.clone(),
+            version: self.version,
+            status: self.status,
+            source: self.source.clone(),
+            sender: self.sender.clone(),
+            subscribers: self.subscribers.clone(),
+            title: self.title.clone(),
+            body: self.body.clone(),
+            url: self.url.clone(),
+            payload: self.payload.clone(),
+            labels: self.labels.clone(),
+            questions: self.questions.clone(),
+            answers: self.answers.clone(),
+            review: self.review.clone(),
+            linear: self.linear.clone(),
+            notify_on_linear: self.notify_on_linear,
+            resolution: self.resolution,
             history: Vec::new(),
-            ..self.clone()
+            created: self.created,
+            updated: self.updated,
         }
+    }
+
+    pub fn summary_without_payload(&self) -> Message {
+        Message {
+            id: self.id.clone(),
+            version: self.version,
+            status: self.status,
+            source: self.source.clone(),
+            sender: self.sender.clone(),
+            subscribers: self.subscribers.clone(),
+            title: self.title.clone(),
+            body: self.body.clone(),
+            url: self.url.clone(),
+            payload: None,
+            labels: self.labels.clone(),
+            questions: self.questions.clone(),
+            answers: self.answers.clone(),
+            review: self.review.clone(),
+            linear: self.linear.clone(),
+            notify_on_linear: self.notify_on_linear,
+            resolution: self.resolution,
+            history: Vec::new(),
+            created: self.created,
+            updated: self.updated,
+        }
+    }
+
+    pub fn into_summary(mut self) -> Message {
+        self.history.clear();
+        self
     }
 
     pub fn without_payload(mut self) -> Self {
@@ -713,5 +761,38 @@ mod tests {
         message.record_answers(&[answer(&["Wait"])]).unwrap();
         message.record_answers(&[answer(&["Roll back"])]).unwrap();
         assert_eq!(message.answers, vec![answer(&["Roll back"])]);
+    }
+
+    #[test]
+    fn summary_helpers_clear_history_and_payload_as_requested() {
+        let mut message: Message = serde_json::from_value(serde_json::json!({
+            "id": "msg_x",
+            "version": 2,
+            "status": "pending",
+            "source": "api",
+            "title": "hello",
+            "history": [{ "at": "2026-01-02T03:04:05Z", "version": 1, "event": "created" }],
+            "created": "2026-01-02T03:04:05Z",
+            "updated": "2026-01-02T03:04:05Z"
+        }))
+        .unwrap();
+        message.payload = Some(Payload::from_json(r#"{"big":18446744073709551617}"#).unwrap());
+
+        let summary = message.summary();
+        assert!(summary.history.is_empty());
+        assert_eq!(
+            summary.payload.as_ref().unwrap().get(),
+            r#"{"big":18446744073709551617}"#
+        );
+
+        let no_payload = message.summary_without_payload();
+        assert!(no_payload.history.is_empty());
+        assert!(no_payload.payload.is_none());
+        assert_eq!(no_payload.title, "hello");
+
+        let owned = message.into_summary();
+        assert!(owned.history.is_empty());
+        assert!(owned.payload.is_some());
+        assert!(owned.without_payload().payload.is_none());
     }
 }
