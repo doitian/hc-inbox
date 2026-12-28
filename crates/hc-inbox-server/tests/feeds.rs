@@ -546,6 +546,7 @@ async fn websocket_feed_pings_only_when_silent_and_reconnects_when_unanswered() 
         pings: AtomicUsize,
         connections: AtomicUsize,
         answer_pings: std::sync::atomic::AtomicBool,
+        go_silent: std::sync::atomic::AtomicBool,
     }
 
     let state = Arc::new(PingServer {
@@ -564,9 +565,15 @@ async fn websocket_feed_pings_only_when_silent_and_reconnects_when_unanswered() 
                             return;
                         }
                         if conn == 0 {
-                            // Send messages every 40ms for 400ms (> 3x the 120ms ping interval).
-                            for seq in 1..=10u64 {
-                                sleep(Duration::from_millis(40)).await;
+                            // Keep sending messages faster than the 500ms ping interval until the
+                            // test checks that no idle pings fired and tells us to go silent.
+                            let mut seq = 0u64;
+                            while !state.go_silent.load(Ordering::SeqCst) {
+                                sleep(Duration::from_millis(80)).await;
+                                if state.go_silent.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                seq += 1;
                                 let frame = json!({
                                     "event": "message",
                                     "seq": seq,
@@ -628,8 +635,8 @@ async fn websocket_feed_pings_only_when_silent_and_reconnects_when_unanswered() 
     server.set_feed_timing(FeedTiming {
         backoff: Duration::from_millis(50),
         max_backoff: Duration::from_millis(200),
-        ping: Duration::from_millis(120),
-        silence: Duration::from_millis(320),
+        ping: Duration::from_millis(500),
+        silence: Duration::from_millis(1200),
     });
     let socket = server.socket_path().to_path_buf();
     let (stop, stopped) = oneshot::channel();
@@ -643,12 +650,15 @@ async fn websocket_feed_pings_only_when_silent_and_reconnects_when_unanswered() 
         task,
     };
 
+    // Wait for 10 messages (~900ms+, well past the 500ms ping interval) while the stream stays
+    // active, then check pings before letting the mock server go silent.
     inbox.wait_for_titles("idle", 10).await;
     assert_eq!(
         state.pings.load(Ordering::SeqCst),
         0,
         "active message flow must suppress idle pings"
     );
+    state.go_silent.store(true, Ordering::SeqCst);
 
     // Once silent for the ping interval, a ping must be sent.
     until("an idle ping", || async {

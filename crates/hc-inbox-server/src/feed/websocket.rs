@@ -95,6 +95,7 @@ impl Connection {
     pub(super) async fn next(&mut self) -> Result<Option<Item>> {
         loop {
             let message = tokio::select! {
+                biased;
                 message = self.socket.next() => message,
                 _ = &mut self.timer => {
                     let now = Instant::now();
