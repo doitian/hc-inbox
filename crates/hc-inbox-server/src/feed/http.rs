@@ -499,6 +499,19 @@ mod tests {
     }
 
     #[test]
+    fn ndjson_cursors_survive_unpaired_surrogate_in_unrelated_field() {
+        let items = ndjson(
+            Some("/seq"),
+            false,
+            br#"{"seq":"m1","b":"cut \ud83d"}
+"#,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id.as_deref(), Some("m1"));
+        assert_eq!(items[0].checkpoint.as_deref(), Some("m1"));
+    }
+
+    #[test]
     fn sse_events_carry_their_own_id_and_the_last_one() {
         let mut framing = Framing::Sse(SseParser::new(MAX_ITEM).resuming("0"));
         let mut ready = VecDeque::new();

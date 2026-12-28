@@ -336,7 +336,8 @@ impl<'a> JsonParser<'a> {
                 loop {
                     let (key_token, has_escape) = self.scan_string_token()?;
                     let matches_key = if has_escape {
-                        serde_json::from_str::<String>(key_token).ok()? == head.as_ref()
+                        serde_json::from_str::<String>(key_token)
+                            .is_ok_and(|key| key == head.as_ref())
                     } else {
                         &key_token[1..key_token.len() - 1] == head.as_ref()
                     };
@@ -558,10 +559,20 @@ impl<'a> JsonParser<'a> {
                 b'\\' => {
                     has_escape = true;
                     self.pos += 1;
-                    if self.pos >= self.bytes.len() {
-                        return None;
+                    match self.peek()? {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            self.pos += 1;
+                        }
+                        b'u' => {
+                            self.pos += 1;
+                            let hex = self.bytes.get(self.pos..self.pos + 4)?;
+                            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                                return None;
+                            }
+                            self.pos += 4;
+                        }
+                        _ => return None,
                     }
-                    self.pos += 1;
                 }
                 0x00..=0x1f => return None,
                 _ => self.pos += 1,
@@ -573,18 +584,14 @@ impl<'a> JsonParser<'a> {
     fn parse_string(&mut self) -> Option<String> {
         let (token, has_escape) = self.scan_string_token()?;
         if has_escape {
-            serde_json::from_str(token).ok()
+            Some(serde_json::from_str(token).unwrap_or_else(|_| token.to_owned()))
         } else {
             Some(token[1..token.len() - 1].to_owned())
         }
     }
 
     fn validate_string_token(&mut self) -> Option<&'a str> {
-        let (token, has_escape) = self.scan_string_token()?;
-        if has_escape {
-            serde_json::from_str::<String>(token).ok()?;
-        }
-        Some(token)
+        self.scan_string_token().map(|(token, _)| token)
     }
 
     fn scan_number_token(&mut self) -> Option<&'a str> {
@@ -763,11 +770,52 @@ mod tests {
             r#"{"a":1e}"#,
             r#"{"a":1} trailing"#,
             "\"raw\nnewline\"",
-            r#""\uD800""#,
+            r#""\a""#,
+            r#""\u123""#,
+            r#""\uGGGG""#,
         ] {
             assert!(parse_exact_context(bad).is_none(), "{bad:?}");
             assert!(pointer_raw(bad, "/a").is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn unpaired_surrogate_in_unrelated_field_does_not_break_templates_or_pointers() {
+        let text = r#"{"\ud83d":"bad-key","id":"m1","a":"T","b":"cut \ud83d"}"#;
+        assert_eq!(pointer_raw(text, "/id"), Some(Some(r#""m1""#)));
+        assert_eq!(pointer_raw(text, "/a"), Some(Some(r#""T""#)));
+        assert_eq!(
+            exact_text(text),
+            serde_json::json!({
+                r#""\ud83d""#: "bad-key",
+                "id": "m1",
+                "a": "T",
+                "b": r#""cut \ud83d""#,
+            })
+        );
+
+        let config: FeedConfig = toml::from_str(
+            r#"
+            name = "hooks"
+            url = "http://127.0.0.1:1"
+            transport = "raw"
+            title_template = "{{ a }}"
+            url_template = "https://x.example/{{ id }}"
+            "#,
+        )
+        .unwrap();
+        let templates = Templates::new(&config).unwrap();
+        let ctx = templates.context(text, true);
+        assert_eq!(
+            templates
+                .render(TITLE, ctx.as_ref(), "feed:hooks")
+                .as_deref(),
+            Some("T")
+        );
+        assert_eq!(
+            templates.render(URL, ctx.as_ref(), "feed:hooks").as_deref(),
+            Some("https://x.example/m1")
+        );
     }
 
     #[test]

@@ -143,7 +143,8 @@ fn web_link(text: &str) -> Option<String> {
 }
 
 /// The value at `pointer`, else the whole item: a string as it is, anything else
-/// pretty-printed with every digit kept.
+/// pretty-printed with string escapes decoded (falling back to raw pretty-printing when
+/// `serde_json::Value` cannot represent the slice, such as numbers beyond `f64`).
 fn pick_body(text: &str, trimmed: &str, is_json: bool, pointer: Option<&str>) -> String {
     if !is_json {
         return text.to_string();
@@ -156,7 +157,10 @@ fn pick_body(text: &str, trimmed: &str, is_json: bool, pointer: Option<&str>) ->
     {
         return unescaped;
     }
-    json::pretty(raw)
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
+        Err(_) => json::pretty(raw),
+    }
 }
 
 #[cfg(test)]
@@ -421,5 +425,44 @@ mod tests {
         assert_eq!(id.as_deref(), Some("18446744073709551617"));
         assert_eq!(req.title, "18446744073709551617");
         assert_eq!(req.payload.unwrap().get(), deep);
+    }
+
+    #[test]
+    fn unpaired_surrogate_in_unrelated_field_keeps_id_title_and_templates() {
+        let text = r#"{"id":"m1","a":"T","b":"cut \ud83d"}"#;
+
+        let pointers = feed("id = \"/id\"\ntitle = \"/a\"");
+        let (req, id) = request(&pointers, text);
+        assert_eq!(id.as_deref(), Some("m1"));
+        assert_eq!(req.title, "T");
+
+        let templated = feed(
+            "id = \"/id\"\n\
+             title_template = \"{{ a }}\"\n\
+             url_template = \"https://x.example/{{ id }}\"",
+        );
+        let (req, id) = request(&templated, text);
+        assert_eq!(id.as_deref(), Some("m1"));
+        assert_eq!(req.title, "T");
+        assert_eq!(req.url.as_deref(), Some("https://x.example/m1"));
+
+        assert_eq!(pointer_text(text, "/a").as_deref(), Some("T"));
+        assert_eq!(pointer_text(text, "/b"), None);
+    }
+
+    #[test]
+    fn pretty_printed_object_body_decodes_unicode_and_slash_escapes() {
+        let text = r#"{"id":"m1","a":"T","c":"\u4e2d\u6587 https:\/\/x.example","nested":{"link":"https:\/\/y.example\/\u4e2d"}}"#;
+        let default_body = feed("title = \"/a\"");
+        let (req, _) = request(&default_body, text);
+        assert!(
+            req.body.contains(r#""c": "中文 https://x.example""#),
+            "{}",
+            req.body
+        );
+
+        let pointed = feed("title = \"/a\"\nbody = \"/nested\"");
+        let (req, _) = request(&pointed, text);
+        assert_eq!(req.body, "{\n  \"link\": \"https://y.example/中\"\n}");
     }
 }
