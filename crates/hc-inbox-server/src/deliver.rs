@@ -3,6 +3,7 @@
 //! The queue is the `deliveries` table, so nothing is lost across a restart. Deliveries to one address go one at a
 //! time and in order, so a bot hears of a message before the user's reply to it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::future::Future;
@@ -159,8 +160,7 @@ impl Deliverer {
         let address = delivery.to.address.as_deref().unwrap_or_default();
         match delivery.to.kind {
             AddressKind::Hc => {
-                let text =
-                    terminal::inbox_line(&typed(&delivery.body, &delivery.message, delivery.reply));
+                let text = typed_inbox_line(&delivery.body, &delivery.message, delivery.reply);
                 let mut command = Command::new(&self.hc);
                 command.args(["send", "--json", "--", address, &text]);
                 run(command, None).await
@@ -171,11 +171,8 @@ impl Deliverer {
                 if let Some(hc) = &self.hc_for_bot {
                     command.env(HC_ENV, hc);
                 }
-                run(
-                    command,
-                    Some(&typed(&delivery.body, &delivery.message, delivery.reply)),
-                )
-                .await
+                let body = typed(&delivery.body, &delivery.message, delivery.reply);
+                run(command, Some(&body)).await
             }
             AddressKind::Http => self.post(address, delivery).await.map(|()| None),
             AddressKind::User => Ok(None),
@@ -316,9 +313,14 @@ fn error_message(stderr: &str) -> Option<(String, Option<String>)> {
     Some((truncate(message), text("kind")))
 }
 
-/// Whether `json` fits in an inbox line, measured as it is typed: escaped, with its prefix.
-fn fits(json: &str) -> bool {
-    terminal::inbox_line(json).len() <= MAX_TYPED
+fn fit_or_format(json: Cow<'_, str>, as_inbox_line: bool) -> Option<Cow<'_, str>> {
+    if as_inbox_line {
+        terminal::inbox_line_bounded(&json, MAX_TYPED).map(Cow::Owned)
+    } else if terminal::inbox_line_fits(&json, MAX_TYPED) {
+        Some(json)
+    } else {
+        None
+    }
 }
 
 /// The JSON to type into a terminal, so its inbox line fits in [`MAX_TYPED`]. `body` itself when it fits; else marked
@@ -326,9 +328,23 @@ fn fits(json: &str) -> bool {
 /// (a long title, question or answer), only the keys that identify it: the receiver fetches the rest. The keys are
 /// read as raw JSON, so a payload that only decodes as raw JSON (a number beyond `f64`) can't lose them, and the
 /// message's id (`in_reply_to` for a reply) is always kept.
-fn typed(body: &str, message: &str, reply: bool) -> String {
-    if fits(body) {
-        return body.to_owned();
+fn typed<'a>(body: &'a str, message: &str, reply: bool) -> Cow<'a, str> {
+    typed_delivery(body, message, reply, false)
+}
+
+/// Like [`typed`], returning the formatted inbox line directly so `hc` deliveries don't format twice.
+fn typed_inbox_line(body: &str, message: &str, reply: bool) -> String {
+    typed_delivery(body, message, reply, true).into_owned()
+}
+
+fn typed_delivery<'a>(
+    body: &'a str,
+    message: &str,
+    reply: bool,
+    as_inbox_line: bool,
+) -> Cow<'a, str> {
+    if let Some(ready) = fit_or_format(Cow::Borrowed(body), as_inbox_line) {
+        return ready;
     }
     let mut fields: BTreeMap<String, Box<RawValue>> =
         serde_json::from_str(body).unwrap_or_default();
@@ -337,10 +353,8 @@ fn typed(body: &str, message: &str, reply: bool) -> String {
     fields
         .entry(id.into())
         .or_insert_with(|| serde_json::value::to_raw_value(message).expect("a string serializes"));
-    let truncated = || raw("true");
-    let mut shortened = fields.clone();
     for key in ["body", "text"] {
-        if let Some(value) = shortened.get_mut(key)
+        if let Some(value) = fields.get_mut(key)
             && let Ok(mut text) = serde_json::from_str::<String>(value.get())
             && let Some((cut, _)) = text.char_indices().nth(MAX_TYPED_FIELD)
         {
@@ -349,20 +363,28 @@ fn typed(body: &str, message: &str, reply: bool) -> String {
             *value = serde_json::value::to_raw_value(&text).expect("a string serializes");
         }
     }
-    shortened.insert("truncated".into(), truncated());
-    let shortened = serde_json::to_string(&shortened).expect("raw JSON serializes");
-    if fits(&shortened) {
-        return shortened;
+    fields.insert("truncated".into(), raw("true"));
+    let shortened = serde_json::to_string(&fields).expect("raw JSON serializes");
+    if let Some(ready) = fit_or_format(Cow::Owned(shortened), as_inbox_line) {
+        return ready;
     }
     let mut envelope: BTreeMap<String, Box<RawValue>> = fields
         .into_iter()
-        .filter(|(key, value)| ENVELOPE_KEYS.contains(&key.as_str()) && fits(value.get()))
+        .filter(|(key, value)| {
+            ENVELOPE_KEYS.contains(&key.as_str())
+                && terminal::inbox_line_fits(value.get(), MAX_TYPED)
+        })
         .collect();
     envelope
         .entry(id.into())
         .or_insert_with(|| serde_json::value::to_raw_value(message).expect("a string serializes"));
-    envelope.insert("truncated".into(), truncated());
-    serde_json::to_string(&envelope).expect("raw JSON serializes")
+    envelope.insert("truncated".into(), raw("true"));
+    let envelope = serde_json::to_string(&envelope).expect("raw JSON serializes");
+    if as_inbox_line {
+        Cow::Owned(terminal::inbox_line(&envelope))
+    } else {
+        Cow::Owned(envelope)
+    }
 }
 
 fn raw(json: &str) -> Box<RawValue> {
@@ -691,6 +713,55 @@ mod tests {
                 true
             ))),
             serde_json::json!({ "in_reply_to": "msg_9", "truncated": true })
+        );
+    }
+
+    #[test]
+    fn typed_inbox_line_matches_typed_at_exact_limit_and_truncation_tiers() {
+        let overhead = terminal::INBOX_PREFIX.len() + r#"{"id":"msg_1","t":""}"#.len();
+        let exact = format!(
+            r#"{{"id":"msg_1","t":"{}"}}"#,
+            "a".repeat(MAX_TYPED - overhead)
+        );
+        assert_eq!(terminal::inbox_line(&exact).len(), MAX_TYPED);
+        assert_eq!(typed(&exact, "msg_1", false), exact);
+        assert_eq!(
+            typed_inbox_line(&exact, "msg_1", false),
+            terminal::inbox_line(&exact)
+        );
+
+        let one_over = format!(
+            r#"{{"id":"msg_1","t":"{}"}}"#,
+            "a".repeat(MAX_TYPED - overhead + 1)
+        );
+        assert_eq!(
+            typed_inbox_line(&one_over, "msg_1", false),
+            terminal::inbox_line(&typed(&one_over, "msg_1", false))
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&typed(&one_over, "msg_1", false)).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({ "id": "msg_1", "truncated": true })
+        );
+
+        let escaped_over = format!(
+            r#"{{"id":"msg_1","t":"{}"}}"#,
+            "<".repeat((MAX_TYPED - overhead) / 6 + 1)
+        );
+        assert!(escaped_over.len() < MAX_TYPED);
+        assert!(terminal::inbox_line(&escaped_over).len() > MAX_TYPED);
+        let line = typed_inbox_line(&escaped_over, "msg_1", false);
+        assert!(line.len() <= MAX_TYPED);
+        assert_eq!(
+            line,
+            terminal::inbox_line(&typed(&escaped_over, "msg_1", false))
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(line.strip_prefix(terminal::INBOX_PREFIX).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({ "id": "msg_1", "truncated": true })
         );
     }
 
