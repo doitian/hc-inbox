@@ -1,29 +1,48 @@
 //! JSON text helpers.
 
+use std::borrow::Cow;
+
+/// Drops the whitespace between JSON tokens, borrowing `json` without allocating when it is
+/// already compact. Strings can't hold raw whitespace other than spaces and tabs, which stay,
+/// so every value, including each digit of a number, is kept.
+pub fn compact_cow(json: &str) -> Cow<'_, str> {
+    let bytes = json.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut out: Option<String> = None;
+    let mut copy_from = 0;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            let buf = out.get_or_insert_with(|| String::with_capacity(json.len()));
+            buf.push_str(&json[copy_from..i]);
+            copy_from = i + 1;
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&json[copy_from..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(json),
+    }
+}
+
 /// Drops the whitespace between JSON tokens. Strings can't hold raw whitespace other than
 /// spaces and tabs, which stay, so every value, including each digit of a number, is kept.
 pub fn compact(json: &str) -> String {
-    let mut compact = String::with_capacity(json.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for c in json.chars() {
-        if in_string {
-            compact.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-            compact.push(c);
-        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
-            compact.push(c);
-        }
-    }
-    compact
+    compact_cow(json).into_owned()
 }
 
 /// How many times longer than its compact form [`pretty`] lets JSON grow.
@@ -93,7 +112,9 @@ pub fn pretty(json: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{compact, pretty};
+    use std::borrow::Cow;
+
+    use super::{compact, compact_cow, pretty};
 
     #[test]
     fn pretty_indents_and_keeps_every_value() {
@@ -138,5 +159,17 @@ mod tests {
         let original: serde_json::Value = serde_json::from_str(json).unwrap();
         let reparsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
         assert_eq!(original, reparsed);
+    }
+
+    #[test]
+    fn compact_cow_borrows_already_compact_json() {
+        let already = r#"{"a b":[18446744073709551617,"hello \"world\" \t"],"u":"é🚀"}"#;
+        assert!(matches!(compact_cow(already), Cow::Borrowed(s) if s == already));
+
+        let spaced = "{\n  \"a b\": [1, 2]\n}";
+        assert!(matches!(
+            compact_cow(spaced),
+            Cow::Owned(s) if s == r#"{"a b":[1,2]}"#
+        ));
     }
 }

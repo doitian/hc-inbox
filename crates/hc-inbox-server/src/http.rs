@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,8 +13,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hc_inbox_proto::{
-    AnswerRequest, ErrorBody, Event, EventsQuery, Health, HealthQuery, LinearRequest, ListQuery,
-    ListResponse, Message, PatchRequest, PublishRequest, ReplyRequest, json,
+    AnswerRequest, ErrorBody, Event, EventBody, EventsQuery, Health, HealthQuery, LinearRequest,
+    ListQuery, ListResponse, Message, PatchRequest, Payload, PublishRequest, ReplyRequest, json,
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
@@ -376,7 +377,7 @@ async fn events(
                 } else {
                     event
                 };
-                yield Ok::<_, Infallible>(to_sse(&event));
+                yield Ok::<_, Infallible>(to_sse(event));
             }
             if caught_up {
                 last = last.max(newest);
@@ -393,9 +394,16 @@ async fn events(
 }
 
 /// Sends the event as one `data` line: a payload keeps the whitespace it was published with,
-/// and SSE would split its CR and LF into separate lines.
-fn to_sse(event: &Event) -> sse::Event {
-    let data = json::compact(&serde_json::to_string(event).expect("an event always serializes"));
+/// and SSE would split its CR and LF into separate lines. All other fields serialize compactly
+/// via `serde_json::to_string`, so only a non-compact payload needs compacting.
+fn to_sse(mut event: Event) -> sse::Event {
+    if let EventBody::Message { message, .. } = &mut event.body
+        && let Some(payload) = &mut message.payload
+        && let Cow::Owned(compacted) = json::compact_cow(payload.get())
+    {
+        *payload = Payload::from_json(compacted).expect("compacted JSON stays valid");
+    }
+    let data = serde_json::to_string(&event).expect("an event always serializes");
     sse::Event::default()
         .id(event.seq.to_string())
         .event(event.event_name())
@@ -502,6 +510,71 @@ mod tests {
         assert!(text.contains("id: 1\n"), "{text}");
         assert_eq!(store.events_reads(), 2);
 
+        stop.send_replace(true);
+    }
+
+    #[tokio::test]
+    async fn sse_events_compact_multiline_payloads_and_keep_compact_ones_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("inbox.redb")).unwrap());
+        let multiline = Payload::from_json(
+            "{\r\n  \"msg\": \"hello world\",\n  \"big\": 18446744073709551617\n}",
+        )
+        .unwrap();
+        store
+            .publish(PublishRequest {
+                title: "pretty payload".into(),
+                payload: Some(multiline),
+                ..Default::default()
+            })
+            .unwrap();
+        let already_compact =
+            Payload::from_json(r#"{"msg":"hello world","big":18446744073709551618}"#).unwrap();
+        store
+            .publish(PublishRequest {
+                title: "compact payload".into(),
+                payload: Some(already_compact),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (stop, shutdown) = watch::channel(false);
+        let response = events(
+            State(state(store, shutdown)),
+            Query(EventsQuery {
+                after: Some(0),
+                ..Default::default()
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+
+        let mut parser = hc_inbox_proto::sse::SseParser::default();
+        let mut decoded = Vec::new();
+        while decoded.len() < 2 {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            parser.push(&chunk);
+            while let Some(ev) = parser.next_event() {
+                assert!(!ev.data.contains('\n') && !ev.data.contains('\r'));
+                decoded.push(ev.data);
+            }
+        }
+        assert!(
+            decoded[0].contains(r#""payload":{"msg":"hello world","big":18446744073709551617}"#),
+            "{}",
+            decoded[0]
+        );
+        assert!(
+            decoded[1].contains(r#""payload":{"msg":"hello world","big":18446744073709551618}"#),
+            "{}",
+            decoded[1]
+        );
         stop.send_replace(true);
     }
 }
