@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -24,8 +24,21 @@ pub struct Config {
     pub cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gopass: Vec<GopassEnv>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<Session>,
+}
+
+/// One `[[gopass]]` entry in `bot.toml`: reads a gopass secret and exports its first line (when `password` names an
+/// environment variable) and any key-value fields listed in `map` (`gopass_field = "ENV_VAR"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GopassEnv {
+    pub entry: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub map: BTreeMap<String, String>,
 }
 
 /// `[session]` in `bot.toml`: the arguments that start the agent in a session named by hc-bot and that resume it,
@@ -174,6 +187,9 @@ impl Config {
             bail!("command is empty");
         }
         self.env.keys().try_for_each(|key| validate_env(key))?;
+        for gopass in &self.gopass {
+            gopass.validate()?;
+        }
         if let Some(session) = &self.session
             && !session.resume.is_empty()
         {
@@ -255,6 +271,41 @@ impl Config {
         }
         let agent = self.builtin()?;
         (self.session_flag().is_none() && self.print_flag().is_none()).then(|| agent.session())
+    }
+}
+
+impl GopassEnv {
+    pub fn validate(&self) -> Result<()> {
+        if self.entry.trim().is_empty() {
+            bail!("gopass.entry is empty");
+        }
+        if self.password.is_none() && self.map.is_empty() {
+            bail!(
+                "gopass entry {:?} sets neither password nor map",
+                self.entry
+            );
+        }
+        let mut targets = BTreeSet::new();
+        if let Some(var) = &self.password {
+            validate_env(var)?;
+            targets.insert(var.as_str());
+        }
+        for (field, var) in &self.map {
+            if field.trim().is_empty() {
+                bail!(
+                    "gopass entry {:?} has an empty field name in map",
+                    self.entry
+                );
+            }
+            validate_env(var)?;
+            if !targets.insert(var.as_str()) {
+                bail!(
+                    "gopass entry {:?} maps multiple fields to environment variable {var:?}",
+                    self.entry
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -597,6 +648,7 @@ mod tests {
             command: vec!["claude".into(), "--permission-mode".into(), "auto".into()],
             cwd: None,
             env: BTreeMap::new(),
+            gopass: Vec::new(),
             session: None,
         };
         let text = toml::to_string(&config).unwrap();
@@ -675,6 +727,7 @@ mod tests {
                 command: command.iter().map(|arg| arg.to_string()).collect(),
                 cwd: None,
                 env: BTreeMap::new(),
+                gopass: Vec::new(),
                 session: None,
             };
             assert_eq!(config.session_flag(), Some(flag), "{command:?}");
@@ -689,6 +742,7 @@ mod tests {
                 command: command.iter().map(|arg| arg.to_string()).collect(),
                 cwd: None,
                 env: BTreeMap::new(),
+                gopass: Vec::new(),
                 session: None,
             };
             assert!(config.print_flag().is_some(), "{agent}: {command:?}");
@@ -711,6 +765,7 @@ mod tests {
                 command: picks.iter().map(|arg| arg.to_string()).collect(),
                 cwd: None,
                 env: BTreeMap::new(),
+                gopass: Vec::new(),
                 session: None,
             };
             assert!(config.session_flag().is_some(), "{picks:?}");
@@ -729,6 +784,7 @@ mod tests {
                 command: print.iter().map(|arg| arg.to_string()).collect(),
                 cwd: None,
                 env: BTreeMap::new(),
+                gopass: Vec::new(),
                 session: None,
             };
             assert!(config.print_flag().is_some(), "{print:?}");
@@ -805,5 +861,41 @@ mod tests {
         let soul = default_soul("ci-watch");
         assert!(soul.contains("ci-watch"));
         assert!(!soul.contains("{name}"));
+    }
+
+    #[test]
+    fn gopass_config_validates_entries_and_env_names() {
+        let ok: Config = toml::from_str(
+            r#"
+            command = ["claude"]
+            [[gopass]]
+            entry = "bots/slack"
+            password = "SLACK_TOKEN"
+            [gopass.map]
+            signing_secret = "SLACK_SIGNING_SECRET"
+            "#,
+        )
+        .unwrap();
+        ok.validate().unwrap();
+        assert_eq!(ok.gopass.len(), 1);
+        assert_eq!(ok.gopass[0].entry, "bots/slack");
+        assert_eq!(ok.gopass[0].password.as_deref(), Some("SLACK_TOKEN"));
+        assert_eq!(
+            ok.gopass[0].map.get("signing_secret").map(String::as_str),
+            Some("SLACK_SIGNING_SECRET")
+        );
+
+        for invalid in [
+            "command = [\"claude\"]\n[[gopass]]\nentry = \"\"\npassword = \"A\"\n",
+            "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/slack\"\n",
+            "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/slack\"\npassword = \"-BAD\"\n",
+            "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/slack\"\nmap = { \"\" = \"A\" }\n",
+            "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/slack\"\nmap = { user = \"1BAD\" }\n",
+            "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/slack\"\npassword = \"TOKEN\"\nmap = { token = \"TOKEN\" }\n",
+            "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/slack\"\nmap = { a = \"SAME\", b = \"SAME\" }\n",
+        ] {
+            let config: Config = toml::from_str(invalid).unwrap();
+            assert!(config.validate().is_err(), "{invalid:?} should be refused");
+        }
     }
 }

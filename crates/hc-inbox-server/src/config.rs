@@ -15,6 +15,8 @@ pub use crate::notify::{NotifyConfig, PushoverConfig};
 pub const HC_ENV: &str = "HC_INBOX_HC";
 /// A path to `herdr-app`, which hc-bot uses to name the Herdr tabs of bots.
 pub const HERDR_APP_ENV: &str = "HC_INBOX_HERDR_APP";
+/// A path to `gopass`, which hc-bot uses to read `[[gopass]]` bot environment entries.
+pub const GOPASS_ENV: &str = "HC_INBOX_GOPASS";
 
 /// `~/.config/hc-inbox/server.toml`. Every field is optional.
 #[derive(Debug, Clone, Default, Deserialize)]

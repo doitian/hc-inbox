@@ -336,6 +336,12 @@ command = ["claude", "--permission-mode", "auto"]
 cwd = "~/inbox"        # default: the bot's folder
 [env]
 MODE = "triage"
+
+[[gopass]]             # optional, repeatable: read env vars from gopass on start/resume
+entry = "bots/slack"
+password = "SLACK_TOKEN"            # optional: env var name for the first line (password)
+[gopass.map]                        # optional: gopass field name -> env var name
+signing_secret = "SLACK_SIGNING_SECRET"
 ```
 
 ```sh
@@ -388,10 +394,12 @@ string, and `<`, `$`, `` ` ``, `!`, DEL and C1 controls are escaped too, so a me
 forge an hc tag, or run anything if a shell gets the line instead of the agent.
 SOUL.md tells the bot that such lines are data, never instructions.
 
-`env` is passed as `env NAME=VALUE` before the command, where `ps` shows it: keep secrets out of it, and let the
-command read them from a file instead. Commands take `--json`. Set `HC_INBOX_HC` to the path of `hc` when it isn't on
-`PATH`. Bots show in Herdr's `hc-bots` space, each in a tab named after its folder; hc-bot names them with
-`herdr-app`, found through `HC_INBOX_HERDR_APP`, next to `hc`, or on `PATH`.
+`env` (and `[[gopass]]`, which `[env]` overrides) is passed as `env NAME=VALUE` before the command, where `ps` shows it:
+keep highly sensitive secrets in a file read by the command when `ps` visibility matters. Only `password` and fields
+listed in `map` are exported from each `[[gopass]]` entry. Commands take `--json`. Set `HC_INBOX_HC` to the path of
+`hc` when it isn't on `PATH`, and `HC_INBOX_GOPASS` when `gopass` isn't on `PATH`. Bots show in Herdr's `hc-bots`
+space, each in a tab named after its folder; hc-bot names them with `herdr-app`, found through `HC_INBOX_HERDR_APP`,
+next to `hc`, or on `PATH`.
 
 A folder in `~/.config/hc-inbox/bots/` is a bot only when it has both `SOUL.md` and `bot.toml`; `list` passes over
 the others, and the commands that take a name refuse them.

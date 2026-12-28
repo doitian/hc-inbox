@@ -410,6 +410,7 @@ A bot is a folder, `~/.config/hc-inbox/bots/<name>/`:
 ```
 SOUL.md      the bot's instructions, sent as its first prompt
 bot.toml     command = ["claude", "--permission-mode", "auto"], cwd = "…", env = {…},
+             [[gopass]] entry = "…", password = "ENV_VAR", map = { field = "ENV_VAR" },
              [session] start = ["--session-id", "{session}"], resume = ["--resume", "{session}"], missing = "…"
 ```
 
@@ -432,6 +433,15 @@ The prompt is the program's own argument, so it arrives with the program: `send`
 reports `first_message` only for template runs). It then checks the bot's hc status and warns, without failing, if the
 bot is blocked, such as at a prompt to trust its folder. A live but busy bot gets the message through `hc send`, which
 waits for its turn.
+
+**gopass environment.** Repeatable `[[gopass]]` tables in `bot.toml` populate environment variables from gopass entries
+when starting or resuming a bot: each names `entry`, an optional `password` environment variable name for the entry's
+first line, and an optional `map` from gopass key-value field names to environment variable names. Only `password` and
+fields listed in `map` are exported; a missing field or empty password fails before launching the bot. Later
+`[[gopass]]` tables override earlier ones, and explicit `[env]` entries override `[[gopass]]`. `hc-bot show` displays
+the configured `[[gopass]]` entries without invoking `gopass` or printing secrets. `gopass` is found through
+`$HC_INBOX_GOPASS`, else `gopass` on `PATH`, and is invoked as
+`gopass show --unsafe --noparsing --nofuzzysearch --nosync -- <entry>`.
 
 **Sessions.** A bot that starts again, after `stop`, a crash or its tab closing, resumes the agent's session, so it
 keeps its context. hc-bot names the session rather than finding it: hc reports no session id, and resuming the latest
@@ -936,8 +946,8 @@ Linux and a Task Scheduler task on Windows, as agent-berth does it. It records t
 - The service runs `hc-inbox-server --config <file>` with the given config or the default one (created empty if
   missing), as an absolute path resolved where `install` runs, in the home folder, with `HC_INBOX_SOCKET` set to the socket the server uses when the config sets none,
   and with the variables that decide where the database and hc's own files are (`HC_SESSION`, `HC_SOCKET`, `XDG_*`)
-  and how hc-bot reaches the Herdr window (`HERDR_APP_HOME`, `HC_INBOX_HERDR_APP`, the latter looked up on `PATH`
-  when it is a bare name)
+  and how hc-bot reaches the Herdr window and gopass (`HERDR_APP_HOME`, `HC_INBOX_HERDR_APP`, `HC_INBOX_GOPASS`,
+  the latter two looked up on `PATH` when given as a bare name)
   copied from the installing shell when set (made absolute, except `HC_SESSION`), so it listens where clients look.
   Secrets are never copied: a service reads them from `token_file` and `http_secret_file`.
 - `start`, `stop` and `status` read the installed service's config each time, as the server does when it starts, so

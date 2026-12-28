@@ -16,7 +16,7 @@ use hc_inbox_proto::api::Health;
 use hc_inbox_proto::client::Client;
 use hc_inbox_proto::{Endpoint, endpoint};
 use hc_inbox_server::Config;
-use hc_inbox_server::config::{HC_ENV, HERDR_APP_ENV};
+use hc_inbox_server::config::{GOPASS_ENV, HC_ENV, HERDR_APP_ENV};
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -46,6 +46,7 @@ const KEPT_ENV: &[&str] = &[
     "HC_SOCKET",
     "HERDR_APP_HOME",
     HERDR_APP_ENV,
+    GOPASS_ENV,
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -653,7 +654,7 @@ fn kept_env(
         };
         let value = match *name {
             "HC_SESSION" => value,
-            HERDR_APP_ENV if Path::new(&value).components().count() == 1 => {
+            HERDR_APP_ENV | GOPASS_ENV if Path::new(&value).components().count() == 1 => {
                 match find_program(Path::new(&value), path) {
                     Some(program) => path_text(&program)?,
                     None => value,

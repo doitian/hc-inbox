@@ -72,6 +72,19 @@ if [ -f "$dir/herdr.stderr" ]; then cat "$dir/herdr.stderr" >&2; exit 2; fi
 echo '{"ok":true}'
 "#;
 
+const FAKE_GOPASS: &str = r#"#!/bin/sh
+dir=$FAKE_HC
+n=$(ls "$dir/gopass" | wc -l | tr -d ' ')
+printf '%s\0' "$@" > "$dir/gopass/$(printf %03d "$n")"
+if [ -f "$dir/gopass.err" ]; then cat "$dir/gopass.err" >&2; exit 1; fi
+entry=""
+for arg; do entry=$arg; done
+file="$dir/gopass-entries/$entry"
+if [ -f "$file" ]; then cat "$file"; exit 0; fi
+echo "Error: Entry is not in the password store" >&2
+exit 11
+"#;
+
 struct Env {
     root: TempDir,
 }
@@ -92,10 +105,22 @@ impl Env {
     fn new() -> Self {
         let root = TempDir::new().unwrap();
         let env = Env { root };
-        for dir in ["home", "config", "fake/bin", "fake/calls", "fake/herdr"] {
+        for dir in [
+            "home",
+            "config",
+            "fake/bin",
+            "fake/calls",
+            "fake/herdr",
+            "fake/gopass",
+            "fake/gopass-entries",
+        ] {
             fs::create_dir_all(env.path(dir)).unwrap();
         }
-        for (name, script) in [("hc", FAKE_HC), ("herdr-app", FAKE_HERDR_APP)] {
+        for (name, script) in [
+            ("hc", FAKE_HC),
+            ("herdr-app", FAKE_HERDR_APP),
+            ("gopass", FAKE_GOPASS),
+        ] {
             let path = env.path("fake/bin").join(name);
             fs::write(&path, script).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -143,6 +168,7 @@ impl Env {
             .env_remove("HC_TERMINAL_ID")
             .env_remove("HC_INBOX_HC")
             .env_remove("HC_INBOX_HERDR_APP")
+            .env_remove("HC_INBOX_GOPASS")
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.path("fake/bin").display()),
@@ -203,6 +229,18 @@ impl Env {
 
     fn herdr_calls(&self) -> Vec<Vec<String>> {
         self.recorded("fake/herdr")
+    }
+
+    fn gopass_calls(&self) -> Vec<Vec<String>> {
+        self.recorded("fake/gopass")
+    }
+
+    fn gopass_entry(&self, entry: &str, content: &str) {
+        let path = self.path("fake/gopass-entries").join(entry);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
     }
 
     fn recorded(&self, dir: &str) -> Vec<Vec<String>> {
@@ -1558,4 +1596,198 @@ fn a_process_herdr_app_leaves_holding_its_output_does_not_hold_up_delivery() {
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("warning: cannot name hc-bots"), "{stderr}");
+}
+
+#[test]
+fn gopass_entries_populate_bot_env_with_explicit_env_taking_precedence() {
+    let env = Env::new();
+    env.ok(&["new", "triage", "--", "claude"]);
+    fs::write(
+        env.bot_dir("triage").join("bot.toml"),
+        r#"
+command = ["claude"]
+
+[env]
+API_URL = "https://override.example"
+STATIC = "yes"
+
+[[gopass]]
+entry = "bots/base"
+password = "BASE_SECRET"
+[gopass.map]
+user = "API_USER"
+url = "API_URL"
+
+[[gopass]]
+entry = "bots/extra"
+password = "EXTRA_SECRET"
+[gopass.map]
+user = "API_USER"
+"#,
+    )
+    .unwrap();
+    env.gopass_entry(
+        "bots/base",
+        "base-pw\nuser: base-user\nurl: https://base.example\nignored: secret\n",
+    );
+    env.gopass_entry("bots/extra", "extra-pw\nuser: extra-user\n");
+
+    env.ok(&["send", "triage", "hi"]);
+
+    assert_eq!(
+        env.gopass_calls(),
+        vec![
+            strings(&[
+                "show",
+                "--unsafe",
+                "--noparsing",
+                "--nofuzzysearch",
+                "--nosync",
+                "--",
+                "bots/base",
+            ]),
+            strings(&[
+                "show",
+                "--unsafe",
+                "--noparsing",
+                "--nofuzzysearch",
+                "--nosync",
+                "--",
+                "bots/extra",
+            ]),
+        ]
+    );
+
+    let run = &env.runs()[0];
+    let dash = run.iter().position(|arg| arg == "--").unwrap();
+    assert_eq!(
+        &run[dash + 1..dash + 8],
+        &strings(&[
+            "env",
+            "API_URL=https://override.example",
+            "API_USER=extra-user",
+            "BASE_SECRET=base-pw",
+            "EXTRA_SECRET=extra-pw",
+            "STATIC=yes",
+            "claude",
+        ])
+    );
+    assert!(
+        run.iter().all(|arg| !arg.contains("ignored")),
+        "unmapped fields must not be exported: {run:?}"
+    );
+}
+
+#[test]
+fn show_displays_gopass_config_without_reading_secrets() {
+    let env = Env::new();
+    env.ok(&["new", "triage", "--", "claude"]);
+    fs::write(
+        env.bot_dir("triage").join("bot.toml"),
+        r#"
+command = ["claude"]
+
+[[gopass]]
+entry = "bots/slack"
+password = "SLACK_TOKEN"
+[gopass.map]
+signing_secret = "SLACK_SIGNING_SECRET"
+"#,
+    )
+    .unwrap();
+    env.gopass_entry("bots/slack", "top-secret\nsigning_secret: shh\n");
+
+    let text = env.ok(&["show", "triage"]);
+    assert!(
+        text.contains(
+            "gopass   bots/slack (password -> SLACK_TOKEN, signing_secret -> SLACK_SIGNING_SECRET)"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("top-secret"), "{text}");
+    assert!(!text.contains("shh"), "{text}");
+
+    let json: serde_json::Value =
+        serde_json::from_str(&env.ok(&["show", "triage", "--json"])).unwrap();
+    assert_eq!(
+        json["gopass"],
+        serde_json::json!([{
+            "entry": "bots/slack",
+            "password": "SLACK_TOKEN",
+            "map": { "signing_secret": "SLACK_SIGNING_SECRET" },
+        }])
+    );
+    assert!(env.gopass_calls().is_empty());
+}
+
+#[test]
+fn send_to_a_running_bot_does_not_call_gopass() {
+    let env = Env::new();
+    env.ok(&["new", "triage", "--", "claude"]);
+    fs::write(
+        env.bot_dir("triage").join("bot.toml"),
+        "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/slack\"\npassword = \"SLACK_TOKEN\"\n",
+    )
+    .unwrap();
+    env.fixture("ls.json", &live("t5"));
+
+    env.ok(&["send", "triage", "hi"]);
+    assert!(env.gopass_calls().is_empty());
+}
+
+#[test]
+fn a_missing_gopass_entry_or_field_fails_before_launching() {
+    let env = Env::new();
+    env.ok(&["new", "triage", "--", "claude"]);
+    fs::write(
+        env.bot_dir("triage").join("bot.toml"),
+        "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/missing\"\npassword = \"TOKEN\"\n",
+    )
+    .unwrap();
+
+    let stderr = env.fails(&["start", "triage"]);
+    assert!(stderr.contains("bots/missing"), "{stderr}");
+    assert!(env.runs().is_empty());
+
+    env.gopass_entry("bots/missing", "pw\nother: value\n");
+    fs::write(
+        env.bot_dir("triage").join("bot.toml"),
+        "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/missing\"\nmap = { token = \"TOKEN\" }\n",
+    )
+    .unwrap();
+    let stderr = env.fails(&["start", "triage"]);
+    assert!(stderr.contains("has no field \"token\""), "{stderr}");
+    assert!(env.runs().is_empty());
+}
+
+#[test]
+fn gopass_can_be_configured_with_hc_inbox_gopass() {
+    let env = Env::new();
+    env.ok(&["new", "triage", "--", "claude"]);
+    fs::write(
+        env.bot_dir("triage").join("bot.toml"),
+        "command = [\"claude\"]\n[[gopass]]\nentry = \"bots/api\"\npassword = \"API_KEY\"\n",
+    )
+    .unwrap();
+    env.gopass_entry("bots/api", "from-env-path\n");
+
+    let output = env
+        .command(&["start", "triage"])
+        .env("HC_INBOX_HC", env.path("fake/bin/hc"))
+        .env("HC_INBOX_GOPASS", env.path("fake/bin/gopass"))
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        env.runs()[0]
+            .windows(2)
+            .any(|pair| pair == ["env", "API_KEY=from-env-path"]),
+        "{:?}",
+        env.runs()
+    );
 }

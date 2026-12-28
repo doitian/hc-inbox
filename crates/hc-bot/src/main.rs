@@ -1,4 +1,5 @@
 mod bot;
+mod gopass;
 mod hc;
 mod herdr;
 mod template;
@@ -12,7 +13,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
-use crate::bot::{Bot, Config};
+use crate::bot::{Bot, Config, GopassEnv};
+use crate::gopass::Gopass;
 use crate::hc::{Hc, Launch, Listed, Terminal};
 use crate::herdr::HerdrApp;
 
@@ -30,8 +32,8 @@ const BLOCKED_CHECK_SECS: u64 = 10;
                   A bot started again resumes its session: for claude, pi, omp and agy by built-in flags, another agent's\
                   when bot.toml says how in [session]. reset starts it in a new session, which also takes in changes to SOUL.md.\n\
                   A bot runs in an hc terminal labeled hc-bot=<name>, shown in Herdr's hc-bots space in a tab named after\n\
-                  its folder. Set HC_INBOX_HC when hc is not on PATH, and HC_INBOX_HERDR_APP when herdr-app is neither\n\
-                  on PATH nor next to hc."
+                  its folder. Set HC_INBOX_HC when hc is not on PATH, HC_INBOX_HERDR_APP when herdr-app is neither\n\
+                  on PATH nor next to hc, and HC_INBOX_GOPASS when gopass is not on PATH."
 )]
 struct Args {
     /// Print JSON.
@@ -258,6 +260,7 @@ fn new(
             command,
             cwd,
             env,
+            gopass: Vec::new(),
             session: None,
         },
         &soul,
@@ -318,6 +321,7 @@ fn show(hc: &Hc, name: &str, json: bool) -> Result<()> {
                 "command": config.command,
                 "cwd": cwd,
                 "env": config.env,
+                "gopass": config.gopass,
                 "soul": soul,
                 "session": session,
                 "terminal": terminal.as_ref().map(listed_json),
@@ -331,6 +335,9 @@ fn show(hc: &Hc, name: &str, json: bool) -> Result<()> {
     println!("cwd      {}", cwd.display());
     for (key, value) in &config.env {
         println!("env      {key}={value}");
+    }
+    for gopass in &config.gopass {
+        println!("gopass   {}", describe_gopass(gopass));
     }
     let state = terminal.as_ref().map_or("stopped".into(), describe);
     println!("terminal {state}");
@@ -361,6 +368,17 @@ fn describe(terminal: &Listed) -> String {
     }
 }
 
+fn describe_gopass(gopass: &GopassEnv) -> String {
+    let mut parts = Vec::new();
+    if let Some(var) = &gopass.password {
+        parts.push(format!("password -> {var}"));
+    }
+    for (field, var) in &gopass.map {
+        parts.push(format!("{field} -> {var}"));
+    }
+    format!("{} ({})", gopass.entry, parts.join(", "))
+}
+
 /// The address of the bot's terminal, and whether this call started it. A running bot gets `typed` with `hc send`;
 /// a new one gets it in its first prompt. The caller holds the bot's lock.
 fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
@@ -386,6 +404,7 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     }
 
     let cwd = bot.cwd(&config)?;
+    let env = resolve_env(&config)?;
     let session = config.session();
     if let (Some(session), Some(id)) = (&session, bot.session_id()?) {
         // The message is typed once the agent is up rather than passed with it, so an agent that ends while
@@ -394,7 +413,7 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
             hc,
             bot,
             &cwd,
-            launch_argv(&config, session.resume_args(&id)),
+            launch_argv(&config, &env, session.resume_args(&id)),
         )?;
         let terminal = check_started(hc, bot, &address).and_then(|terminal| {
             match terminal.booting(BOOT_SECS, now_ms()) {
@@ -454,7 +473,7 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     let session_args = session
         .zip(id.as_deref())
         .map_or_else(Vec::new, |(session, id)| session.start_args(id));
-    let mut argv = launch_argv(&config, session_args);
+    let mut argv = launch_argv(&config, &env, session_args);
     let prompt = bot::first_prompt(&bot.soul()?, typed);
     if !prompt.is_empty() {
         argv.push(prompt);
@@ -467,18 +486,30 @@ fn deliver(hc: &Hc, bot: &Bot, typed: Option<&str>) -> Result<(String, bool)> {
     Ok((address, true))
 }
 
+fn resolve_env(config: &Config) -> Result<BTreeMap<String, String>> {
+    let mut env = BTreeMap::new();
+    if !config.gopass.is_empty() {
+        let gopass = Gopass::from_env();
+        for spec in &config.gopass {
+            env.extend(gopass.read_env(spec)?);
+        }
+    }
+    env.extend(
+        config
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    Ok(env)
+}
+
 /// The bot's command with its environment and `args` after it.
-fn launch_argv(config: &Config, args: Vec<String>) -> Vec<String> {
+fn launch_argv(config: &Config, env: &BTreeMap<String, String>, args: Vec<String>) -> Vec<String> {
     let mut argv = Vec::new();
-    if !config.env.is_empty() {
+    if !env.is_empty() {
         // hc starts programs with its own environment, not the caller's.
         argv.push("env".to_owned());
-        argv.extend(
-            config
-                .env
-                .iter()
-                .map(|(key, value)| format!("{key}={value}")),
-        );
+        argv.extend(env.iter().map(|(key, value)| format!("{key}={value}")));
     }
     argv.extend(config.command_with(args));
     argv
