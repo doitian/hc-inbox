@@ -1,5 +1,7 @@
 //! A Server-Sent Events parser, shared by the client's event stream and the server's SSE feeds.
 
+use std::ops::Range;
+
 /// One dispatched event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SseEvent {
@@ -18,6 +20,10 @@ pub struct SseEvent {
 #[derive(Debug)]
 pub struct SseParser {
     buf: Vec<u8>,
+    /// Start of unread bytes in `buf`.
+    read: usize,
+    /// Next unread byte in `buf` not yet scanned for CR or LF (`read <= scan <= buf.len()`).
+    scan: usize,
     /// The last line ended with a CR at the end of the buffer, so an LF that follows
     /// belongs to it.
     skip_lf: bool,
@@ -46,6 +52,8 @@ impl SseParser {
     pub fn new(limit: usize) -> Self {
         Self {
             buf: Vec::new(),
+            read: 0,
+            scan: 0,
             skip_lf: false,
             last_event_id: String::new(),
             id: None,
@@ -66,6 +74,10 @@ impl SseParser {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.compact_if_needed(bytes.len());
         self.buf.extend_from_slice(bytes);
     }
 
@@ -75,8 +87,9 @@ impl SseParser {
     }
 
     pub fn next_event(&mut self) -> Option<SseEvent> {
-        while let Some(line) = self.next_line() {
-            if line.is_empty() {
+        while let Some(range) = self.next_line_range() {
+            if range.is_empty() {
+                self.reset_if_empty();
                 let id = self.id.take();
                 let event = self.event.take();
                 let data = self.data.take();
@@ -94,60 +107,70 @@ impl SseParser {
                 }
                 continue;
             }
-            let (field, value) = match line.split_once(':') {
-                Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-                None => (line.as_str(), ""),
-            };
-            match field {
-                "data" if self.oversized => {}
-                "data" => {
-                    let len = self.data.as_ref().map_or(0, |data| data.len() + 1) + value.len();
-                    if len > self.limit {
-                        self.data = None;
-                        self.oversized = true;
-                    } else {
-                        match &mut self.data {
-                            Some(data) => {
-                                data.push('\n');
-                                data.push_str(value);
+            {
+                let line = String::from_utf8_lossy(&self.buf[range]);
+                let (field, value) = match line.split_once(':') {
+                    Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+                    None => (line.as_ref(), ""),
+                };
+                match field {
+                    "data" if self.oversized => {}
+                    "data" => {
+                        let len = self.data.as_ref().map_or(0, |data| data.len() + 1) + value.len();
+                        if len > self.limit {
+                            self.data = None;
+                            self.oversized = true;
+                        } else {
+                            match &mut self.data {
+                                Some(data) => {
+                                    data.push('\n');
+                                    data.push_str(value);
+                                }
+                                None => self.data = Some(value.to_string()),
                             }
-                            None => self.data = Some(value.to_string()),
                         }
                     }
+                    "id" if !value.contains('\0') => {
+                        self.last_event_id.clear();
+                        self.last_event_id.push_str(value);
+                        self.id = Some(value.to_string());
+                    }
+                    "event" => self.event = Some(value.to_string()),
+                    _ => {}
                 }
-                "id" if !value.contains('\0') => {
-                    self.last_event_id = value.to_string();
-                    self.id = Some(value.to_string());
-                }
-                "event" => self.event = Some(value.to_string()),
-                _ => {}
             }
+            self.reset_if_empty();
         }
         None
     }
 
-    fn next_line(&mut self) -> Option<String> {
+    fn next_line_range(&mut self) -> Option<Range<usize>> {
         loop {
-            if self.skip_lf && !self.buf.is_empty() {
-                if self.buf[0] == b'\n' {
-                    self.buf.remove(0);
+            if self.skip_lf && self.read < self.buf.len() {
+                if self.buf[self.read] == b'\n' {
+                    self.read += 1;
+                    self.scan = self.scan.max(self.read);
                 }
                 self.skip_lf = false;
             }
-            let Some(end) = self
-                .buf
+            let Some(rel_end) = self.buf[self.scan..]
                 .iter()
                 .position(|byte| matches!(byte, b'\r' | b'\n'))
             else {
-                if self.buf.len() > self.limit && !self.dropping_line {
-                    self.oversized |= shapes_the_event(&self.buf);
+                self.scan = self.buf.len();
+                let unread = &self.buf[self.read..];
+                if unread.len() > self.limit && !self.dropping_line {
+                    self.oversized |= shapes_the_event(unread);
                     self.dropping_line = true;
                 }
-                if self.dropping_line {
-                    self.buf.clear();
+                if self.dropping_line || self.read == self.buf.len() {
+                    self.reset_buf();
                 }
                 return None;
             };
+            let end = self.scan + rel_end;
+            let start = self.read;
+            let line_len = end - start;
             let terminator = match (self.buf[end], self.buf.get(end + 1)) {
                 (b'\r', Some(b'\n')) => 2,
                 (b'\r', None) => {
@@ -156,17 +179,45 @@ impl SseParser {
                 }
                 _ => 1,
             };
+            self.read = end + terminator;
+            self.scan = self.read;
             let dropping = std::mem::take(&mut self.dropping_line);
-            if !dropping && end > self.limit {
-                self.oversized |= shapes_the_event(&self.buf[..end]);
+            if !dropping && line_len > self.limit {
+                self.oversized |= shapes_the_event(&self.buf[start..end]);
             }
-            let line = (!dropping && end <= self.limit)
-                .then(|| String::from_utf8_lossy(&self.buf[..end]).into_owned());
-            self.buf.drain(..end + terminator);
-            if let Some(line) = line {
-                return Some(line);
+            if !dropping && line_len <= self.limit {
+                return Some(start..end);
             }
+            self.reset_if_empty();
         }
+    }
+
+    fn compact_if_needed(&mut self, incoming: usize) {
+        if self.read == self.buf.len() {
+            self.reset_buf();
+            return;
+        }
+        let remaining = self.buf.len() - self.read;
+        if self.read >= remaining
+            && (self.read >= 4096 || self.buf.capacity() - self.buf.len() < incoming)
+        {
+            self.buf.copy_within(self.read.., 0);
+            self.buf.truncate(remaining);
+            self.scan -= self.read;
+            self.read = 0;
+        }
+    }
+
+    fn reset_if_empty(&mut self) {
+        if self.read == self.buf.len() {
+            self.reset_buf();
+        }
+    }
+
+    fn reset_buf(&mut self) {
+        self.buf.clear();
+        self.read = 0;
+        self.scan = 0;
     }
 }
 
@@ -347,5 +398,67 @@ mod tests {
         let found = events(&[b"id: 1\0\ndata: a\n\n"]);
         assert_eq!(found[0].id, None);
         assert_eq!(found[0].last_event_id, "");
+    }
+
+    #[test]
+    fn large_multi_event_burst_and_chunked_large_line() {
+        let mut parser = SseParser::new(512 << 10);
+        let mut burst = String::new();
+        for i in 0..10_000 {
+            burst.push_str(&format!("id: {i}\ndata: msg-{i}\n\n"));
+        }
+        parser.push(burst.as_bytes());
+        let mut count = 0usize;
+        while let Some(event) = parser.next_event() {
+            assert_eq!(event.id.as_deref(), Some(count.to_string().as_str()));
+            assert_eq!(event.data, format!("msg-{count}"));
+            count += 1;
+        }
+        assert_eq!(count, 10_000);
+        assert!(parser.buf.is_empty());
+        assert_eq!(parser.read, 0);
+        assert_eq!(parser.scan, 0);
+
+        let payload = "a".repeat(128 << 10);
+        let full = format!("data: {payload}\r\n\r\n");
+        for chunk in full.as_bytes().chunks(512) {
+            parser.push(chunk);
+            if let Some(event) = parser.next_event() {
+                assert_eq!(event.data, payload);
+            } else {
+                assert_eq!(parser.scan, parser.buf.len());
+            }
+        }
+        assert!(parser.buf.is_empty());
+    }
+
+    #[test]
+    fn compaction_keeps_buffer_bounded_with_partial_trailing_bytes() {
+        let mut parser = SseParser::new(1024);
+        let mut received = Vec::new();
+        parser.push(b"data: ");
+        for i in 0..2_000 {
+            let chunk = format!("v{i}\r\n\r\ndata: ");
+            parser.push(chunk.as_bytes());
+            while let Some(event) = parser.next_event() {
+                received.push(event.data);
+            }
+            assert!(
+                parser.buf.len() <= 8192,
+                "buffer grew unboundedly: {}",
+                parser.buf.len()
+            );
+        }
+        parser.push(b"last\r");
+        assert!(parser.next_event().is_none());
+        parser.push(b"\n\r\n");
+        while let Some(event) = parser.next_event() {
+            received.push(event.data);
+        }
+        assert_eq!(received.len(), 2_001);
+        assert_eq!(received[0], "v0");
+        assert_eq!(received[1_999], "v1999");
+        assert_eq!(received[2_000], "last");
+        assert!(parser.buf.is_empty());
     }
 }

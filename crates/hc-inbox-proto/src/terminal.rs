@@ -12,14 +12,49 @@
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
-use crate::json::compact;
-
 /// Starts each line of inbox input typed into a bot, so it can tell that input from a person's.
 pub const INBOX_PREFIX: &str = "\\[hc-inbox] ";
 
 /// `text` as one line of inbox input for a bot: the prefix, then [`text`].
 pub fn inbox_line(text: &str) -> String {
-    format!("{INBOX_PREFIX}{}", self::text(text))
+    let mut out = String::with_capacity(INBOX_PREFIX.len() + text.len());
+    out.push_str(INBOX_PREFIX);
+    push_text(text, &mut out);
+    out
+}
+
+/// Formats `text` as an inbox line if its byte length does not exceed `max_bytes`, bailing out
+/// early without validating or allocating the full input once escaped output exceeds the limit.
+pub fn inbox_line_bounded(text: &str, max_bytes: usize) -> Option<String> {
+    let budget = max_bytes.checked_sub(INBOX_PREFIX.len())?;
+    let mut out = String::with_capacity(INBOX_PREFIX.len() + text.len().min(budget));
+    out.push_str(INBOX_PREFIX);
+    // Compacting + escaping any text is never longer than escaping it as a JSON string, so
+    // exceeding `max_bytes` here rules out both valid JSON and plain-text fallback without
+    // scanning the rest of `text`.
+    if !compact_and_escape_bounded(text, &mut out, max_bytes) {
+        return None;
+    }
+    if serde_json::from_str::<IgnoredAny>(text).is_ok() {
+        return Some(out);
+    }
+    out.truncate(INBOX_PREFIX.len());
+    push_json_string_bounded(text, &mut out, max_bytes).then_some(out)
+}
+
+/// Whether [`inbox_line`] for `text` fits in `max_bytes` bytes, bailing out early without
+/// allocating.
+pub fn inbox_line_fits(text: &str, max_bytes: usize) -> bool {
+    let Some(budget) = max_bytes.checked_sub(INBOX_PREFIX.len()) else {
+        return false;
+    };
+    if compact_and_escape_len_bounded(text, budget).is_none() {
+        return false;
+    }
+    if serde_json::from_str::<IgnoredAny>(text).is_ok() {
+        return true;
+    }
+    json_string_len_bounded(text, budget).is_some()
 }
 
 /// `value` as one line of JSON that is safe to type into a terminal.
@@ -30,22 +65,169 @@ pub fn json(value: &Value) -> String {
 /// `text` as safe terminal input: JSON is retyped on one line, keeping every digit of its numbers; anything else
 /// becomes a JSON string.
 pub fn text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    push_text(text, &mut out);
+    out
+}
+
+fn push_text(text: &str, out: &mut String) {
     if serde_json::from_str::<IgnoredAny>(text).is_ok() {
-        escape(&compact(text))
+        let _ = compact_and_escape_bounded(text, out, usize::MAX);
     } else {
-        json(&Value::String(text.to_owned()))
+        let _ = push_json_string_bounded(text, out, usize::MAX);
     }
+}
+
+fn needs_escape(c: char) -> bool {
+    matches!(c, '<' | '$' | '`' | '!') || ('\u{7f}'..='\u{9f}').contains(&c)
+}
+
+fn escaped_char_len(c: char) -> usize {
+    if needs_escape(c) { 6 } else { c.len_utf8() }
+}
+
+fn push_unicode_escape(out: &mut String, c: char) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let code = c as u32;
+    let buf = [
+        b'\\',
+        b'u',
+        HEX[((code >> 12) & 0xf) as usize],
+        HEX[((code >> 8) & 0xf) as usize],
+        HEX[((code >> 4) & 0xf) as usize],
+        HEX[(code & 0xf) as usize],
+    ];
+    out.push_str(std::str::from_utf8(&buf).expect("ASCII hex"));
+}
+
+fn push_escaped_char(out: &mut String, c: char) {
+    if needs_escape(c) {
+        push_unicode_escape(out, c);
+    } else {
+        out.push(c);
+    }
+}
+
+fn compact_and_escape_bounded(json: &str, out: &mut String, max_bytes: usize) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in json.chars() {
+        if in_string {
+            let add = escaped_char_len(c);
+            if out.len().saturating_add(add) > max_bytes {
+                return false;
+            }
+            push_escaped_char(out, c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            if out.len().saturating_add(1) > max_bytes {
+                return false;
+            }
+            in_string = true;
+            out.push('"');
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            let add = escaped_char_len(c);
+            if out.len().saturating_add(add) > max_bytes {
+                return false;
+            }
+            push_escaped_char(out, c);
+        }
+    }
+    true
+}
+
+fn compact_and_escape_len_bounded(json: &str, max_bytes: usize) -> Option<usize> {
+    let mut len = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in json.chars() {
+        if in_string {
+            len = len.checked_add(escaped_char_len(c))?;
+            if len > max_bytes {
+                return None;
+            }
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            len = len.checked_add(1)?;
+            if len > max_bytes {
+                return None;
+            }
+            in_string = true;
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            len = len.checked_add(escaped_char_len(c))?;
+            if len > max_bytes {
+                return None;
+            }
+        }
+    }
+    Some(len)
+}
+
+fn json_string_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 || needs_escape(c) => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn push_json_string_bounded(text: &str, out: &mut String, max_bytes: usize) -> bool {
+    if out.len().saturating_add(text.len()).saturating_add(2) > max_bytes {
+        return false;
+    }
+    out.push('"');
+    for c in text.chars() {
+        let add = json_string_char_len(c);
+        if out.len().saturating_add(add).saturating_add(1) > max_bytes {
+            return false;
+        }
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || needs_escape(c) => push_unicode_escape(out, c),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    true
+}
+
+fn json_string_len_bounded(text: &str, max_bytes: usize) -> Option<usize> {
+    if text.len().saturating_add(2) > max_bytes {
+        return None;
+    }
+    let mut len = 2usize;
+    for c in text.chars() {
+        len = len.checked_add(json_string_char_len(c))?;
+        if len > max_bytes {
+            return None;
+        }
+    }
+    Some(len)
 }
 
 /// These characters only occur inside JSON strings, where a `\u` escape keeps the JSON valid and its value equal.
 fn escape(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
-        if matches!(c, '<' | '$' | '`' | '!') || ('\u{7f}'..='\u{9f}').contains(&c) {
-            out.push_str(&format!("\\u{:04x}", c as u32));
-        } else {
-            out.push(c);
-        }
+        push_escaped_char(&mut out, c);
     }
     out
 }
@@ -183,5 +365,37 @@ mod tests {
         let typed = super::json(&value);
         assert!(!typed.contains('<'));
         assert_eq!(serde_json::from_str::<Value>(&typed).unwrap(), value);
+    }
+
+    #[test]
+    fn bounded_and_fits_match_inbox_line_at_exact_boundaries() {
+        let cases = [
+            r#"{"id":"msg_1","n":12345678901234567890123}"#,
+            "{\n  \"a\" : \"<$!`\\u0007\u{7f}\u{9b}é🚀\"\n}",
+            "plain text with <$!` \"quotes\" \\slash\n\t\r\x08\x0c\x01\u{7f}\u{9b}é🚀",
+            "          not json at all",
+            "          {\"ok\":true}          ",
+            "",
+        ];
+        for input in cases {
+            let full = inbox_line(input);
+            let exact = full.len();
+            assert_eq!(
+                inbox_line_bounded(input, exact),
+                Some(full.clone()),
+                "{input:?}"
+            );
+            assert!(inbox_line_fits(input, exact), "{input:?}");
+            assert_eq!(inbox_line_bounded(input, exact - 1), None, "{input:?}");
+            assert!(!inbox_line_fits(input, exact - 1), "{input:?}");
+            assert_eq!(inbox_line_bounded(input, 0), None);
+            assert!(!inbox_line_fits(input, 0));
+            assert_eq!(inbox_line_bounded(input, INBOX_PREFIX.len() - 1), None);
+            assert!(!inbox_line_fits(input, INBOX_PREFIX.len() - 1));
+        }
+
+        let huge_json = format!(r#"{{"id":"msg_1","blob":"{}"}}"#, "x".repeat(256 << 10));
+        assert_eq!(inbox_line_bounded(&huge_json, 16 << 10), None);
+        assert!(!inbox_line_fits(&huge_json, 16 << 10));
     }
 }

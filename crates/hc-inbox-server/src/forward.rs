@@ -165,31 +165,32 @@ pub fn route(rules: &[Rule], message: &mut Message, check_rules: bool) -> Option
 
 /// Whether `text` matches `pattern`, where `*` matches any run of characters and `?` exactly one.
 pub fn glob(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut p, mut t) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
-        match pattern.get(p) {
+    let mut pat = pattern.chars();
+    let mut txt = text.chars();
+    let mut star: Option<(std::str::Chars<'_>, std::str::Chars<'_>)> = None;
+
+    while let Some(tc) = txt.clone().next() {
+        let mut next_pat = pat.clone();
+        match next_pat.next() {
             Some('*') => {
-                star = Some((p, t));
-                p += 1;
+                pat = next_pat;
+                star = Some((pat.clone(), txt.clone()));
             }
-            Some(&c) if c == '?' || c == text[t] => {
-                p += 1;
-                t += 1;
+            Some(pc) if pc == '?' || pc == tc => {
+                pat = next_pat;
+                txt.next();
             }
-            _ => match star {
-                Some((star_p, star_t)) => {
-                    p = star_p + 1;
-                    t = star_t + 1;
-                    star = Some((star_p, star_t + 1));
+            _ => match &mut star {
+                Some((star_pat, star_txt)) => {
+                    star_txt.next();
+                    pat = star_pat.clone();
+                    txt = star_txt.clone();
                 }
                 None => return false,
             },
         }
     }
-    pattern[p..].iter().all(|&c| c == '*')
+    pat.all(|c| c == '*')
 }
 
 #[cfg(test)]
@@ -227,6 +228,16 @@ mod tests {
         assert!(!glob("cli", "clip"));
         assert!(glob("", ""));
         assert!(glob("**", "x"));
+        assert!(glob("***", ""));
+        assert!(!glob("?", ""));
+        assert!(glob("?", "🚀"));
+        assert!(!glob("?", "ab"));
+        assert!(glob("?é*🚀?", "aé中🚀!"));
+        assert!(!glob("?é*🚀?", "aé中🚀"));
+        assert!(glob("*a", "aa"));
+        assert!(glob("a**b", "ab"));
+        assert!(!glob("*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(glob("*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaab"));
     }
 
     #[test]

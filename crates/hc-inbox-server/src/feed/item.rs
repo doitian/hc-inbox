@@ -1,32 +1,38 @@
-use std::collections::HashMap;
-
 use hc_inbox_proto::{Payload, PublishRequest, json};
 use serde_json::Value;
-use serde_json::value::RawValue;
 
-use super::template::{BODY, TITLE, URL};
+use super::template::{BODY, TITLE, TemplateContext, URL, pointer_raw};
 use super::{Feed, Item};
 use crate::config::TitleLines;
 
 /// The message for `item`, and its id from the feed's `id` pointer. The payload keeps the
 /// item's exact JSON text; text that isn't JSON becomes a JSON string.
 pub(super) fn publish_request(feed: &Feed, item: &Item) -> (PublishRequest, Option<String>) {
-    let (value, payload) = parse(&item.text);
+    let trimmed = item.text.trim();
+    let (is_json, payload) = parse_payload(&item.text, trimmed);
+    let context = feed.templates.context(&item.text, is_json);
     let id = feed
         .id
         .as_deref()
-        .and_then(|pointer| pointer_text(&item.text, pointer))
+        .and_then(|pointer| pointer_text_known(&item.text, trimmed, is_json, pointer))
         .filter(|id| !id.is_empty());
     let source = feed.source();
     let request = PublishRequest {
-        title: title(feed, &item.text),
+        title: title(
+            feed,
+            &item.text,
+            trimmed,
+            is_json,
+            context.as_ref(),
+            &source,
+        ),
         body: feed
             .templates
-            .render(BODY, &item.text, &source)
-            .unwrap_or_else(|| pick(feed.body.as_deref(), &value)),
+            .render(BODY, context.as_ref(), &source)
+            .unwrap_or_else(|| pick_body(&item.text, trimmed, is_json, feed.body.as_deref())),
         url: feed
             .templates
-            .render(URL, &item.text, &source)
+            .render(URL, context.as_ref(), &source)
             .and_then(|url| web_link(&url)),
         source: Some(source),
         payload: Some(payload),
@@ -39,7 +45,7 @@ pub(super) fn publish_request(feed: &Feed, item: &Item) -> (PublishRequest, Opti
 /// The message for an item the store refused as built: the source as its title and the
 /// item's text as its body, which the store always accepts.
 pub(super) fn fallback_request(feed: &Feed, item: &Item) -> PublishRequest {
-    let (_, payload) = parse(&item.text);
+    let (_, payload) = parse_payload(&item.text, item.text.trim());
     PublishRequest {
         title: feed.source(),
         body: item.text.clone(),
@@ -49,43 +55,39 @@ pub(super) fn fallback_request(feed: &Feed, item: &Item) -> PublishRequest {
     }
 }
 
-pub(super) fn parse(text: &str) -> (Value, Payload) {
-    let trimmed = text.trim();
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed)
-        && let Ok(payload) = Payload::from_json(trimmed)
-    {
-        return (value, payload);
+fn parse_payload(text: &str, trimmed: &str) -> (bool, Payload) {
+    if let Ok(payload) = Payload::from_json(trimmed) {
+        return (true, payload);
     }
-    let value = Value::String(text.to_string());
-    let payload = Payload::from_value(&value);
-    (value, payload)
+    let payload = Payload::from_value(&Value::String(text.to_string()));
+    (false, payload)
 }
 
 /// The value at the JSON pointer in `text`, read from the text itself so numbers keep every
 /// digit: a string unescaped, anything else as written without whitespace between tokens.
 /// Text that isn't JSON is itself the value at the empty pointer.
 pub(super) fn pointer_text(text: &str, pointer: &str) -> Option<String> {
-    let Ok(mut raw) = serde_json::from_str::<&RawValue>(text.trim()) else {
-        return pointer.is_empty().then(|| text.to_string());
-    };
-    if !pointer.is_empty() {
-        for token in pointer.strip_prefix('/')?.split('/') {
-            let token = token.replace("~1", "/").replace("~0", "~");
-            raw = match raw.get().as_bytes().first()? {
-                b'{' => {
-                    let object: HashMap<String, &RawValue> =
-                        serde_json::from_str(raw.get()).ok()?;
-                    object.get(&token).copied()?
-                }
-                b'[' => {
-                    let array: Vec<&RawValue> = serde_json::from_str(raw.get()).ok()?;
-                    array.get(token.parse::<usize>().ok()?).copied()?
-                }
-                _ => return None,
-            };
-        }
+    let trimmed = text.trim();
+    match pointer_raw(trimmed, pointer) {
+        Some(Some(raw)) => raw_to_text(raw),
+        Some(None) => None,
+        None => pointer.is_empty().then(|| text.to_string()),
     }
-    let raw = raw.get().trim();
+}
+
+fn pointer_text_known(text: &str, trimmed: &str, is_json: bool, pointer: &str) -> Option<String> {
+    if !is_json {
+        return pointer.is_empty().then(|| text.to_string());
+    }
+    if pointer.is_empty() {
+        return raw_to_text(trimmed);
+    }
+    let raw = pointer_raw(trimmed, pointer)??;
+    raw_to_text(raw)
+}
+
+fn raw_to_text(raw: &str) -> Option<String> {
+    let raw = raw.trim();
     match raw.as_bytes().first()? {
         b'"' => serde_json::from_str(raw).ok(),
         _ => Some(json::compact(raw)),
@@ -96,20 +98,27 @@ pub(super) fn pointer_text(text: &str, pointer: &str) -> Option<String> {
 /// item on one line, cut to its lines as `title_lines` says; the source when that is blank,
 /// since a message needs a title. A pointer is read from the item's text, so numbers keep
 /// every digit.
-fn title(feed: &Feed, text: &str) -> String {
+fn title(
+    feed: &Feed,
+    text: &str,
+    trimmed: &str,
+    is_json: bool,
+    context: Option<&TemplateContext>,
+    source: &str,
+) -> String {
     let title = feed
         .templates
-        .render(TITLE, text, &feed.source())
+        .render(TITLE, context, source)
         .or_else(|| {
             feed.title
                 .as_deref()
-                .and_then(|pointer| pointer_text(text, pointer))
+                .and_then(|pointer| pointer_text_known(text, trimmed, is_json, pointer))
         })
-        .or_else(|| pointer_text(text, ""))
+        .or_else(|| pointer_text_known(text, trimmed, is_json, ""))
         .unwrap_or_default();
     let title = one_line(&title, feed.title_lines);
     if title.is_empty() {
-        feed.source()
+        source.to_string()
     } else {
         title
     }
@@ -134,14 +143,23 @@ fn web_link(text: &str) -> Option<String> {
 }
 
 /// The value at `pointer`, else the whole item: a string as it is, anything else
-/// pretty-printed.
-fn pick(pointer: Option<&str>, item: &Value) -> String {
-    let value = pointer
-        .and_then(|pointer| item.pointer(pointer))
-        .unwrap_or(item);
-    match value {
-        Value::String(text) => text.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+/// pretty-printed with string escapes decoded (falling back to raw pretty-printing when
+/// `serde_json::Value` cannot represent the slice, such as numbers beyond `f64`).
+fn pick_body(text: &str, trimmed: &str, is_json: bool, pointer: Option<&str>) -> String {
+    if !is_json {
+        return text.to_string();
+    }
+    let raw = pointer
+        .and_then(|pointer| pointer_raw(trimmed, pointer).flatten())
+        .unwrap_or(trimmed);
+    if raw.starts_with('"')
+        && let Ok(unescaped) = serde_json::from_str::<String>(raw)
+    {
+        return unescaped;
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
+        Err(_) => json::pretty(raw),
     }
 }
 
@@ -365,5 +383,86 @@ mod tests {
         assert_eq!(pointer_text(text, "/missing"), None);
         assert_eq!(pointer_text("not json", "/x"), None);
         assert_eq!(pointer_text("not json", "").as_deref(), Some("not json"));
+        assert_eq!(
+            pointer_text(r#"{"k":1,"k":2}"#, "/k").as_deref(),
+            Some("2"),
+            "duplicate keys keep the last occurrence"
+        );
+        assert_eq!(
+            pointer_text(r#"{"a\u0041":18446744073709551617}"#, "/aA").as_deref(),
+            Some("18446744073709551617")
+        );
+        assert_eq!(pointer_text(r#"{"a":1} trailing"#, "/a"), None);
+    }
+
+    #[test]
+    fn large_numbers_and_deep_nesting_work_across_templates_pointers_and_body() {
+        let hooks = feed(
+            "id = \"/id\"\n\
+             title_template = \"id={{ id }} deep={{ deep }}\"\n\
+             url_template = \"https://x.example/{{ id }}/{{ huge }}\"",
+        );
+        let text = r#"{"id":18446744073709551617,"huge":1e400,"deep":"ok"}"#;
+        let (req, id) = request(&hooks, text);
+        assert_eq!(id.as_deref(), Some("18446744073709551617"));
+        assert_eq!(req.title, "id=18446744073709551617 deep=ok");
+        assert_eq!(
+            req.url.as_deref(),
+            Some("https://x.example/18446744073709551617/1e400")
+        );
+        assert!(req.body.contains("18446744073709551617"), "{}", req.body);
+        assert!(req.body.contains("1e400"), "{}", req.body);
+        assert_eq!(req.payload.unwrap().get(), text);
+
+        let depth = 140;
+        let deep = format!(
+            "{{\"id\":18446744073709551617,\"nested\":{}1{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        let deep_feed = feed("id = \"/id\"\ntitle_template = \"{{ id }}\"");
+        let (req, id) = request(&deep_feed, &deep);
+        assert_eq!(id.as_deref(), Some("18446744073709551617"));
+        assert_eq!(req.title, "18446744073709551617");
+        assert_eq!(req.payload.unwrap().get(), deep);
+    }
+
+    #[test]
+    fn unpaired_surrogate_in_unrelated_field_keeps_id_title_and_templates() {
+        let text = r#"{"id":"m1","a":"T","b":"cut \ud83d"}"#;
+
+        let pointers = feed("id = \"/id\"\ntitle = \"/a\"");
+        let (req, id) = request(&pointers, text);
+        assert_eq!(id.as_deref(), Some("m1"));
+        assert_eq!(req.title, "T");
+
+        let templated = feed(
+            "id = \"/id\"\n\
+             title_template = \"{{ a }}\"\n\
+             url_template = \"https://x.example/{{ id }}\"",
+        );
+        let (req, id) = request(&templated, text);
+        assert_eq!(id.as_deref(), Some("m1"));
+        assert_eq!(req.title, "T");
+        assert_eq!(req.url.as_deref(), Some("https://x.example/m1"));
+
+        assert_eq!(pointer_text(text, "/a").as_deref(), Some("T"));
+        assert_eq!(pointer_text(text, "/b"), None);
+    }
+
+    #[test]
+    fn pretty_printed_object_body_decodes_unicode_and_slash_escapes() {
+        let text = r#"{"id":"m1","a":"T","c":"\u4e2d\u6587 https:\/\/x.example","nested":{"link":"https:\/\/y.example\/\u4e2d"}}"#;
+        let default_body = feed("title = \"/a\"");
+        let (req, _) = request(&default_body, text);
+        assert!(
+            req.body.contains(r#""c": "中文 https://x.example""#),
+            "{}",
+            req.body
+        );
+
+        let pointed = feed("title = \"/a\"\nbody = \"/nested\"");
+        let (req, _) = request(&pointed, text);
+        assert_eq!(req.body, "{\n  \"link\": \"https://y.example/中\"\n}");
     }
 }
