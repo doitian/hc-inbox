@@ -37,6 +37,20 @@ struct MockLinearState {
     issue_comments: HashMap<String, Vec<Value>>,
     doc_comments: HashMap<String, Vec<Value>>,
     auth_headers: Vec<String>,
+    team_states_queries: usize,
+    triage_state_id: String,
+    canceled_state_id: String,
+    reject_all_updates: bool,
+}
+
+impl MockLinearState {
+    fn new() -> Self {
+        Self {
+            triage_state_id: "st-triage".into(),
+            canceled_state_id: "st-canceled".into(),
+            ..Default::default()
+        }
+    }
 }
 
 struct MockLinear {
@@ -47,7 +61,7 @@ struct MockLinear {
 
 impl MockLinear {
     async fn start() -> Self {
-        let state = Arc::new(Mutex::new(MockLinearState::default()));
+        let state = Arc::new(Mutex::new(MockLinearState::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new()
@@ -140,9 +154,9 @@ async fn handle_graphql(
                 "key": "ENG",
                 "states": {
                     "nodes": [
-                        { "id": "st-triage", "name": "Triage", "type": "triage", "position": 0.0 },
+                        { "id": st.triage_state_id, "name": "Triage", "type": "triage", "position": 0.0 },
                         { "id": "st-done", "name": "Done", "type": "completed", "position": 1.0 },
-                        { "id": "st-canceled", "name": "Canceled", "type": "canceled", "position": 2.0 }
+                        { "id": st.canceled_state_id, "name": "Canceled", "type": "canceled", "position": 2.0 }
                     ]
                 }
             },
@@ -160,6 +174,7 @@ async fn handle_graphql(
     }
 
     if query.contains("TeamStates") {
+        st.team_states_queries += 1;
         return (
             StatusCode::OK,
             Json(json!({
@@ -167,9 +182,9 @@ async fn handle_graphql(
                     "team": {
                         "states": {
                             "nodes": [
-                                { "id": "st-triage", "name": "Triage", "type": "triage", "position": 0.0 },
+                                { "id": st.triage_state_id, "name": "Triage", "type": "triage", "position": 0.0 },
                                 { "id": "st-done", "name": "Done", "type": "completed", "position": 1.0 },
-                                { "id": "st-canceled", "name": "Canceled", "type": "canceled", "position": 2.0 }
+                                { "id": st.canceled_state_id, "name": "Canceled", "type": "canceled", "position": 2.0 }
                             ]
                         }
                     }
@@ -270,6 +285,17 @@ async fn handle_graphql(
     if query.contains("UpdateIssueState") {
         let id = vars["id"].as_str().unwrap_or_default().to_string();
         st.updated_issues.push((id, vars["input"].clone()));
+        let wanted_state = vars["input"]["stateId"].as_str().unwrap_or_default();
+        if st.reject_all_updates
+            || (wanted_state != st.triage_state_id && wanted_state != st.canceled_state_id)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "errors": [{ "message": format!("Entity not found: WorkflowState {wanted_state}") }]
+                })),
+            );
+        }
         return (
             StatusCode::OK,
             Json(json!({ "data": { "issueUpdate": { "success": true } } })),
@@ -941,6 +967,160 @@ async fn linear_tracks_reviews_extracts_answers_unlinks_and_retracks() {
 
     let _ = stop.send(());
     timeout(Duration::from_secs(5), server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    linear_mock.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linear_caches_workflow_states_and_invalidates_on_stale_state() {
+    let dir = tempfile::Builder::new().prefix("hcilc").tempdir().unwrap();
+    let linear_mock = MockLinear::start().await;
+    let token_file = dir.path().join("linear-api-token");
+    std::fs::write(&token_file, LINEAR_API_TOKEN).unwrap();
+    let db_path = dir.path().join("inbox.redb");
+
+    let make_config = |sock_name: &str| Config {
+        socket: Some(if cfg!(windows) {
+            let name = dir.path().file_name().unwrap().to_str().unwrap();
+            PathBuf::from(format!(r"\\.\pipe\hc-inbox-linear-{name}-{sock_name}"))
+        } else {
+            dir.path().join(sock_name)
+        }),
+        db: Some(db_path.clone()),
+        hc: Some("/usr/bin/false".into()),
+        hc_bot: Some("/usr/bin/false".into()),
+        linear: Some(LinearConfig {
+            channel: "linear".into(),
+            feed: None,
+            team: "ENG".into(),
+            projects: Vec::new(),
+            labels: Vec::new(),
+            token_file: Some(token_file.clone()),
+            token_env: None,
+            api_url: Some(linear_mock.url.clone()),
+        }),
+        ..Default::default()
+    };
+
+    // First server run: ResolveContext warms the workflow state cache so unlink/retrack make zero TeamStates calls.
+    let mut server1 = Server::bind(&make_config("s1.sock")).await.unwrap();
+    server1.set_shutdown_grace(Duration::from_millis(200));
+    let socket1 = server1.socket_path().to_path_buf();
+    let (stop1, stopped1) = oneshot::channel();
+    let task1: JoinHandle<anyhow::Result<()>> = tokio::spawn(server1.run(async {
+        let _ = stopped1.await;
+    }));
+
+    let client1 = Client::new(Endpoint::Local(socket1));
+    let msg = client1
+        .publish(&PublishRequest {
+            title: "Cache test".into(),
+            status: Some(Status::Pending),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    client1
+        .track_linear(&msg.id, &LinearRequest::default())
+        .await
+        .unwrap();
+    client1
+        .unlink_linear(&msg.id, &LinearRequest::default())
+        .await
+        .unwrap();
+    client1
+        .track_linear(&msg.id, &LinearRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(linear_mock.state.lock().unwrap().team_states_queries, 0);
+
+    let _ = stop1.send(());
+    timeout(Duration::from_secs(5), task1)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Second server run (cold cache): first unlink fetches TeamStates once, then retrack/unlink reuse it.
+    let mut server2 = Server::bind(&make_config("s2.sock")).await.unwrap();
+    server2.set_shutdown_grace(Duration::from_millis(200));
+    let socket2 = server2.socket_path().to_path_buf();
+    let (stop2, stopped2) = oneshot::channel();
+    let task2: JoinHandle<anyhow::Result<()>> = tokio::spawn(server2.run(async {
+        let _ = stopped2.await;
+    }));
+
+    let client2 = Client::new(Endpoint::Local(socket2));
+    client2
+        .unlink_linear(&msg.id, &LinearRequest::default())
+        .await
+        .unwrap();
+    client2
+        .track_linear(&msg.id, &LinearRequest::default())
+        .await
+        .unwrap();
+    client2
+        .unlink_linear(&msg.id, &LinearRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(linear_mock.state.lock().unwrap().team_states_queries, 1);
+
+    // Rotate workflow state IDs upstream: retrack invalidates, refetches once, retries with the new ID, and caches it.
+    {
+        let mut st = linear_mock.state.lock().unwrap();
+        st.triage_state_id = "st-triage-v2".into();
+        st.canceled_state_id = "st-canceled-v2".into();
+    }
+    client2
+        .track_linear(&msg.id, &LinearRequest::default())
+        .await
+        .unwrap();
+    {
+        let st = linear_mock.state.lock().unwrap();
+        assert_eq!(st.team_states_queries, 2);
+        assert_eq!(
+            st.updated_issues.last().unwrap(),
+            &("iss-1".into(), json!({ "stateId": "st-triage-v2" }))
+        );
+    }
+
+    // Subsequent unlink already sees st-canceled-v2 in the refreshed cache without another TeamStates query.
+    client2
+        .unlink_linear(&msg.id, &LinearRequest::default())
+        .await
+        .unwrap();
+    {
+        let st = linear_mock.state.lock().unwrap();
+        assert_eq!(st.team_states_queries, 2);
+        assert_eq!(
+            st.updated_issues.last().unwrap(),
+            &("iss-1".into(), json!({ "stateId": "st-canceled-v2" }))
+        );
+    }
+
+    // When states have NOT changed, an upstream mutation rejection does not retry UpdateIssueState.
+    let updates_before = {
+        let mut st = linear_mock.state.lock().unwrap();
+        st.reject_all_updates = true;
+        st.updated_issues.len()
+    };
+    let err = client2
+        .track_linear(&msg.id, &LinearRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(502));
+    {
+        let st = linear_mock.state.lock().unwrap();
+        assert_eq!(st.team_states_queries, 3);
+        assert_eq!(st.updated_issues.len(), updates_before + 1);
+    }
+
+    let _ = stop2.send(());
+    timeout(Duration::from_secs(5), task2)
         .await
         .unwrap()
         .unwrap()
