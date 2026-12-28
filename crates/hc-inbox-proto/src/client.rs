@@ -873,9 +873,11 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
 
-        // Close connection #1 while blocking::Client's runtime is parked between calls.
+        // Close connection #1 while blocking::Client's runtime is parked between calls, then
+        // wait briefly so the kernel delivers the FIN before checkout yields.
         close_first.notify_one();
         server_rt.block_on(first_closed.notified());
+        std::thread::sleep(Duration::from_millis(50));
 
         let published = client
             .publish(&PublishRequest {
