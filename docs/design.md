@@ -775,7 +775,8 @@ When the user tracks a message in Linear (`POST /v1/messages/{id}/linear`, `l` i
 - **New issue.** Resolves `team`, its `triage` workflow state, optional user-picked `project` (left empty by default), and `labels` plus `message.labels`
   (creating missing labels on the team), then creates the issue in Triage with the message's title and body. Attaches
   `message.url` with `attachmentCreate`. Attaches `file` review requests as Linear Documents on the issue, and `diff`
-  review requests as a fenced `diff` Linear Document generated with `git diff` (or `git show` / `gh pr diff`). Posts a
+  review requests as a fenced `diff` Linear Document generated with `git diff` (or `git show` / `gh pr diff`); reading
+  review files (at most 64 files in a folder) and generating diffs are bounded to 1 MiB of content and 30 seconds. Posts a
   root comment on the issue for each question. Records `linear = {id, identifier, url, linked: true}` on the message.
   The message keeps its inbox status (moving from the TUI's `Pending` tab to `Tracking` while staying visible in `All`
   with its Linear indicator) while
