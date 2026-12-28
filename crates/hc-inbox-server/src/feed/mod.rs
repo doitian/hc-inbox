@@ -163,7 +163,7 @@ impl Net {
 /// An open feed connection.
 enum Connection {
     WebSocket(Box<websocket::Connection>),
-    Http(http::Connection),
+    Http(Box<http::Connection>),
 }
 
 impl Connection {
@@ -177,7 +177,9 @@ impl Connection {
             Kind::WebSocket { ack } => Self::WebSocket(Box::new(
                 websocket::Connection::open(feed, ack, net.tls.clone(), timing).await?,
             )),
-            _ => Self::Http(http::Connection::open(feed, &net.http, checkpoint).await?),
+            _ => Self::Http(Box::new(
+                http::Connection::open(feed, &net.http, checkpoint).await?,
+            )),
         })
     }
 

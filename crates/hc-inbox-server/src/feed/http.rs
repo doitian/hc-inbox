@@ -194,6 +194,8 @@ fn set_after(url: &mut Url, after: &str) {
 #[derive(Debug)]
 struct Lines {
     buf: Vec<u8>,
+    read: usize,
+    scan: usize,
     skipping: bool,
     limit: usize,
 }
@@ -215,36 +217,81 @@ impl Lines {
     fn new(limit: usize) -> Self {
         Self {
             buf: Vec::new(),
+            read: 0,
+            scan: 0,
             skipping: false,
             limit,
         }
     }
 
     fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.compact_if_needed(bytes.len());
         self.buf.extend_from_slice(bytes);
     }
 
     fn next_line(&mut self) -> Option<String> {
         loop {
-            let Some(end) = self.buf.iter().position(|&byte| byte == b'\n') else {
-                if content(&self.buf).len() > self.limit {
+            let Some(rel_end) = self.buf[self.scan..].iter().position(|&byte| byte == b'\n') else {
+                self.scan = self.buf.len();
+                let unread = &self.buf[self.read..];
+                if content(unread).len() > self.limit {
                     self.skip();
-                    self.buf.clear();
+                }
+                if self.skipping || self.read == self.buf.len() {
+                    self.reset();
                 }
                 return None;
             };
-            let line: Vec<u8> = self.buf.drain(..=end).collect();
-            if content(&line).len() > self.limit {
+            let end = self.scan + rel_end;
+            let start = self.read;
+            self.read = end + 1;
+            self.scan = self.read;
+            let line_len = content(&self.buf[start..=end]).len();
+            if line_len > self.limit {
                 self.skip();
             }
             if std::mem::take(&mut self.skipping) {
+                self.reset_if_empty();
                 continue;
             }
-            let line = String::from_utf8_lossy(content(&line)).into_owned();
-            if !line.trim().is_empty() {
+            let line = String::from_utf8_lossy(content(&self.buf[start..=end]));
+            let out = (!line.trim().is_empty()).then(|| line.into_owned());
+            self.reset_if_empty();
+            if let Some(line) = out {
                 return Some(line);
             }
         }
+    }
+
+    fn compact_if_needed(&mut self, incoming: usize) {
+        if self.read == self.buf.len() {
+            self.reset();
+            return;
+        }
+        let remaining = self.buf.len() - self.read;
+        if self.read >= remaining
+            && (self.read >= 4096 || self.buf.capacity() - self.buf.len() < incoming)
+        {
+            self.buf.copy_within(self.read.., 0);
+            self.buf.truncate(remaining);
+            self.scan -= self.read;
+            self.read = 0;
+        }
+    }
+
+    fn reset_if_empty(&mut self) {
+        if self.read == self.buf.len() {
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.read = 0;
+        self.scan = 0;
     }
 
     fn skip(&mut self) {
@@ -324,6 +371,81 @@ mod tests {
             lines(&[b"first\n", &long, b"xx\nnext\n"]),
             ["first", "next"]
         );
+    }
+
+    #[test]
+    fn large_multi_line_burst_and_chunked_large_line() {
+        let mut lines = Lines::new(512 << 10);
+        let mut burst = String::new();
+        for i in 0..10_000 {
+            burst.push_str(&format!("line-{i}\r\n"));
+        }
+        lines.push(burst.as_bytes());
+        let mut count = 0usize;
+        while let Some(line) = lines.next_line() {
+            assert_eq!(line, format!("line-{count}"));
+            count += 1;
+        }
+        assert_eq!(count, 10_000);
+        assert!(lines.buf.is_empty());
+        assert_eq!(lines.read, 0);
+        assert_eq!(lines.scan, 0);
+
+        let payload = "b".repeat(128 << 10);
+        let full = format!("{payload}\r\n");
+        let mut got = None;
+        for chunk in full.as_bytes().chunks(512) {
+            lines.push(chunk);
+            if let Some(line) = lines.next_line() {
+                got = Some(line);
+            } else {
+                assert_eq!(lines.scan, lines.buf.len());
+            }
+        }
+        assert_eq!(got.as_deref(), Some(payload.as_str()));
+        assert!(lines.buf.is_empty());
+    }
+
+    #[test]
+    fn lines_compaction_and_chunked_oversized_skip_stay_bounded() {
+        let mut lines = Lines::new(32);
+        let mut received = Vec::new();
+        lines.push(b"head-");
+        for i in 0..2_000 {
+            let chunk = format!("{i}\r\nhead-");
+            lines.push(chunk.as_bytes());
+            while let Some(line) = lines.next_line() {
+                received.push(line);
+            }
+            assert!(
+                lines.buf.len() <= 8192,
+                "buffer grew unboundedly: {}",
+                lines.buf.len()
+            );
+        }
+        lines.push(b"end\n");
+        while let Some(line) = lines.next_line() {
+            received.push(line);
+        }
+        assert_eq!(received.len(), 2_001);
+        assert_eq!(received[0], "head-0");
+        assert_eq!(received[2_000], "head-end");
+
+        let mut lines = Lines::new(8);
+        lines.push(b"0123456789");
+        assert_eq!(lines.next_line(), None);
+        assert!(lines.skipping);
+        assert!(lines.buf.is_empty());
+        for _ in 0..10 {
+            lines.push(b"ab");
+            assert_eq!(lines.next_line(), None);
+            assert!(lines.skipping);
+            assert!(lines.buf.is_empty());
+        }
+        lines.push(b"end\nok\n");
+        assert_eq!(lines.next_line().as_deref(), Some("ok"));
+        assert!(!lines.skipping);
+        assert!(lines.buf.is_empty());
     }
 
     fn ndjson(cursor: Option<&str>, has_id: bool, text: &[u8]) -> Vec<Item> {
