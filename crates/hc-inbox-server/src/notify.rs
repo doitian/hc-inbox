@@ -604,7 +604,7 @@ impl Tracker {
 /// removes events, so a gap in their sequence numbers means some of the tracked messages may have been finished and
 /// purged with the events that told so: the tracker then forgets every tracked message that is gone.
 fn follow(store: &Store, seq: &mut u64, tracker: &mut Tracker) -> crate::store::Result<bool> {
-    let (batch, newest) = store.events_since(*seq, EVENT_BATCH)?;
+    let (batch, newest) = store.events_since_without_payload(*seq, EVENT_BATCH)?;
     let caught_up = batch.len() < EVENT_BATCH;
     let mut gap = false;
     for event in batch {

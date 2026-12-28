@@ -352,7 +352,12 @@ async fn events(
             }
             let reader = store.clone();
             let after = last;
-            let (batch, newest) = match tokio::task::spawn_blocking(move || reader.events_since(after, EVENT_BATCH)).await {
+            let batch_filter = filter.clone();
+            let batch = match tokio::task::spawn_blocking(move || {
+                reader.events_since_filtered(after, EVENT_BATCH, &batch_filter)
+            })
+            .await
+            {
                 Ok(Ok(read)) => read,
                 Ok(Err(err)) => {
                     tracing::error!("read events: {err}");
@@ -363,24 +368,16 @@ async fn events(
                     break;
                 }
             };
-            let caught_up = batch.len() < EVENT_BATCH;
-            for event in batch {
+            for event in batch.events {
                 if *shutdown.borrow() {
                     break 'stream;
                 }
                 last = event.seq;
-                if !filter.matches(&event) {
-                    continue;
-                }
-                let event = if filter.omit_payload {
-                    event.without_payload()
-                } else {
-                    event
-                };
                 yield Ok::<_, Infallible>(to_sse(event));
             }
-            if caught_up {
-                last = last.max(newest);
+            last = last.max(batch.last_scanned);
+            if batch.caught_up {
+                last = last.max(batch.newest);
             }
         }
     };

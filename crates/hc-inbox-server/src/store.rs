@@ -12,13 +12,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Context as _;
 use hc_inbox_proto::{
-    Address, AddressKind, Answer, AnswerRequest, Counts, Event, EventBody, HistoryEntry,
-    HistoryEvent, LinearIssue, ListQuery, Message, Op, PublishRequest, Reply, ReplyRequest,
-    Resolution, Status,
+    Address, AddressKind, Answer, AnswerRequest, Counts, Event, EventBody, EventsFilter,
+    HistoryEntry, HistoryEvent, LinearIssue, ListQuery, Message, Op, Payload, PublishRequest,
+    Reply, ReplyRequest, Resolution, Status,
 };
 use jiff::Timestamp;
 use redb::backends::FileBackend;
-use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    Builder, Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
+    TableDefinition, WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use ulid::Ulid;
@@ -27,20 +30,35 @@ use crate::forward::{self, Rule};
 use crate::purge::Retention;
 
 /// 2 renamed a message's `recipients` to `subscribers`.
-const SCHEMA_VERSION: u64 = 2;
+/// 3 splits payloads, history, delivery bodies/targets and purge tombstones into separate tables.
+const SCHEMA_VERSION: u64 = 3;
 
+/// Core message JSON without `payload` and `history`.
 const MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("messages");
-/// (status, updated in ns, id), so a status lists in update order without loading messages.
+/// Message id → exact raw JSON payload text, written once on publish.
+const MESSAGE_PAYLOADS: TableDefinition<&str, &str> = TableDefinition::new("message_payloads");
+/// (message id, event seq) → [`HistoryEntry`] JSON, append-only per change.
+const MESSAGE_HISTORY: TableDefinition<(&str, u64), &[u8]> =
+    TableDefinition::new("message_history");
+/// (status, updated in ns, id), iterated in reverse so listing is O(limit).
 const BY_STATUS: TableDefinition<(&str, i128, &str), ()> = TableDefinition::new("by_status");
+/// seq → [`Event`] JSON without inline payloads (hydrated from `MESSAGE_PAYLOADS` on read).
 const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("events");
+/// (at in ns, seq) → index of `purged` tombstone events for fast retention pruning.
+const PURGED_EVENTS: TableDefinition<(i128, u64), ()> = TableDefinition::new("purged_events");
 /// Publish idempotency key → message id.
 const IDEMPOTENCY: TableDefinition<&str, &str> = TableDefinition::new("idempotency");
 /// Feed name → checkpoint.
 const FEEDS: TableDefinition<&str, &str> = TableDefinition::new("feeds");
 /// (feed name, item id) → message id, so a feed's replays are dropped.
 const FEED_ITEMS: TableDefinition<(&str, &str), &str> = TableDefinition::new("feed_items");
-/// Sequence number → [`Delivery`], so deliveries to one address keep their order.
+/// Sequence number → [`StoredDelivery`] metadata without `body`.
 const DELIVERIES: TableDefinition<u64, &[u8]> = TableDefinition::new("deliveries");
+/// Sequence number → exact JSON body to deliver.
+const DELIVERY_BODIES: TableDefinition<u64, &str> = TableDefinition::new("delivery_bodies");
+/// (target address, seq) → index of queued deliveries per address.
+const DELIVERIES_BY_TARGET: TableDefinition<(&str, u64), ()> =
+    TableDefinition::new("deliveries_by_target");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// Message id → [`LinearRecord`] JSON.
 const LINEAR_TICKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("linear_tickets");
@@ -152,6 +170,50 @@ enum Send {
     },
 }
 
+/// Delivery metadata kept in `DELIVERIES`; the exact JSON body lives in `DELIVERY_BODIES`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct StoredDelivery {
+    message: String,
+    to: Address,
+    #[serde(default)]
+    reply: bool,
+    #[serde(default)]
+    attempt: u32,
+    due: Timestamp,
+}
+
+impl StoredDelivery {
+    fn from_delivery(delivery: &Delivery) -> Self {
+        Self {
+            message: delivery.message.clone(),
+            to: delivery.to.clone(),
+            reply: delivery.reply,
+            attempt: delivery.attempt,
+            due: delivery.due,
+        }
+    }
+
+    fn into_delivery(self, seq: u64, body: String) -> Delivery {
+        Delivery {
+            seq,
+            message: self.message,
+            to: self.to,
+            reply: self.reply,
+            body,
+            attempt: self.attempt,
+            due: self.due,
+        }
+    }
+}
+
+/// Filtered batch of events returned by [`Store::events_since_filtered`].
+pub struct EventsBatch {
+    pub events: Vec<Event>,
+    pub last_scanned: u64,
+    pub newest: u64,
+    pub caught_up: bool,
+}
+
 /// Committed sequence cursor and live counts, broadcast atomically to health and event watchers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StoreState {
@@ -169,6 +231,20 @@ pub struct Store {
     deliveries: watch::Sender<u64>,
     #[cfg(test)]
     events_reads: AtomicUsize,
+    #[cfg(test)]
+    payload_reads: AtomicUsize,
+    #[cfg(test)]
+    message_writes: AtomicUsize,
+    #[cfg(test)]
+    by_status_writes: AtomicUsize,
+    #[cfg(test)]
+    list_message_reads: AtomicUsize,
+    #[cfg(test)]
+    delivery_body_reads: AtomicUsize,
+    #[cfg(test)]
+    purge_events_opens: AtomicUsize,
+    #[cfg(test)]
+    opened_with_write_txn: bool,
     now: fn() -> Timestamp,
     rules: Vec<Rule>,
 }
@@ -196,7 +272,8 @@ impl Store {
         let db = FileBackend::new(file)
             .and_then(|backend| Builder::new().create_with_backend(backend))
             .with_context(|| format!("open {}", path.display()))?;
-        let initial = init(&db).with_context(|| format!("initialize {}", path.display()))?;
+        let (initial, _used_write_txn) =
+            init(&db).with_context(|| format!("initialize {}", path.display()))?;
         Ok(Self {
             db,
             write_state: Mutex::new(initial),
@@ -204,6 +281,20 @@ impl Store {
             deliveries: watch::Sender::new(0),
             #[cfg(test)]
             events_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            payload_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            message_writes: AtomicUsize::new(0),
+            #[cfg(test)]
+            by_status_writes: AtomicUsize::new(0),
+            #[cfg(test)]
+            list_message_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            delivery_body_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            purge_events_opens: AtomicUsize::new(0),
+            #[cfg(test)]
+            opened_with_write_txn: _used_write_txn,
             now: Timestamp::now,
             rules: Vec::new(),
         })
@@ -229,6 +320,41 @@ impl Store {
         self.events_reads.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn payload_reads(&self) -> usize {
+        self.payload_reads.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message_writes(&self) -> usize {
+        self.message_writes.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn by_status_writes(&self) -> usize {
+        self.by_status_writes.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_message_reads(&self) -> usize {
+        self.list_message_reads.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delivery_body_reads(&self) -> usize {
+        self.delivery_body_reads.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn purge_events_opens(&self) -> usize {
+        self.purge_events_opens.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opened_with_write_txn(&self) -> bool {
+        self.opened_with_write_txn
+    }
+
     pub fn state(&self) -> StoreState {
         *self.state.borrow()
     }
@@ -244,7 +370,7 @@ impl Store {
             return Err(StoreError::Invalid("the idempotency key is empty".into()));
         }
         let key = request.idempotency_key.clone();
-        let (message, entries) = self.new_message(request)?;
+        let (mut message, mut payload, entries) = self.new_message(request)?;
 
         let txn = self.db.begin_write()?;
         if let Some(key) = &key {
@@ -253,18 +379,31 @@ impl Store {
                 keys.get(key.as_str())?.map(|id| id.value().to_string())
             };
             if let Some(id) = existing {
-                let messages = txn.open_table(MESSAGES)?;
-                let message = read_message(&messages, &id)?.ok_or_else(|| StoreError::Purged {
-                    key: key.clone(),
-                    id,
-                })?;
-                return Ok((message, false));
+                let core =
+                    read_core_message(&txn.open_table(MESSAGES)?, &id)?.ok_or_else(|| {
+                        StoreError::Purged {
+                            key: key.clone(),
+                            id: id.clone(),
+                        }
+                    })?;
+                let full = hydrate_write_message(&txn, core, None)?;
+                return Ok((full, false));
             }
             txn.open_table(IDEMPOTENCY)?
                 .insert(key.as_str(), message.id.as_str())?;
         }
-        let deliveries = message_deliveries(&message, &message.subscribers)?;
-        self.commit(txn, None, &message, entries, deliveries)?;
+        let deliveries = message_deliveries(&mut message, &mut payload)?;
+        self.commit(
+            txn,
+            None,
+            &message,
+            payload.as_ref(),
+            &entries,
+            deliveries,
+            true,
+        )?;
+        message.payload = payload;
+        message.history = entries;
         Ok((message, true))
     }
 
@@ -278,7 +417,7 @@ impl Store {
         checkpoint: Option<&str>,
         request: PublishRequest,
     ) -> Result<Option<Message>> {
-        let (message, entries) = self.new_message(request)?;
+        let (mut message, mut payload, entries) = self.new_message(request)?;
         let txn = self.db.begin_write()?;
         if let Some(checkpoint) = checkpoint {
             txn.open_table(FEEDS)?.insert(feed, checkpoint)?;
@@ -292,8 +431,18 @@ impl Store {
             }
             items.insert((feed, item_id), message.id.as_str())?;
         }
-        let deliveries = message_deliveries(&message, &message.subscribers)?;
-        self.commit(txn, None, &message, entries, deliveries)?;
+        let deliveries = message_deliveries(&mut message, &mut payload)?;
+        self.commit(
+            txn,
+            None,
+            &message,
+            payload.as_ref(),
+            &entries,
+            deliveries,
+            true,
+        )?;
+        message.payload = payload;
+        message.history = entries;
         Ok(Some(message))
     }
 
@@ -354,14 +503,15 @@ impl Store {
         let txn = self.db.begin_write()?;
         let current = {
             let messages = txn.open_table(MESSAGES)?;
-            read_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))?
+            read_core_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))?
         };
         if let Some(expected) = if_version
             && expected != current.version
         {
+            let full = hydrate_write_message(&txn, current, None)?;
             return Err(StoreError::Conflict {
                 expected,
-                current: Box::new(current),
+                current: Box::new(full),
             });
         }
         txn.open_table(LINEAR_TICKETS)?
@@ -370,8 +520,9 @@ impl Store {
             .insert(record.issue.id.as_str(), id)?;
 
         if current.linear.as_ref() == Some(&record.issue) {
+            let full = hydrate_write_message(&txn, current, None)?;
             txn.commit()?;
-            return Ok(current);
+            return Ok(full);
         }
 
         let newly_linked =
@@ -387,7 +538,6 @@ impl Store {
                 issue: record.issue.clone(),
             },
         };
-        next.history.push(entry.clone());
         let deliveries = if newly_linked && next.notify_on_linear {
             let reply = Reply {
                 in_reply_to: next.id.clone(),
@@ -406,8 +556,7 @@ impl Store {
         } else {
             Vec::new()
         };
-        self.commit(txn, Some(&current), &next, vec![entry], deliveries)?;
-        Ok(next)
+        self.commit_and_hydrate(txn, Some(&current), next, None, &[entry], deliveries)
     }
 
     pub fn complete_linear(
@@ -417,113 +566,116 @@ impl Store {
         review_notes: Option<String>,
         request_changes: bool,
     ) -> Result<Option<Message>> {
-        if request_changes {
-            if !answers.is_empty() {
-                self.answer(
-                    id,
-                    AnswerRequest {
-                        if_version: None,
-                        answers,
-                        done: false,
-                        dismiss: false,
-                    },
-                )?;
+        let notes = match review_notes {
+            Some(notes) if notes.trim().is_empty() => {
+                return Err(StoreError::Invalid("a reply needs text or answers".into()));
             }
-            if let Some(notes) = review_notes {
-                self.reply(
-                    id,
-                    ReplyRequest {
-                        from: None,
-                        text: Some(notes),
-                        answers: Vec::new(),
-                    },
-                )?;
-            }
-            let Some(mut record) = self.linear_record(id)? else {
-                return Ok(None);
-            };
-            record.issue.linked = false;
-            return self.save_linear(id, None, record).map(Some);
-        }
-
-        if let Some(notes) = review_notes {
-            self.reply(
-                id,
-                ReplyRequest {
-                    from: None,
-                    text: Some(notes),
-                    answers: Vec::new(),
-                },
-            )?;
-        }
+            other => other,
+        };
 
         let txn = self.db.begin_write()?;
-        let Some(current) = read_message(&txn.open_table(MESSAGES)?, id)? else {
+        let Some(current) = read_core_message(&txn.open_table(MESSAGES)?, id)? else {
             return Ok(None);
         };
         let Some(mut record) = read_linear(&txn.open_table(LINEAR_TICKETS)?, id)? else {
             return Ok(None);
         };
         if !record.issue.linked || current.status == Status::Done {
-            return Ok(Some(current));
+            return Ok(Some(hydrate_write_message(&txn, current, None)?));
         }
+
         record.issue.linked = false;
-        txn.open_table(LINEAR_TICKETS)?
-            .insert(id, serde_json::to_vec(&record)?.as_slice())?;
-
         let mut next = current.clone();
-        next.record_answers(&answers).map_err(StoreError::Invalid)?;
-        next.status = Status::Done;
-        next.resolution = Some(Resolution::Answered);
-        next.linear = Some(record.issue.clone());
+        let now = (self.now)().max(current.updated);
         next.version += 1;
-        next.updated = (self.now)().max(current.updated);
+        next.updated = now;
+        next.linear = Some(record.issue.clone());
 
-        let changes = vec![
-            HistoryEntry {
-                at: next.updated,
+        let mut changes = Vec::new();
+        let mut deliveries = Vec::new();
+
+        if request_changes {
+            if !answers.is_empty() {
+                let before_answers = next.answers.clone();
+                next.record_answers(&answers).map_err(StoreError::Invalid)?;
+                if next.answers != before_answers {
+                    changes.push(HistoryEntry {
+                        at: now,
+                        version: next.version,
+                        event: HistoryEvent::Answered {
+                            answers,
+                            done: false,
+                            dismissed: false,
+                        },
+                    });
+                }
+            }
+            if let Some(notes) = notes {
+                push_notes_reply(&next, now, notes, &mut changes, &mut deliveries)?;
+            }
+            changes.push(HistoryEntry {
+                at: now,
                 version: next.version,
                 event: HistoryEvent::Linear {
                     issue: record.issue.clone(),
                 },
-            },
-            HistoryEntry {
-                at: next.updated,
+            });
+        } else {
+            next.record_answers(&answers).map_err(StoreError::Invalid)?;
+            next.status = Status::Done;
+            next.resolution = Some(Resolution::Answered);
+            if let Some(notes) = notes {
+                push_notes_reply(&next, now, notes, &mut changes, &mut deliveries)?;
+            }
+            changes.push(HistoryEntry {
+                at: now,
+                version: next.version,
+                event: HistoryEvent::Linear {
+                    issue: record.issue.clone(),
+                },
+            });
+            changes.push(HistoryEntry {
+                at: now,
                 version: next.version,
                 event: HistoryEvent::Answered {
                     answers,
                     done: true,
                     dismissed: false,
                 },
-            },
-        ];
-        next.history.extend(changes.iter().cloned());
-        let reply = Reply {
-            in_reply_to: next.id.clone(),
-            from: Address::user(),
-            original_sender: next.sender.clone(),
-            resolution: Some(Resolution::Answered),
-            answers: next.answers.clone(),
-            text: None,
-            linear: Some(record.issue),
-            reply_to: reply_command(&next.id),
-        };
-        let deliveries =
-            reply_deliveries(&next, &reply, next.sender_awaits() || next.notify_on_linear)?;
-        self.commit(txn, Some(&current), &next, changes, deliveries)?;
-        Ok(Some(next))
+            });
+            let completion_reply = Reply {
+                in_reply_to: next.id.clone(),
+                from: Address::user(),
+                original_sender: next.sender.clone(),
+                resolution: Some(Resolution::Answered),
+                answers: next.answers.clone(),
+                text: None,
+                linear: Some(record.issue.clone()),
+                reply_to: reply_command(&next.id),
+            };
+            deliveries.extend(reply_deliveries(
+                &next,
+                &completion_reply,
+                next.sender_awaits() || next.notify_on_linear,
+            )?);
+        }
+
+        txn.open_table(LINEAR_TICKETS)?
+            .insert(id, serde_json::to_vec(&record)?.as_slice())?;
+        self.commit_and_hydrate(txn, Some(&current), next, None, &changes, deliveries)
+            .map(Some)
     }
 
     pub fn cancel_linear(&self, id: &str) -> Result<Option<Message>> {
         let txn = self.db.begin_write()?;
-        let Some(current) = read_message(&txn.open_table(MESSAGES)?, id)? else {
+        let Some(current) = read_core_message(&txn.open_table(MESSAGES)?, id)? else {
             return Ok(None);
         };
         let Some(mut record) = read_linear(&txn.open_table(LINEAR_TICKETS)?, id)? else {
             return Ok(None);
         };
         if !record.issue.linked || current.status == Status::Done {
-            return Ok(Some(current));
+            return Ok(Some(hydrate_write_message(&txn, current, None)?));
         }
         record.issue.linked = false;
         txn.open_table(LINEAR_TICKETS)?
@@ -554,7 +706,6 @@ impl Store {
                 },
             },
         ];
-        next.history.extend(changes.iter().cloned());
         let reply = Reply {
             in_reply_to: next.id.clone(),
             from: Address::user(),
@@ -567,12 +718,15 @@ impl Store {
         };
         let deliveries =
             reply_deliveries(&next, &reply, next.sender_awaits() || next.notify_on_linear)?;
-        self.commit(txn, Some(&current), &next, changes, deliveries)?;
-        Ok(Some(next))
+        self.commit_and_hydrate(txn, Some(&current), next, None, &changes, deliveries)
+            .map(Some)
     }
 
-    /// The new message, routed by the forward rules, with its history entries.
-    fn new_message(&self, request: PublishRequest) -> Result<(Message, Vec<HistoryEntry>)> {
+    /// The new core message, its separate payload, and its initial history entries, routed by the forward rules.
+    fn new_message(
+        &self,
+        request: PublishRequest,
+    ) -> Result<(Message, Option<Payload>, Vec<HistoryEntry>)> {
         if request.title.trim().is_empty() {
             return Err(StoreError::Invalid("the title is empty".into()));
         }
@@ -581,6 +735,7 @@ impl Store {
         }
 
         let now = (self.now)();
+        let payload = request.payload;
         let mut message = Message {
             id: format!("msg_{}", Ulid::generate()),
             version: 1,
@@ -591,7 +746,7 @@ impl Store {
             title: request.title,
             body: request.body,
             url: request.url,
-            payload: request.payload,
+            payload: None,
             labels: Vec::new(),
             questions: Vec::new(),
             answers: Vec::new(),
@@ -621,28 +776,44 @@ impl Store {
                 event,
             })
             .collect();
-        message.history.extend(entries.iter().cloned());
-        Ok((message, entries))
+        Ok((message, payload, entries))
     }
 
     pub fn get(&self, id: &str) -> Result<Message> {
         let txn = self.db.begin_read()?;
         let messages = txn.open_table(MESSAGES)?;
-        read_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))
+        let mut message = read_core_message(&messages, id)?
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        let payloads = txn.open_table(MESSAGE_PAYLOADS)?;
+        #[cfg(test)]
+        self.payload_reads.fetch_add(1, Ordering::SeqCst);
+        message.payload = read_payload(&payloads, id)?;
+        let history = txn.open_table(MESSAGE_HISTORY)?;
+        message.history = read_history(&history, id)?;
+        Ok(message)
     }
 
     /// The messages with these ids, without their history, read in one transaction; `None` for an unknown id.
     pub fn get_many(&self, ids: &[String]) -> Result<Vec<Option<Message>>> {
         let txn = self.db.begin_read()?;
         let messages = txn.open_table(MESSAGES)?;
+        let payloads = txn.open_table(MESSAGE_PAYLOADS)?;
         ids.iter()
-            .map(|id| Ok(read_message(&messages, id)?.map(|message| message.summary())))
+            .map(|id| {
+                let Some(mut message) = read_core_message(&messages, id)? else {
+                    return Ok(None);
+                };
+                #[cfg(test)]
+                self.payload_reads.fetch_add(1, Ordering::SeqCst);
+                message.payload = read_payload(&payloads, id)?;
+                Ok(Some(message))
+            })
             .collect()
     }
 
     /// Applies all operations or none. An explicit forward sends even to an existing subscriber.
     pub fn patch(&self, id: &str, if_version: u64, ops: Vec<Op>) -> Result<Message> {
-        self.update(id, Some(if_version), |message| {
+        self.update(id, Some(if_version), |before, message| {
             let mut forwards = ops.iter().filter_map(|op| match op {
                 Op::Forward { to, note } => Some((to, note)),
                 _ => None,
@@ -651,7 +822,6 @@ impl Store {
             if forwards.next().is_some() {
                 return Err(StoreError::Invalid("only one forward per patch".into()));
             }
-            let before = forward.is_none().then(|| message.clone());
             message.apply(&ops).map_err(StoreError::Invalid)?;
             let send = if let Some((recipients, note)) = forward {
                 let mut to: Vec<Address> = Vec::new();
@@ -671,7 +841,7 @@ impl Store {
                         .map(str::to_owned),
                 }
             } else {
-                if before.is_some_and(|before| before == *message) {
+                if before == message {
                     return Ok(None);
                 }
                 Send::Nothing
@@ -688,8 +858,7 @@ impl Store {
         if request.answers.is_empty() && finish.is_none() {
             return Err(StoreError::Invalid("no answers".into()));
         }
-        self.update(id, request.if_version, |message| {
-            let before = message.clone();
+        self.update(id, request.if_version, |before, message| {
             message
                 .record_answers(&request.answers)
                 .map_err(StoreError::Invalid)?;
@@ -697,7 +866,7 @@ impl Store {
                 message.status = Status::Done;
                 message.resolution = finish;
             }
-            if *message == before {
+            if before == message {
                 return Ok(None);
             }
             let send = if let Some(resolution) = finish {
@@ -740,7 +909,7 @@ impl Store {
         if text.is_none() && request.answers.is_empty() {
             return Err(StoreError::Invalid("a reply needs text or answers".into()));
         }
-        self.update(id, None, |message| {
+        self.update(id, None, |_before, message| {
             let reply = Reply {
                 in_reply_to: message.id.clone(),
                 from,
@@ -767,70 +936,138 @@ impl Store {
     pub fn deliveries(&self) -> Result<Vec<Delivery>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(DELIVERIES)?;
+        let bodies = txn.open_table(DELIVERY_BODIES)?;
         let mut found = Vec::new();
         for entry in table.iter()? {
             let (seq, value) = entry?;
-            let mut delivery: Delivery = serde_json::from_slice(value.value())?;
-            delivery.seq = seq.value();
-            found.push(delivery);
+            let seq = seq.value();
+            let meta: StoredDelivery = serde_json::from_slice(value.value())?;
+            #[cfg(test)]
+            self.delivery_body_reads.fetch_add(1, Ordering::SeqCst);
+            let body = bodies
+                .get(seq)?
+                .map(|b| b.value().to_owned())
+                .unwrap_or_default();
+            found.push(meta.into_delivery(seq, body));
         }
         Ok(found)
+    }
+
+    /// Returns the oldest due delivery for each non-busy target address, along with the earliest
+    /// future `due` timestamp among non-busy head items. Non-head, busy, and future items never
+    /// read `DELIVERY_BODIES`.
+    pub fn due_delivery_heads(
+        &self,
+        now: Timestamp,
+        busy: &HashSet<String>,
+    ) -> Result<(Vec<Delivery>, Option<Timestamp>)> {
+        let txn = self.db.begin_read()?;
+        let by_target = txn.open_table(DELIVERIES_BY_TARGET)?;
+        let deliveries = txn.open_table(DELIVERIES)?;
+        let bodies = txn.open_table(DELIVERY_BODIES)?;
+        let mut ready = Vec::new();
+        let mut next_due: Option<Timestamp> = None;
+        let mut cursor: Option<String> = None;
+
+        loop {
+            let next = match &cursor {
+                None => by_target.first()?,
+                Some(prev) => by_target
+                    .range::<(&str, u64)>((
+                        Bound::Excluded((prev.as_str(), u64::MAX)),
+                        Bound::Unbounded,
+                    ))?
+                    .next()
+                    .transpose()?,
+            };
+            let Some((key, _)) = next else {
+                break;
+            };
+            let (target, seq) = key.value();
+            let target = target.to_owned();
+            if !busy.contains(&target)
+                && let Some(meta_guard) = deliveries.get(seq)?
+            {
+                let meta: StoredDelivery = serde_json::from_slice(meta_guard.value())?;
+                if meta.due > now {
+                    next_due = Some(next_due.map_or(meta.due, |earliest| earliest.min(meta.due)));
+                } else {
+                    #[cfg(test)]
+                    self.delivery_body_reads.fetch_add(1, Ordering::SeqCst);
+                    let body = bodies
+                        .get(seq)?
+                        .map(|b| b.value().to_owned())
+                        .unwrap_or_default();
+                    ready.push(meta.into_delivery(seq, body));
+                }
+            }
+            cursor = Some(target);
+        }
+        Ok((ready, next_due))
     }
 
     /// Records one attempt of delivery `seq` in the message's history, without changing the message's version, and
     /// drops the delivery once it succeeded or was given up.
     pub fn record_attempt(&self, seq: u64, outcome: Outcome) -> Result<()> {
         let txn = self.db.begin_write()?;
-        let delivery = {
+        let meta = {
             let table = txn.open_table(DELIVERIES)?;
             table
                 .get(seq)?
-                .map(|value| serde_json::from_slice::<Delivery>(value.value()))
+                .map(|value| serde_json::from_slice::<StoredDelivery>(value.value()))
                 .transpose()?
         };
-        let Some(mut delivery) = delivery else {
+        let Some(mut meta) = meta else {
             return Ok(());
         };
-        delivery.attempt += 1;
+        meta.attempt += 1;
         let (ok, error, retry_at) = match outcome {
             Outcome::Delivered => (true, None, None),
             Outcome::Failed { error, retry_at } => (false, Some(error), retry_at),
         };
-        {
-            let mut table = txn.open_table(DELIVERIES)?;
-            match retry_at {
-                Some(due) => {
-                    delivery.due = due;
-                    table.insert(seq, serde_json::to_vec(&delivery)?.as_slice())?;
-                }
-                None => {
-                    table.remove(seq)?;
-                }
+        match retry_at {
+            Some(due) => {
+                meta.due = due;
+                txn.open_table(DELIVERIES)?
+                    .insert(seq, serde_json::to_vec(&meta)?.as_slice())?;
+            }
+            None => {
+                txn.open_table(DELIVERIES)?.remove(seq)?;
+                txn.open_table(DELIVERY_BODIES)?.remove(seq)?;
+                let target = meta.to.to_string();
+                txn.open_table(DELIVERIES_BY_TARGET)?
+                    .remove((target.as_str(), seq))?;
             }
         }
         let message = {
             let messages = txn.open_table(MESSAGES)?;
-            read_message(&messages, &delivery.message)?
+            read_core_message(&messages, &meta.message)?
         };
-        let Some(mut message) = message else {
+        let Some(message) = message else {
             txn.commit()?;
             return Ok(());
         };
-        let before = message.clone();
         let entry = HistoryEntry {
             at: (self.now)(),
             version: message.version,
             event: HistoryEvent::Delivered {
-                to: delivery.to,
-                reply: delivery.reply,
+                to: meta.to,
+                reply: meta.reply,
                 ok,
-                attempt: delivery.attempt,
+                attempt: meta.attempt,
                 error,
                 retry_at,
             },
         };
-        message.history.push(entry.clone());
-        self.commit(txn, Some(&before), &message, vec![entry], Vec::new())
+        self.commit(
+            txn,
+            Some(&message),
+            &message,
+            None,
+            &[entry],
+            Vec::new(),
+            false,
+        )
     }
 
     /// The most recently updated first, without their history.
@@ -845,62 +1082,89 @@ impl Store {
             .limit
             .unwrap_or(ListQuery::DEFAULT_LIMIT)
             .min(MAX_LIST_LIMIT);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
 
         let txn = self.db.begin_read()?;
         let index = txn.open_table(BY_STATUS)?;
-        let mut keys: Vec<(i128, String)> = Vec::new();
-        match query.status {
-            Some(status) => {
-                let range = (status.as_str(), i128::MIN, "")..(status.as_str(), i128::MAX, "");
-                for entry in index.range(range)? {
-                    let (key, _) = entry?;
-                    let (_, updated, id) = key.value();
-                    keys.push((updated, id.to_string()));
-                }
-            }
-            None => {
-                for entry in index.iter()? {
-                    let (key, _) = entry?;
-                    let (_, updated, id) = key.value();
-                    keys.push((updated, id.to_string()));
-                }
-            }
-        }
-        keys.sort_unstable_by(|a, b| b.cmp(a));
-
         let messages = txn.open_table(MESSAGES)?;
-        let mut found = Vec::new();
-        for (_, id) in keys {
-            if found.len() >= limit {
-                break;
-            }
-            let Some(message) = read_message(&messages, &id)? else {
-                continue;
+        let payloads = if query.omit_payload {
+            None
+        } else {
+            Some(txn.open_table(MESSAGE_PAYLOADS)?)
+        };
+        let mut found = Vec::with_capacity(limit.min(64));
+
+        let mut visit = |id: &str| -> Result<bool> {
+            #[cfg(test)]
+            self.list_message_reads.fetch_add(1, Ordering::SeqCst);
+            let Some(mut message) = read_core_message(&messages, id)? else {
+                return Ok(false);
             };
             if query
                 .source
                 .as_deref()
                 .is_some_and(|source| message.source != source)
             {
-                continue;
+                return Ok(false);
             }
             if subscriber
                 .as_ref()
                 .is_some_and(|subscriber| !message.has_subscriber(subscriber))
             {
-                continue;
+                return Ok(false);
             }
-            let mut summary = message.summary();
-            if query.omit_payload {
-                summary.payload = None;
+            if let Some(payloads) = &payloads {
+                #[cfg(test)]
+                self.payload_reads.fetch_add(1, Ordering::SeqCst);
+                message.payload = read_payload(payloads, &message.id)?;
             }
-            found.push(summary);
+            found.push(message);
+            Ok(found.len() >= limit)
+        };
+
+        match query.status {
+            Some(status) => {
+                let range = (status.as_str(), i128::MIN, "")..(status.as_str(), i128::MAX, "");
+                for entry in index.range(range)?.rev() {
+                    let (key, _) = entry?;
+                    if visit(key.value().2)? {
+                        break;
+                    }
+                }
+            }
+            None => {
+                let mut iters = Vec::with_capacity(Status::ALL.len());
+                let mut heads: Vec<Option<(i128, String)>> = Vec::with_capacity(Status::ALL.len());
+                for status in Status::ALL {
+                    let range = (status.as_str(), i128::MIN, "")..(status.as_str(), i128::MAX, "");
+                    let mut iter = index.range(range)?.rev();
+                    let head = next_index_key(&mut iter)?;
+                    iters.push(iter);
+                    heads.push(head);
+                }
+                while let Some(best) = heads
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, head)| head.as_ref().map(|h| (idx, h)))
+                    .max_by(|(_, a), (_, b)| a.cmp(b))
+                    .map(|(idx, _)| idx)
+                {
+                    let (_, id) = heads[best].take().expect("selected non-empty head");
+                    if visit(&id)? {
+                        break;
+                    }
+                    heads[best] = next_index_key(&mut iters[best])?;
+                }
+            }
         }
         Ok(found)
     }
 
-    /// Hands each message with `status` to `each`, in no particular order, and returns the sequence number of the
-    /// last event, all from one snapshot: the events after it are the changes `each` didn't see.
+    /// Hands each core message (without `history` or `payload`) with `status` to `each`, in no
+    /// particular order, and returns the sequence number of the last event, all from one snapshot:
+    /// the events after it are the changes `each` didn't see.
     pub fn scan_status(&self, status: Status, mut each: impl FnMut(Message)) -> Result<u64> {
         let txn = self.db.begin_read()?;
         let last_seq = last_event_seq(&txn.open_table(EVENTS)?, &txn.open_table(META)?)?;
@@ -909,7 +1173,7 @@ impl Store {
         let range = (status.as_str(), i128::MIN, "")..(status.as_str(), i128::MAX, "");
         for entry in index.range(range)? {
             let (key, _) = entry?;
-            if let Some(message) = read_message(&messages, key.value().2)? {
+            if let Some(message) = read_core_message(&messages, key.value().2)? {
                 each(message);
             }
         }
@@ -924,20 +1188,76 @@ impl Store {
     /// A purge may have removed the events up to it, so a reader that got fewer than `limit` has seen everything up
     /// to that number and goes on from there.
     pub fn events_since(&self, after: u64, limit: usize) -> Result<(Vec<Event>, u64)> {
+        let batch = self.events_since_inner(after, limit, None, true)?;
+        Ok((batch.events, batch.newest))
+    }
+
+    pub(crate) fn events_since_without_payload(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> Result<(Vec<Event>, u64)> {
+        let batch = self.events_since_inner(after, limit, None, false)?;
+        Ok((batch.events, batch.newest))
+    }
+
+    pub(crate) fn events_since_filtered(
+        &self,
+        after: u64,
+        limit: usize,
+        filter: &EventsFilter,
+    ) -> Result<EventsBatch> {
+        self.events_since_inner(after, limit, Some(filter), !filter.omit_payload)
+    }
+
+    fn events_since_inner(
+        &self,
+        after: u64,
+        limit: usize,
+        filter: Option<&EventsFilter>,
+        include_payload: bool,
+    ) -> Result<EventsBatch> {
         #[cfg(test)]
         self.events_reads.fetch_add(1, Ordering::SeqCst);
         let txn = self.db.begin_read()?;
         let events = txn.open_table(EVENTS)?;
+        let payloads = if include_payload {
+            Some(txn.open_table(MESSAGE_PAYLOADS)?)
+        } else {
+            None
+        };
         let mut found = Vec::new();
+        let mut scanned = 0usize;
+        let mut last_scanned = after;
         for entry in events
             .range::<u64>((Bound::Excluded(after), Bound::Unbounded))?
             .take(limit)
         {
-            let (_, value) = entry?;
-            found.push(serde_json::from_slice(value.value())?);
+            let (seq, value) = entry?;
+            scanned += 1;
+            last_scanned = seq.value();
+            let mut event: Event = serde_json::from_slice(value.value())?;
+            if let Some(filter) = filter
+                && !filter.matches(&event)
+            {
+                continue;
+            }
+            if let Some(payloads) = &payloads
+                && let EventBody::Message { message, .. } = &mut event.body
+            {
+                #[cfg(test)]
+                self.payload_reads.fetch_add(1, Ordering::SeqCst);
+                message.payload = read_payload(payloads, &message.id)?;
+            }
+            found.push(event);
         }
-        let last = last_event_seq(&events, &txn.open_table(META)?)?;
-        Ok((found, last))
+        let newest = last_event_seq(&events, &txn.open_table(META)?)?;
+        Ok(EventsBatch {
+            events: found,
+            last_scanned,
+            newest,
+            caught_up: scanned < limit,
+        })
     }
 
     pub fn counts(&self) -> Result<Counts> {
@@ -950,56 +1270,98 @@ impl Store {
     /// deliveries, which carry their own body. Returns how many messages it removed.
     pub fn purge(&self, before: Timestamp) -> Result<usize> {
         let txn = self.db.begin_write()?;
-        let mut write_state = self.write_state.lock().expect("write state lock");
-        let (purged, next_state) = {
-            let mut index = txn.open_table(BY_STATUS)?;
-            let done = Status::Done.as_str();
-            let mut keys: Vec<(i128, String)> = Vec::new();
+        let done = Status::Done.as_str();
+        let keys: Vec<(i128, String)> = {
+            let index = txn.open_table(BY_STATUS)?;
+            let mut keys = Vec::new();
             for entry in index.range((done, i128::MIN, "")..(done, before.as_nanosecond(), ""))? {
                 let (key, _) = entry?;
                 let (_, updated, id) = key.value();
                 keys.push((updated, id.to_string()));
             }
-            let mut messages = txn.open_table(MESSAGES)?;
-            let mut linear_tickets = txn.open_table(LINEAR_TICKETS)?;
-            let mut linear_by_issue = txn.open_table(LINEAR_BY_ISSUE)?;
-            for (updated, id) in &keys {
-                index.remove((done, *updated, id.as_str()))?;
-                messages.remove(id.as_str())?;
-                let removed_issue = linear_tickets
-                    .remove(id.as_str())?
-                    .and_then(|bytes| serde_json::from_slice::<LinearRecord>(bytes.value()).ok())
-                    .map(|record| record.issue.id);
-                if let Some(issue_id) = removed_issue {
-                    linear_by_issue.remove(issue_id.as_str())?;
-                }
+            keys
+        };
+        let expired_purged: Vec<(i128, u64)> = {
+            let purged_index = txn.open_table(PURGED_EVENTS)?;
+            let mut expired = Vec::new();
+            for entry in purged_index.range((i128::MIN, 0u64)..(before.as_nanosecond(), 0u64))? {
+                let (key, _) = entry?;
+                expired.push(key.value());
             }
-            let ids_set: HashSet<String> = keys.into_iter().map(|(_, id)| id).collect();
-            let now_ts = (self.now)();
+            expired
+        };
 
+        let now_ts = (self.now)();
+        let now_secs = now_ts.as_second().max(0) as u64;
+
+        if keys.is_empty() && expired_purged.is_empty() {
+            txn.open_table(META)?.insert(META_LAST_PURGE, now_secs)?;
+            txn.commit()?;
+            return Ok(0);
+        }
+
+        let mut write_state = self.write_state.lock().expect("write state lock");
+        let (purged, next_state) = {
+            #[cfg(test)]
+            self.purge_events_opens.fetch_add(1, Ordering::SeqCst);
             let mut meta = txn.open_table(META)?;
             let mut events = txn.open_table(EVENTS)?;
             let last = last_event_seq(&events, &meta)?;
             if last > 0 {
                 meta.insert(META_LAST_EVENT, last)?;
             }
-            events.retain(|_, value| {
-                let Ok(probe) = serde_json::from_slice::<StoredEventProbe>(value) else {
-                    return true;
-                };
-                match probe.kind.as_deref() {
-                    Some("purged") => probe.at.is_none_or(|at| at >= before),
-                    _ => probe
-                        .message
-                        .is_none_or(|message| !ids_set.contains(&message.id)),
-                }
-            })?;
 
-            let next_state = if !ids_set.is_empty() {
-                let mut next_counts = write_state.counts;
-                next_counts.done = next_counts.done.saturating_sub(ids_set.len() as u64);
-                let mut ids: Vec<String> = ids_set.iter().cloned().collect();
+            if !expired_purged.is_empty() {
+                let mut purged_index = txn.open_table(PURGED_EVENTS)?;
+                for (at_ns, seq) in expired_purged {
+                    purged_index.remove((at_ns, seq))?;
+                    events.remove(seq)?;
+                }
+            }
+
+            let next_state = if !keys.is_empty() {
+                let mut index = txn.open_table(BY_STATUS)?;
+                let mut messages = txn.open_table(MESSAGES)?;
+                let mut payloads = txn.open_table(MESSAGE_PAYLOADS)?;
+                let mut history = txn.open_table(MESSAGE_HISTORY)?;
+                let mut linear_tickets = txn.open_table(LINEAR_TICKETS)?;
+                let mut linear_by_issue = txn.open_table(LINEAR_BY_ISSUE)?;
+
+                let mut ids = Vec::with_capacity(keys.len());
+                for (updated, id) in keys {
+                    index.remove((done, updated, id.as_str()))?;
+                    messages.remove(id.as_str())?;
+                    payloads.remove(id.as_str())?;
+
+                    let event_seqs: Vec<u64> = {
+                        let mut seqs = Vec::new();
+                        for entry in history.range((id.as_str(), 0u64)..=(id.as_str(), u64::MAX))? {
+                            let (key, _) = entry?;
+                            seqs.push(key.value().1);
+                        }
+                        seqs
+                    };
+                    for seq in event_seqs {
+                        history.remove((id.as_str(), seq))?;
+                        events.remove(seq)?;
+                    }
+
+                    let removed_issue = linear_tickets
+                        .remove(id.as_str())?
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<LinearRecord>(bytes.value()).ok()
+                        })
+                        .map(|record| record.issue.id);
+                    if let Some(issue_id) = removed_issue {
+                        linear_by_issue.remove(issue_id.as_str())?;
+                    }
+                    ids.push(id);
+                }
+
+                let purged_count = ids.len();
                 ids.sort();
+                let mut next_counts = write_state.counts;
+                next_counts.done = next_counts.done.saturating_sub(purged_count as u64);
                 let seq = last + 1;
                 let event = Event {
                     seq,
@@ -1007,18 +1369,25 @@ impl Store {
                     body: EventBody::Purged { at: now_ts, ids },
                 };
                 events.insert(seq, serde_json::to_vec(&event)?.as_slice())?;
+                txn.open_table(PURGED_EVENTS)?
+                    .insert((now_ts.as_nanosecond(), seq), ())?;
                 meta.insert(META_LAST_EVENT, seq)?;
-                Some(StoreState {
-                    last_seq: seq.max(write_state.last_seq),
-                    counts: next_counts,
-                })
+                Some((
+                    purged_count,
+                    StoreState {
+                        last_seq: seq.max(write_state.last_seq),
+                        counts: next_counts,
+                    },
+                ))
             } else {
                 None
             };
 
-            let now = now_ts.as_second().max(0) as u64;
-            meta.insert(META_LAST_PURGE, now)?;
-            (ids_set.len(), next_state)
+            meta.insert(META_LAST_PURGE, now_secs)?;
+            match next_state {
+                Some((count, updated)) => (count, Some(updated)),
+                None => (0, None),
+            }
         };
         txn.commit()?;
         if let Some(updated) = next_state {
@@ -1056,30 +1425,31 @@ impl Store {
         Ok((Some(purged), next_after(now)))
     }
 
-    /// `change` edits the message and names the history event, or returns `None` when it
+    /// `change` edits the core message and names the history event, or returns `None` when it
     /// changed nothing.
     fn update(
         &self,
         id: &str,
         if_version: Option<u64>,
-        change: impl FnOnce(&mut Message) -> Result<Option<Change>>,
+        change: impl FnOnce(&Message, &mut Message) -> Result<Option<Change>>,
     ) -> Result<Message> {
         let txn = self.db.begin_write()?;
         let current = {
             let messages = txn.open_table(MESSAGES)?;
-            read_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))?
+            read_core_message(&messages, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))?
         };
         if let Some(expected) = if_version
             && expected != current.version
         {
+            let full = hydrate_write_message(&txn, current, None)?;
             return Err(StoreError::Conflict {
                 expected,
-                current: Box::new(current),
+                current: Box::new(full),
             });
         }
         let mut next = current.clone();
-        let Some(change) = change(&mut next)? else {
-            return Ok(current);
+        let Some(change) = change(&current, &mut next)? else {
+            return hydrate_write_message(&txn, current, None);
         };
         next.version += 1;
         next.updated = (self.now)().max(current.updated);
@@ -1088,69 +1458,182 @@ impl Store {
             version: next.version,
             event: change.event,
         };
-        next.history.push(entry.clone());
+        let mut loaded_payload: Option<Option<Payload>> = None;
         let deliveries = match &change.send {
             Send::Nothing => Vec::new(),
-            Send::Forward { to, note } => forward_deliveries(&next, to, note.as_deref())?,
+            Send::Forward { to, note } => {
+                if has_deliverable_target(to) {
+                    let payloads = txn.open_table(MESSAGE_PAYLOADS)?;
+                    #[cfg(test)]
+                    self.payload_reads.fetch_add(1, Ordering::SeqCst);
+                    let mut payload = read_payload(&payloads, &next.id)?;
+                    let deliveries =
+                        forward_deliveries(&mut next, &mut payload, to, note.as_deref())?;
+                    loaded_payload = Some(payload);
+                    deliveries
+                } else {
+                    Vec::new()
+                }
+            }
             Send::Reply { reply, to_sender } => reply_deliveries(&next, reply, *to_sender)?,
         };
-        self.commit(txn, Some(&current), &next, vec![entry], deliveries)?;
-        Ok(next)
+        self.commit_and_hydrate(
+            txn,
+            Some(&current),
+            next,
+            loaded_payload,
+            &[entry],
+            deliveries,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_commit(
+        &self,
+        txn: &WriteTransaction,
+        old: Option<&Message>,
+        message: &Message,
+        new_payload: Option<&Payload>,
+        changes: &[HistoryEntry],
+        deliveries: Vec<Delivery>,
+        write_core: bool,
+        next_counts: Counts,
+    ) -> Result<u64> {
+        debug_assert!(message.payload.is_none() && message.history.is_empty());
+        let previous_status = old.map(|m| m.status).filter(|&prev| prev != message.status);
+
+        if write_core {
+            #[cfg(test)]
+            self.message_writes.fetch_add(1, Ordering::SeqCst);
+            txn.open_table(MESSAGES)?
+                .insert(message.id.as_str(), serde_json::to_vec(message)?.as_slice())?;
+        }
+
+        if let Some(payload) = new_payload {
+            txn.open_table(MESSAGE_PAYLOADS)?
+                .insert(message.id.as_str(), payload.get())?;
+        }
+
+        let new_key = index_key(message);
+        let old_key = old.map(index_key);
+        if old_key != Some(new_key) {
+            #[cfg(test)]
+            self.by_status_writes.fetch_add(1, Ordering::SeqCst);
+            let mut index = txn.open_table(BY_STATUS)?;
+            if let Some(old_key) = old_key {
+                index.remove(old_key)?;
+            }
+            index.insert(new_key, ())?;
+        }
+
+        if !deliveries.is_empty() {
+            let mut queue = txn.open_table(DELIVERIES)?;
+            let mut bodies = txn.open_table(DELIVERY_BODIES)?;
+            let mut by_target = txn.open_table(DELIVERIES_BY_TARGET)?;
+            for (key, delivery) in (last_key(&queue)? + 1..).zip(deliveries) {
+                let meta = StoredDelivery::from_delivery(&delivery);
+                let target = delivery.to.to_string();
+                queue.insert(key, serde_json::to_vec(&meta)?.as_slice())?;
+                bodies.insert(key, delivery.body.as_str())?;
+                by_target.insert((target.as_str(), key), ())?;
+            }
+        }
+
+        let mut events = txn.open_table(EVENTS)?;
+        let mut history = txn.open_table(MESSAGE_HISTORY)?;
+        let mut seq = last_event_seq(&events, &txn.open_table(META)?)?;
+        for change in changes {
+            seq += 1;
+            history.insert(
+                (message.id.as_str(), seq),
+                serde_json::to_vec(change)?.as_slice(),
+            )?;
+            let event = BorrowedMessageEvent {
+                seq,
+                counts: next_counts,
+                previous_status,
+                change,
+                message,
+            };
+            events.insert(seq, serde_json::to_vec(&event)?.as_slice())?;
+        }
+        Ok(seq)
     }
 
     /// Stores the message with an event for each of `changes` and queues `deliveries`, all in `txn`.
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &self,
         txn: WriteTransaction,
         old: Option<&Message>,
         message: &Message,
-        changes: Vec<HistoryEntry>,
+        new_payload: Option<&Payload>,
+        changes: &[HistoryEntry],
         deliveries: Vec<Delivery>,
+        write_core: bool,
     ) -> Result<()> {
+        self.commit_with(
+            txn,
+            old,
+            message,
+            new_payload,
+            changes,
+            deliveries,
+            write_core,
+            |_| Ok(()),
+        )
+    }
+
+    fn commit_and_hydrate(
+        &self,
+        txn: WriteTransaction,
+        old: Option<&Message>,
+        mut message: Message,
+        loaded_payload: Option<Option<Payload>>,
+        changes: &[HistoryEntry],
+        deliveries: Vec<Delivery>,
+    ) -> Result<Message> {
+        let (payload, history) =
+            self.commit_with(txn, old, &message, None, changes, deliveries, true, |txn| {
+                read_message_extras(txn, &message.id, loaded_payload)
+            })?;
+        message.payload = payload;
+        message.history = history;
+        Ok(message)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_with<T>(
+        &self,
+        txn: WriteTransaction,
+        old: Option<&Message>,
+        message: &Message,
+        new_payload: Option<&Payload>,
+        changes: &[HistoryEntry],
+        deliveries: Vec<Delivery>,
+        write_core: bool,
+        before_commit: impl FnOnce(&WriteTransaction) -> Result<T>,
+    ) -> Result<T> {
         let mut write_state = self.write_state.lock().expect("write state lock");
         let mut next_counts = write_state.counts;
-        if let Some(old) = old {
-            next_counts.remove_message(old);
-        }
-        next_counts.add_message(message);
-        let previous_status = old.map(|m| m.status).filter(|&prev| prev != message.status);
-
-        let enqueued = !deliveries.is_empty();
-        let seq = {
-            txn.open_table(MESSAGES)?
-                .insert(message.id.as_str(), serde_json::to_vec(message)?.as_slice())?;
-
-            let mut index = txn.open_table(BY_STATUS)?;
+        if write_core {
             if let Some(old) = old {
-                index.remove(index_key(old))?;
+                next_counts.remove_message(old);
             }
-            index.insert(index_key(message), ())?;
-
-            if enqueued {
-                let mut queue = txn.open_table(DELIVERIES)?;
-                for (key, delivery) in (last_key(&queue)? + 1..).zip(deliveries) {
-                    queue.insert(key, serde_json::to_vec(&delivery)?.as_slice())?;
-                }
-            }
-
-            let mut events = txn.open_table(EVENTS)?;
-            let mut seq = last_event_seq(&events, &txn.open_table(META)?)?;
-            let summary = message.summary();
-            for change in changes {
-                seq += 1;
-                let event = Event {
-                    seq,
-                    counts: next_counts,
-                    body: EventBody::Message {
-                        previous_status,
-                        change: Box::new(change),
-                        message: Box::new(summary.clone()),
-                    },
-                };
-                events.insert(seq, serde_json::to_vec(&event)?.as_slice())?;
-            }
-            seq
-        };
+            next_counts.add_message(message);
+        }
+        let enqueued = !deliveries.is_empty();
+        let seq = self.write_commit(
+            &txn,
+            old,
+            message,
+            new_payload,
+            changes,
+            deliveries,
+            write_core,
+            next_counts,
+        )?;
+        let out = before_commit(&txn)?;
         txn.commit()?;
         let updated = StoreState {
             last_seq: seq.max(write_state.last_seq),
@@ -1161,11 +1644,127 @@ impl Store {
         if enqueued {
             self.deliveries.send_modify(|count| *count += 1);
         }
-        Ok(())
+        Ok(out)
     }
 }
 
-fn init(db: &Database) -> Result<StoreState> {
+struct BorrowedMessageEvent<'a> {
+    seq: u64,
+    counts: Counts,
+    previous_status: Option<Status>,
+    change: &'a HistoryEntry,
+    message: &'a Message,
+}
+
+impl Serialize for BorrowedMessageEvent<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let len = 5 + usize::from(self.previous_status.is_some());
+        let mut state = serializer.serialize_struct("Event", len)?;
+        state.serialize_field("seq", &self.seq)?;
+        state.serialize_field("counts", &self.counts)?;
+        state.serialize_field("kind", "message")?;
+        if let Some(previous) = self.previous_status {
+            state.serialize_field("previous_status", &previous)?;
+        }
+        state.serialize_field("change", self.change)?;
+        state.serialize_field("message", self.message)?;
+        state.end()
+    }
+}
+
+fn schema_version_error(other: u64) -> StoreError {
+    if other < SCHEMA_VERSION {
+        StoreError::Invalid(format!(
+            "the database has schema version {other}, older than this server's {SCHEMA_VERSION}, and \
+             can't be migrated: move it aside to start an empty one"
+        ))
+    } else {
+        StoreError::Invalid(format!(
+            "the database has schema version {other}; this server knows {SCHEMA_VERSION}"
+        ))
+    }
+}
+
+fn open_existing_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+    txn: &ReadTransaction,
+    def: TableDefinition<'_, K, V>,
+) -> Result<Option<ReadOnlyTable<K, V>>> {
+    match txn.open_table(def) {
+        Ok(table) => Ok(Some(table)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn read_initial_state(
+    meta: &impl ReadableTable<&'static str, u64>,
+    by_status: &impl ReadableTable<(&'static str, i128, &'static str), ()>,
+    events: &impl ReadableTable<u64, &'static [u8]>,
+    linear_tickets: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<StoreState> {
+    let last_seq = last_event_seq(events, meta)?;
+    let has_linear = !linear_tickets.is_empty()?;
+    let mut counts = Counts::default();
+    for entry in by_status.iter()? {
+        let (key, _) = entry?;
+        let (status_str, _, id) = key.value();
+        if let Ok(status) = status_str.parse::<Status>() {
+            counts.add(status);
+            if status == Status::Pending
+                && (!has_linear
+                    || !read_linear(linear_tickets, id)?.is_some_and(|r| r.issue.linked))
+            {
+                counts.waiting += 1;
+            }
+        }
+    }
+    Ok(StoreState { last_seq, counts })
+}
+
+fn try_init_read(db: &Database) -> Result<Option<StoreState>> {
+    let txn = db.begin_read()?;
+    let Some(meta) = open_existing_table(&txn, META)? else {
+        return Ok(None);
+    };
+    match meta.get(META_SCHEMA)?.map(|value| value.value()) {
+        None => return Ok(None),
+        Some(SCHEMA_VERSION) => {}
+        Some(other) => return Err(schema_version_error(other)),
+    }
+    if open_existing_table(&txn, MESSAGES)?.is_none()
+        || open_existing_table(&txn, MESSAGE_PAYLOADS)?.is_none()
+        || open_existing_table(&txn, MESSAGE_HISTORY)?.is_none()
+        || open_existing_table(&txn, PURGED_EVENTS)?.is_none()
+        || open_existing_table(&txn, IDEMPOTENCY)?.is_none()
+        || open_existing_table(&txn, FEEDS)?.is_none()
+        || open_existing_table(&txn, FEED_ITEMS)?.is_none()
+        || open_existing_table(&txn, DELIVERIES)?.is_none()
+        || open_existing_table(&txn, DELIVERY_BODIES)?.is_none()
+        || open_existing_table(&txn, DELIVERIES_BY_TARGET)?.is_none()
+        || open_existing_table(&txn, LINEAR_BY_ISSUE)?.is_none()
+    {
+        return Ok(None);
+    }
+    let Some(by_status) = open_existing_table(&txn, BY_STATUS)? else {
+        return Ok(None);
+    };
+    let Some(events) = open_existing_table(&txn, EVENTS)? else {
+        return Ok(None);
+    };
+    let Some(linear_tickets) = open_existing_table(&txn, LINEAR_TICKETS)? else {
+        return Ok(None);
+    };
+    read_initial_state(&meta, &by_status, &events, &linear_tickets).map(Some)
+}
+
+fn init(db: &Database) -> Result<(StoreState, bool)> {
+    if let Some(state) = try_init_read(db)? {
+        return Ok((state, false));
+    }
     let txn = db.begin_write()?;
     let state = {
         let mut meta = txn.open_table(META)?;
@@ -1175,45 +1774,26 @@ fn init(db: &Database) -> Result<StoreState> {
                 meta.insert(META_SCHEMA, SCHEMA_VERSION)?;
             }
             Some(SCHEMA_VERSION) => {}
-            Some(other) if other < SCHEMA_VERSION => {
-                return Err(StoreError::Invalid(format!(
-                    "the database has schema version {other}, older than this server's {SCHEMA_VERSION}, and \
-                     can't be migrated: move it aside to start an empty one"
-                )));
-            }
-            Some(other) => {
-                return Err(StoreError::Invalid(format!(
-                    "the database has schema version {other}; this server knows {SCHEMA_VERSION}"
-                )));
-            }
+            Some(other) => return Err(schema_version_error(other)),
         }
-        let messages = txn.open_table(MESSAGES)?;
+        txn.open_table(MESSAGES)?;
+        txn.open_table(MESSAGE_PAYLOADS)?;
+        txn.open_table(MESSAGE_HISTORY)?;
         let by_status = txn.open_table(BY_STATUS)?;
+        txn.open_table(PURGED_EVENTS)?;
         txn.open_table(IDEMPOTENCY)?;
         txn.open_table(FEEDS)?;
         txn.open_table(FEED_ITEMS)?;
         txn.open_table(DELIVERIES)?;
-        txn.open_table(LINEAR_TICKETS)?;
+        txn.open_table(DELIVERY_BODIES)?;
+        txn.open_table(DELIVERIES_BY_TARGET)?;
+        let linear_tickets = txn.open_table(LINEAR_TICKETS)?;
         txn.open_table(LINEAR_BY_ISSUE)?;
         let events = txn.open_table(EVENTS)?;
-        let last_seq = last_event_seq(&events, &meta)?;
-        let mut counts = Counts::default();
-        for entry in by_status.iter()? {
-            let (key, _) = entry?;
-            let (status_str, _, id) = key.value();
-            if let Ok(status) = status_str.parse::<Status>() {
-                counts.add(status);
-                if status == Status::Pending
-                    && read_message(&messages, id)?.is_some_and(|m| m.is_waiting())
-                {
-                    counts.waiting += 1;
-                }
-            }
-        }
-        StoreState { last_seq, counts }
+        read_initial_state(&meta, &by_status, &events, &linear_tickets)?
     };
     txn.commit()?;
-    Ok(state)
+    Ok((state, true))
 }
 
 fn last_key(table: &impl ReadableTable<u64, &'static [u8]>) -> Result<u64> {
@@ -1228,21 +1808,55 @@ fn last_event_seq(
     Ok(last_key(events)?.max(kept))
 }
 
-/// Minimal fields read from a stored event row during purge pruning.
-#[derive(Deserialize)]
-struct StoredEventProbe {
-    kind: Option<String>,
-    message: Option<MessageId>,
-    at: Option<Timestamp>,
-}
-
-#[derive(Deserialize)]
-struct MessageId {
-    id: String,
+fn next_index_key<'a>(
+    iter: &mut impl Iterator<
+        Item = std::result::Result<
+            (
+                redb::AccessGuard<'a, (&'static str, i128, &'static str)>,
+                redb::AccessGuard<'a, ()>,
+            ),
+            redb::StorageError,
+        >,
+    >,
+) -> Result<Option<(i128, String)>> {
+    match iter.next() {
+        Some(Ok((key, _))) => {
+            let (_, updated, id) = key.value();
+            Ok(Some((updated, id.to_string())))
+        }
+        Some(Err(err)) => Err(err.into()),
+        None => Ok(None),
+    }
 }
 
 fn reply_command(id: &str) -> String {
     format!("hc-inbox-cli reply {id} --text …")
+}
+
+fn push_notes_reply(
+    message: &Message,
+    at: Timestamp,
+    notes: String,
+    changes: &mut Vec<HistoryEntry>,
+    deliveries: &mut Vec<Delivery>,
+) -> Result<()> {
+    let reply = Reply {
+        in_reply_to: message.id.clone(),
+        from: Address::user(),
+        original_sender: message.sender.clone(),
+        resolution: None,
+        answers: Vec::new(),
+        text: Some(notes),
+        linear: None,
+        reply_to: reply_command(&message.id),
+    };
+    deliveries.extend(reply_deliveries(message, &reply, true)?);
+    changes.push(HistoryEntry {
+        at,
+        version: message.version,
+        event: HistoryEvent::Replied { reply },
+    });
+    Ok(())
 }
 
 fn queued(message: &Message, to: Address, reply: bool, body: String) -> Delivery {
@@ -1257,35 +1871,58 @@ fn queued(message: &Message, to: Address, reply: bool, body: String) -> Delivery
     }
 }
 
-/// The message, for each of `to` other than the user.
-fn message_deliveries(message: &Message, to: &[Address]) -> Result<Vec<Delivery>> {
-    let body = serde_json::to_string(&message.summary())?;
-    Ok(queued_messages(message, to, &body))
+fn has_deliverable_target(to: &[Address]) -> bool {
+    to.iter().any(|target| target.kind != AddressKind::User)
+}
+
+/// The message, for each subscriber other than the user, without cloning the message or payload.
+fn message_deliveries(
+    message: &mut Message,
+    payload: &mut Option<Payload>,
+) -> Result<Vec<Delivery>> {
+    if !has_deliverable_target(&message.subscribers) {
+        return Ok(Vec::new());
+    }
+    debug_assert!(message.history.is_empty());
+    message.payload = payload.take();
+    let body = serde_json::to_string(&*message);
+    *payload = message.payload.take();
+    let body = body?;
+    Ok(queued_messages(message, &message.subscribers, &body))
 }
 
 fn forward_deliveries(
-    message: &Message,
+    message: &mut Message,
+    payload: &mut Option<Payload>,
     to: &[Address],
     note: Option<&str>,
 ) -> Result<Vec<Delivery>> {
+    if !has_deliverable_target(to) {
+        return Ok(Vec::new());
+    }
     #[derive(Serialize)]
-    struct Forwarded {
+    struct Forwarded<'a> {
         #[serde(flatten)]
-        message: Message,
+        message: &'a Message,
         forwarded: bool,
     }
 
-    let mut snapshot = message.summary();
+    debug_assert!(message.history.is_empty());
+    let orig_body_len = message.body.len();
     if let Some(note) = note {
-        if !snapshot.body.is_empty() {
-            snapshot.body.push_str("\n\n");
+        if !message.body.is_empty() {
+            message.body.push_str("\n\n");
         }
-        snapshot.body.push_str(note);
+        message.body.push_str(note);
     }
+    message.payload = payload.take();
     let body = serde_json::to_string(&Forwarded {
-        message: snapshot,
+        message: &*message,
         forwarded: true,
-    })?;
+    });
+    *payload = message.payload.take();
+    message.body.truncate(orig_body_len);
+    let body = body?;
     Ok(queued_messages(message, to, &body))
 }
 
@@ -1309,6 +1946,9 @@ fn reply_deliveries(message: &Message, reply: &Reply, to_sender: bool) -> Result
             targets.push(target);
         }
     }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
     let body = serde_json::to_string(reply)?;
     Ok(targets
         .into_iter()
@@ -1324,7 +1964,7 @@ fn index_key(message: &Message) -> (&str, i128, &str) {
     )
 }
 
-fn read_message(
+fn read_core_message(
     messages: &impl ReadableTable<&'static str, &'static [u8]>,
     id: &str,
 ) -> Result<Option<Message>> {
@@ -1332,6 +1972,52 @@ fn read_message(
         Some(value) => Ok(Some(serde_json::from_slice(value.value())?)),
         None => Ok(None),
     }
+}
+
+fn read_payload(
+    payloads: &impl ReadableTable<&'static str, &'static str>,
+    id: &str,
+) -> Result<Option<Payload>> {
+    match payloads.get(id)? {
+        Some(value) => Ok(Some(Payload::from_json(value.value().to_owned())?)),
+        None => Ok(None),
+    }
+}
+
+fn read_history(
+    history: &impl ReadableTable<(&'static str, u64), &'static [u8]>,
+    id: &str,
+) -> Result<Vec<HistoryEntry>> {
+    let mut entries = Vec::new();
+    for entry in history.range((id, 0u64)..=(id, u64::MAX))? {
+        let (_, value) = entry?;
+        entries.push(serde_json::from_slice(value.value())?);
+    }
+    Ok(entries)
+}
+
+fn read_message_extras(
+    txn: &WriteTransaction,
+    id: &str,
+    loaded_payload: Option<Option<Payload>>,
+) -> Result<(Option<Payload>, Vec<HistoryEntry>)> {
+    let payload = match loaded_payload {
+        Some(payload) => payload,
+        None => read_payload(&txn.open_table(MESSAGE_PAYLOADS)?, id)?,
+    };
+    let history = read_history(&txn.open_table(MESSAGE_HISTORY)?, id)?;
+    Ok((payload, history))
+}
+
+fn hydrate_write_message(
+    txn: &WriteTransaction,
+    mut message: Message,
+    loaded_payload: Option<Option<Payload>>,
+) -> Result<Message> {
+    let (payload, history) = read_message_extras(txn, &message.id, loaded_payload)?;
+    message.payload = payload;
+    message.history = history;
+    Ok(message)
 }
 
 fn read_linear(
@@ -1383,21 +2069,49 @@ mod tests {
 
     #[test]
     fn an_older_schema_is_refused_with_what_to_do() {
+        for old_version in [1_u64, 2_u64] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("inbox.redb");
+            drop(Store::open(&path).unwrap());
+            {
+                let db = Database::create(&path).unwrap();
+                let txn = db.begin_write().unwrap();
+                txn.open_table(META)
+                    .unwrap()
+                    .insert(META_SCHEMA, old_version)
+                    .unwrap();
+                txn.commit().unwrap();
+            }
+            let err = format!("{:#}", Store::open(&path).err().unwrap());
+            assert!(
+                err.contains(&format!(
+                    "schema version {old_version}, older than this server's {SCHEMA_VERSION}"
+                )),
+                "{err}"
+            );
+            assert!(err.contains("move it aside"), "{err}");
+        }
+
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("inbox.redb");
+        let path = dir.path().join("future.redb");
         drop(Store::open(&path).unwrap());
         {
             let db = Database::create(&path).unwrap();
             let txn = db.begin_write().unwrap();
             txn.open_table(META)
                 .unwrap()
-                .insert(META_SCHEMA, 1)
+                .insert(META_SCHEMA, SCHEMA_VERSION + 1)
                 .unwrap();
             txn.commit().unwrap();
         }
         let err = format!("{:#}", Store::open(&path).err().unwrap());
-        assert!(err.contains("schema version 1, older than"), "{err}");
-        assert!(err.contains("move it aside"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "schema version {}; this server knows {SCHEMA_VERSION}",
+                SCHEMA_VERSION + 1
+            )),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2973,5 +3687,609 @@ mod tests {
             )
             .unwrap();
         assert!(enqueued.has_changed().unwrap());
+    }
+
+    #[test]
+    fn init_fast_paths_initialized_v3_database_with_read_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.redb");
+        let (waiting_id, linked_id) = {
+            let store = Store::open(&path).unwrap();
+            assert!(
+                store.opened_with_write_txn(),
+                "fresh db initializes via write txn"
+            );
+            let waiting = store
+                .publish(PublishRequest {
+                    title: "waiting".into(),
+                    status: Some(Status::Pending),
+                    payload: Some(Payload::from_json(r#"{"big":18446744073709551619}"#).unwrap()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0;
+            let linked = store
+                .publish(PublishRequest {
+                    title: "linked".into(),
+                    status: Some(Status::Pending),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0;
+            store
+                .save_linear(
+                    &linked.id,
+                    None,
+                    LinearRecord {
+                        issue: LinearIssue {
+                            id: "iss-1".into(),
+                            identifier: "ENG-1".into(),
+                            url: "https://linear.app/x/issue/ENG-1".into(),
+                            linked: true,
+                        },
+                        team_id: "team-1".into(),
+                        questions: BTreeMap::new(),
+                        documents: Vec::new(),
+                    },
+                )
+                .unwrap();
+            (waiting.id, linked.id)
+        };
+
+        let store = Store::open(&path).unwrap();
+        assert!(
+            !store.opened_with_write_txn(),
+            "reopen of initialized v3 db must use read transaction"
+        );
+        assert_eq!(store.last_seq(), 3);
+        assert_eq!(
+            store.counts().unwrap(),
+            Counts {
+                pending: 2,
+                waiting: 1,
+                ..Default::default()
+            }
+        );
+        let waiting = store.get(&waiting_id).unwrap();
+        assert_eq!(
+            waiting.payload.unwrap().get(),
+            r#"{"big":18446744073709551619}"#
+        );
+        assert_eq!(waiting.history.len(), 1);
+        assert!(store.get(&linked_id).unwrap().linear.unwrap().linked);
+    }
+
+    #[test]
+    fn v3_separates_payload_and_history_and_skips_redundant_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.redb");
+        let raw_payload = format!(r#"{{"blob":"{}"}}"#, "x".repeat(4096));
+        let store = Store::open(&path).unwrap();
+
+        let (msg, _) = store
+            .publish(PublishRequest {
+                title: "big".into(),
+                payload: Some(Payload::from_json(&raw_payload).unwrap()),
+                subscribers: vec![Address::new(AddressKind::Hc, "t1")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.message_writes(), 1);
+        assert_eq!(store.by_status_writes(), 1);
+        assert_eq!(store.payload_reads(), 0);
+
+        let seq = store.deliveries().unwrap()[0].seq;
+        let retry_at = Timestamp::now();
+        store
+            .record_attempt(
+                seq,
+                Outcome::Failed {
+                    error: "busy".into(),
+                    retry_at: Some(retry_at),
+                },
+            )
+            .unwrap();
+        store.record_attempt(seq, Outcome::Delivered).unwrap();
+        assert_eq!(
+            store.message_writes(),
+            1,
+            "record_attempt must not rewrite MESSAGES"
+        );
+        assert_eq!(
+            store.by_status_writes(),
+            1,
+            "record_attempt must not touch BY_STATUS"
+        );
+        assert_eq!(
+            store.payload_reads(),
+            0,
+            "record_attempt must not read MESSAGE_PAYLOADS"
+        );
+
+        let full = store.get(&msg.id).unwrap();
+        assert_eq!(full.payload.as_ref().unwrap().get(), raw_payload);
+        assert_eq!(full.history.len(), 3);
+
+        // Verify stored MESSAGES and EVENTS rows do not embed payload or history.
+        let rtxn = store.db.begin_read().unwrap();
+        let raw_msg: Message = serde_json::from_slice(
+            rtxn.open_table(MESSAGES)
+                .unwrap()
+                .get(msg.id.as_str())
+                .unwrap()
+                .unwrap()
+                .value(),
+        )
+        .unwrap();
+        assert!(raw_msg.payload.is_none());
+        assert!(raw_msg.history.is_empty());
+
+        let raw_event: Event = serde_json::from_slice(
+            rtxn.open_table(EVENTS)
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .unwrap()
+                .value(),
+        )
+        .unwrap();
+        assert!(raw_event.message().unwrap().payload.is_none());
+        assert!(raw_event.message().unwrap().history.is_empty());
+
+        assert_eq!(
+            rtxn.open_table(MESSAGE_PAYLOADS)
+                .unwrap()
+                .get(msg.id.as_str())
+                .unwrap()
+                .unwrap()
+                .value(),
+            raw_payload
+        );
+        drop(rtxn);
+
+        // Same-timestamp, same-status patch skips BY_STATUS rewrite.
+        static FIXED: AtomicI64 = AtomicI64::new(0);
+        fn fixed_clock() -> Timestamp {
+            Timestamp::from_nanosecond(FIXED.load(AtomicOrdering::SeqCst).into()).unwrap()
+        }
+        FIXED.store(msg.updated.as_nanosecond() as i64, AtomicOrdering::SeqCst);
+        let mut store = store;
+        store.now = fixed_clock;
+        let before_by_status = store.by_status_writes();
+        store
+            .patch(&msg.id, 1, vec![Op::AddLabel("same-ts".into())])
+            .unwrap();
+        assert_eq!(store.by_status_writes(), before_by_status);
+    }
+
+    #[test]
+    fn list_reverse_merges_across_statuses_in_o_limit_and_respects_omit_payload() {
+        static NOW: AtomicI64 = AtomicI64::new(0);
+        fn clock() -> Timestamp {
+            Timestamp::from_nanosecond(NOW.load(AtomicOrdering::SeqCst).into()).unwrap()
+        }
+        let (_dir, mut store) = store();
+        store.now = clock;
+        let base: i64 = 1_800_000_000_000_000_000;
+
+        let mut all_expected: Vec<(i128, String, Status)> = Vec::new();
+        for i in 0..24_i64 {
+            let status = Status::ALL[(i % 4) as usize];
+            // Create deliberate timestamp ties every 3 messages across different statuses.
+            let ts = base + (i / 3) * 1_000_000;
+            NOW.store(ts, AtomicOrdering::SeqCst);
+            let mut msg = store
+                .publish(PublishRequest {
+                    title: format!("m{i}"),
+                    source: Some(if i % 2 == 0 { "feed:a" } else { "feed:b" }.into()),
+                    status: Some(Status::Pending),
+                    payload: Some(Payload::from_json(format!(r#"{{"i":{i}}}"#)).unwrap()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0;
+            if status != Status::Pending {
+                msg = store
+                    .patch(&msg.id, 1, vec![Op::SetStatus(status)])
+                    .unwrap();
+            }
+            all_expected.push((msg.updated.as_nanosecond(), msg.id, status));
+        }
+        all_expected.sort_unstable_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+
+        // Single-status reverse iteration reads exactly `limit` messages and zero payloads with omit_payload.
+        let before_reads = store.list_message_reads();
+        let before_payloads = store.payload_reads();
+        let done_top2 = store
+            .list(&ListQuery {
+                status: Some(Status::Done),
+                limit: Some(2),
+                omit_payload: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let expected_done: Vec<String> = all_expected
+            .iter()
+            .filter(|(_, _, s)| *s == Status::Done)
+            .take(2)
+            .map(|(_, id, _)| id.clone())
+            .collect();
+        assert_eq!(
+            done_top2.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            expected_done
+        );
+        assert!(
+            done_top2
+                .iter()
+                .all(|m| m.payload.is_none() && m.history.is_empty())
+        );
+        assert_eq!(store.list_message_reads() - before_reads, 2);
+        assert_eq!(store.payload_reads() - before_payloads, 0);
+
+        // Unset status merges all 4 reverse iterators and reads exactly `limit` messages.
+        let before_reads = store.list_message_reads();
+        let before_payloads = store.payload_reads();
+        let top5 = store
+            .list(&ListQuery {
+                limit: Some(5),
+                omit_payload: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let expected_top5: Vec<String> = all_expected
+            .iter()
+            .take(5)
+            .map(|(_, id, _)| id.clone())
+            .collect();
+        assert_eq!(
+            top5.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            expected_top5
+        );
+        assert_eq!(store.list_message_reads() - before_reads, 5);
+        assert_eq!(store.payload_reads() - before_payloads, 0);
+
+        // With omit_payload=false and a source filter, payloads are read only for matched rows.
+        let before_payloads = store.payload_reads();
+        let filtered = store
+            .list(&ListQuery {
+                source: Some("feed:a".into()),
+                limit: Some(3),
+                omit_payload: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 3);
+        assert!(filtered.iter().all(|m| m.payload.is_some()));
+        assert_eq!(store.payload_reads() - before_payloads, 3);
+
+        // limit=0 returns immediately without reading messages.
+        let before_reads = store.list_message_reads();
+        assert!(
+            store
+                .list(&ListQuery {
+                    limit: Some(0),
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.list_message_reads(), before_reads);
+
+        // Full unfiltered list matches exact descending (updated, id) order across all 4 statuses.
+        let all = store
+            .list(&ListQuery {
+                limit: Some(100),
+                omit_payload: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            all.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            all_expected
+                .iter()
+                .map(|(_, id, _)| id.clone())
+                .collect::<Vec<_>>()
+        );
+
+        // Filtered events with omit_payload=true or non-matching filter never touch MESSAGE_PAYLOADS.
+        let before_payloads = store.payload_reads();
+        let omit_filter = hc_inbox_proto::EventsQuery {
+            omit_payload: true,
+            ..Default::default()
+        }
+        .into_filter()
+        .unwrap();
+        let batch = store.events_since_filtered(0, 100, &omit_filter).unwrap();
+        assert!(!batch.events.is_empty());
+        assert!(
+            batch
+                .events
+                .iter()
+                .all(|e| e.message().is_none_or(|m| m.payload.is_none()))
+        );
+        assert_eq!(store.payload_reads(), before_payloads);
+
+        let none_filter = hc_inbox_proto::EventsQuery {
+            source: Some("feed:nonexistent".into()),
+            ..Default::default()
+        }
+        .into_filter()
+        .unwrap();
+        let batch = store.events_since_filtered(0, 100, &none_filter).unwrap();
+        assert!(batch.events.is_empty());
+        assert_eq!(store.payload_reads(), before_payloads);
+    }
+
+    #[test]
+    fn due_delivery_heads_skips_non_head_busy_and_future_bodies() {
+        let (_dir, store) = store();
+        for n in 0..4 {
+            store
+                .publish(PublishRequest {
+                    title: format!("bot-{n}"),
+                    subscribers: vec![Address::new(AddressKind::Bot, "triage")],
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        for n in 0..3 {
+            store
+                .publish(PublishRequest {
+                    title: format!("hc-{n}"),
+                    subscribers: vec![Address::new(AddressKind::Hc, "t1")],
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        store
+            .publish(PublishRequest {
+                title: "http-0".into(),
+                subscribers: vec![Address::new(AddressKind::Http, "https://example.test/h")],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Retry the head of hc:t1 into the future.
+        let now = Timestamp::now();
+        let future = now.checked_add(SignedDuration::from_secs(60)).unwrap();
+        let hc_head_seq = store
+            .deliveries()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.to.to_string() == "hc:t1")
+            .unwrap()
+            .seq;
+        store
+            .record_attempt(
+                hc_head_seq,
+                Outcome::Failed {
+                    error: "busy".into(),
+                    retry_at: Some(future),
+                },
+            )
+            .unwrap();
+
+        let busy: HashSet<String> = ["bot:triage".to_string()].into_iter().collect();
+        let before_body_reads = store.delivery_body_reads();
+        let (ready, next_due) = store.due_delivery_heads(now, &busy).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].to.to_string(), "http:https://example.test/h");
+        assert_eq!(next_due, Some(future));
+        assert_eq!(
+            store.delivery_body_reads() - before_body_reads,
+            1,
+            "only the single ready non-busy head should read DELIVERY_BODIES"
+        );
+
+        // Once bot:triage is free, its oldest delivery (seq 1) is returned and only 2 bodies are read.
+        let before_body_reads = store.delivery_body_reads();
+        let (ready, next_due) = store.due_delivery_heads(now, &HashSet::new()).unwrap();
+        assert_eq!(ready.len(), 2);
+        let bot_head = ready
+            .iter()
+            .find(|d| d.to.to_string() == "bot:triage")
+            .unwrap();
+        assert_eq!(bot_head.seq, 1);
+        assert_eq!(next_due, Some(future));
+        assert_eq!(store.delivery_body_reads() - before_body_reads, 2);
+
+        // Completing bot_head promotes seq 2 as the new head.
+        store.record_attempt(1, Outcome::Delivered).unwrap();
+        let (ready, _) = store.due_delivery_heads(now, &HashSet::new()).unwrap();
+        let next_bot_head = ready
+            .iter()
+            .find(|d| d.to.to_string() == "bot:triage")
+            .unwrap();
+        assert_eq!(next_bot_head.seq, 2);
+    }
+
+    #[test]
+    fn complete_linear_commits_atomically_in_one_transaction() {
+        let (_dir, store) = store();
+        let (msg, _) = store
+            .publish(PublishRequest {
+                title: "review".into(),
+                sender: Some(Address::new(AddressKind::Hc, "t12")),
+                subscribers: vec![Address::user()],
+                status: Some(Status::Pending),
+                questions: vec![question()],
+                ..Default::default()
+            })
+            .unwrap();
+        let record = |linked| LinearRecord {
+            issue: LinearIssue {
+                id: "iss-atom".into(),
+                identifier: "ENG-9".into(),
+                url: "https://linear.app/x/issue/ENG-9".into(),
+                linked,
+            },
+            team_id: "team-1".into(),
+            questions: BTreeMap::new(),
+            documents: Vec::new(),
+        };
+        let tracked = store.save_linear(&msg.id, None, record(true)).unwrap();
+        assert_eq!(store.counts().unwrap().waiting, 0);
+
+        // Invalid answer must roll back the entire completion (no reply queued, still linked).
+        let err = store.complete_linear(
+            &msg.id,
+            vec![Answer {
+                question: "q1".into(),
+                selected: vec!["NotAChoice".into()],
+                other: None,
+                note: None,
+            }],
+            Some("review notes".into()),
+            false,
+        );
+        assert!(matches!(err, Err(StoreError::Invalid(_))));
+        assert!(store.deliveries().unwrap().is_empty());
+        let untouched = store.get(&msg.id).unwrap();
+        assert_eq!(untouched.version, tracked.version);
+        assert!(untouched.linear.unwrap().linked);
+
+        // request_changes=true applies answers, notes reply, and unlink in one version bump.
+        let changes_req = store
+            .complete_linear(
+                &msg.id,
+                vec![Answer {
+                    question: "q1".into(),
+                    selected: vec!["Yes".into()],
+                    other: None,
+                    note: None,
+                }],
+                Some("Add tests".into()),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(changes_req.version, tracked.version + 1);
+        assert_eq!(changes_req.status, Status::Pending);
+        assert!(!changes_req.linear.as_ref().unwrap().linked);
+        assert_eq!(changes_req.answers.len(), 1);
+        assert_eq!(store.counts().unwrap().waiting, 1);
+        assert_eq!(replies(&store), [("hc:t12".into(), None)]);
+
+        // Re-track, then complete with resolved notes + updated answer in one version bump.
+        let retracked = store.save_linear(&msg.id, None, record(true)).unwrap();
+        let done = store
+            .complete_linear(&msg.id, vec![no()], Some("Resolved note".into()), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.version, retracked.version + 1);
+        assert_eq!(done.status, Status::Done);
+        assert_eq!(done.resolution, Some(Resolution::Answered));
+        assert!(!done.linear.as_ref().unwrap().linked);
+        assert_eq!(done.answers, vec![no()]);
+        assert_eq!(
+            replies(&store),
+            [
+                ("hc:t12".into(), None),
+                ("hc:t12".into(), Some(Resolution::Answered)),
+            ]
+        );
+
+        // Calling complete_linear on an already-done message is a no-op.
+        let again = store
+            .complete_linear(&msg.id, vec![], Some("ignored".into()), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.version, done.version);
+        assert!(store.deliveries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn purge_skips_events_table_when_nothing_is_due_and_prunes_targeted_entries() {
+        static NOW: AtomicI64 = AtomicI64::new(0);
+        fn clock() -> Timestamp {
+            Timestamp::from_second(NOW.load(AtomicOrdering::SeqCst)).unwrap()
+        }
+        let (_dir, mut store) = store();
+        store.now = clock;
+        NOW.store(days(0).as_second(), AtomicOrdering::SeqCst);
+
+        let (old, _) = store
+            .publish(PublishRequest {
+                title: "old done".into(),
+                payload: Some(Payload::from_json(r#"{"large":"payload"}"#).unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        finish(&store, &old.id, true);
+        let keep = store
+            .publish(PublishRequest {
+                title: "still open".into(),
+                payload: Some(Payload::from_json(r#"{"keep":true}"#).unwrap()),
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+
+        // Nothing due before day 0: EVENTS table is never even opened.
+        NOW.store(days(5).as_second(), AtomicOrdering::SeqCst);
+        let opens_before = store.purge_events_opens();
+        assert_eq!(store.purge(days(0)).unwrap(), 0);
+        assert_eq!(
+            store.purge_events_opens(),
+            opens_before,
+            "no-op purge must skip EVENTS"
+        );
+        assert_eq!(store.last_purge().unwrap(), Some(days(5)));
+
+        // Purge `old`: removes its message, payload, history, and events, leaving `keep` untouched.
+        NOW.store(days(40).as_second(), AtomicOrdering::SeqCst);
+        assert_eq!(store.purge(days(30)).unwrap(), 1);
+        assert_eq!(store.purge_events_opens(), opens_before + 1);
+        {
+            let rtxn = store.db.begin_read().unwrap();
+            assert!(
+                rtxn.open_table(MESSAGE_PAYLOADS)
+                    .unwrap()
+                    .get(old.id.as_str())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                rtxn.open_table(MESSAGE_HISTORY)
+                    .unwrap()
+                    .range((old.id.as_str(), 0u64)..=(old.id.as_str(), u64::MAX))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+            assert!(
+                rtxn.open_table(MESSAGE_PAYLOADS)
+                    .unwrap()
+                    .get(keep.id.as_str())
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // Another purge before the day-40 tombstone ages out is again a no-op skipping EVENTS.
+        let opens_mid = store.purge_events_opens();
+        NOW.store(days(50).as_second(), AtomicOrdering::SeqCst);
+        assert_eq!(store.purge(days(35)).unwrap(), 0);
+        assert_eq!(store.purge_events_opens(), opens_mid);
+
+        // Once the day-40 tombstone ages out, purge removes it via PURGED_EVENTS.
+        NOW.store(days(80).as_second(), AtomicOrdering::SeqCst);
+        assert_eq!(store.purge(days(50)).unwrap(), 0);
+        assert_eq!(store.purge_events_opens(), opens_mid + 1);
+        let events = store.events_after(0, 100).unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e.body, EventBody::Purged { .. })),
+            "expired purged tombstone was pruned"
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message().unwrap().id, keep.id);
+
+        // Next purge with no tombstones left is a no-op again.
+        let opens_after = store.purge_events_opens();
+        NOW.store(days(90).as_second(), AtomicOrdering::SeqCst);
+        assert_eq!(store.purge(days(60)).unwrap(), 0);
+        assert_eq!(store.purge_events_opens(), opens_after);
     }
 }
