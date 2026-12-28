@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.10.0](https://github.com/doitian/hc-inbox/releases/tag/v0.10.0) - 2026-12-28
+
+### Changed
+
+- Rework hc-inbox-server loops to eliminate idle wakeups (#34) ([754c12c](https://github.com/doitian/hc-inbox/commit/754c12cd5523906d945fa9b67f070cb5a40a2e7b))
+- Rework streaming framing and JSON/text parsing to avoid quadratic and redundant work (#35) ([d8240b8](https://github.com/doitian/hc-inbox/commit/d8240b8a48d82e758628fec10bcafd9fef062500))
+- Rework Linear resource bounds/caching and reuse HTTP/1.1 client connections (#37) ([b52b0ca](https://github.com/doitian/hc-inbox/commit/b52b0cafb58a9d3481db4f480d9ba25c107ff648))
+
+### ⚠️ Breaking Changes
+
+- Rework redb store to schema v3 for O(limit) lists, low write amplification, and fast purges (#36) ([420e955](https://github.com/doitian/hc-inbox/commit/420e95566e0ce21c072b2b675faa9cd6f688bf26))
+
 ## [0.9.1](https://github.com/doitian/hc-inbox/releases/tag/v0.9.1) - 2026-12-27
 
 ### Fixed
